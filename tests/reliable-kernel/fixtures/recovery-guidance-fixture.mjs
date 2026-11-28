@@ -409,6 +409,37 @@ export const scenario2 = async () => {
     });
     const [cancelledRow] = await listRows(firstApp.database, 'TurnIntent', { id: cancelled.intentId });
     assert.equal(cancelledRow.state, 'cancelled');
+    // Racing edit / hold / cancel against an already-cancelled or already-admitted ordinary
+    // guidance intent must report GuidanceControlConflictError rather than an internal raw error.
+    await assert.rejects(
+      firstApp.turns.editGuidance({
+        source: { kind: 'command', key: 'guidance-controls-edit-after-cancel' },
+        conversationId,
+        intentId: cancelled.intentId,
+        expectedRevisionSeq: await currentIntentRevisionSeq(firstApp.database, cancelled.intentId),
+        text: 'late edit after cancel'
+      }),
+      (error) => error?.code === 'GUIDANCE_CONTROL_CONFLICT'
+    );
+    await assert.rejects(
+      firstApp.turns.setGuidanceHold({
+        source: { kind: 'command', key: 'guidance-controls-hold-after-admit' },
+        conversationId,
+        intentId: active.intentId,
+        expectedRevisionSeq: await currentIntentRevisionSeq(firstApp.database, active.intentId),
+        hold: 'paused'
+      }),
+      (error) => error?.code === 'GUIDANCE_CONTROL_CONFLICT'
+    );
+    await assert.rejects(
+      firstApp.turns.cancelGuidance({
+        source: { kind: 'command', key: 'guidance-controls-cancel-after-admit' },
+        conversationId,
+        intentId: active.intentId,
+        expectedRevisionSeq: await currentIntentRevisionSeq(firstApp.database, active.intentId)
+      }),
+      (error) => error?.code === 'GUIDANCE_CONTROL_CONFLICT'
+    );
 
     await firstApp.turns.reorderGuidance({
       source: { kind: 'command', key: 'guidance-controls-reorder' },
