@@ -40,7 +40,8 @@ const fixtureHtml = `<!doctype html><html><head><link rel="icon" href="data:,"><
     { id: 'provider-mcp', functionCall: { name: 'mcp_lookup', args: {} } },
     { id: 'provider-mcp-2', functionCall: { name: 'mcp_lookup', args: {} } }
   );
-  const parts = query.has('waiting') ? []
+  const parts = query.has('code') ? [{ text: '\u0060\u0060\u0060ts\\nconst answer = 42;\\n\u0060\u0060\u0060' }]
+    : query.has('waiting') ? []
     : query.has('thinking') ? [{ text: '先写再读', thought: true }]
     : [{ text: '先写再读', thought: true, thoughtDurationMs: 1200 }, ...calls];
   if (query.has('text')) parts.push({ text: '全部完成。' });
@@ -66,7 +67,8 @@ const fixtureHtml = `<!doctype html><html><head><link rel="icon" href="data:,"><
     } }
   });
   const message = { id: 'message', conversationId: 'conversation', role: 'model', model: 'fast-model',
-    status: streaming ? 'streaming' : 'final', content: { role: 'model', parts }, createdAt: 1, requestStartedAt: 1, completedAt: 2000 };
+    status: streaming ? 'streaming' : 'final', content: { role: 'model', parts }, createdAt: 1, requestStartedAt: 1, completedAt: 2000,
+    ...(query.has('code') ? { usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 200, totalTokenCount: 1200 } } : {}) };
   createApp(MessageItem, { message, floorNumber: 64 }).use(pinia).mount('#app');
   const settings = useGlobalSettingsStore();
   createApp(TimelineActivityRow, { activityKind: 'preparing', label: settings.appearance.streamingTextWaiting,
@@ -170,6 +172,39 @@ test('concise mode folds a tool-only round into one step summary row', async () 
     // 进行中的摘要文字带扫光动画。
     assert.equal(await page.locator('.rich-step-group-label.lc-shimmer-text').count(), 1);
     await page.locator('.tool-call-card').nth(1).waitFor();
+
+    // 简洁模式与普通模式下，消息以代码块开头时悬停浮出的消息操作条不得遮挡代码块的复制/换行按钮或底栏 Token 指标。
+    const rectsOverlap = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    for (const search of ['?concise&code', '?code']) {
+      await open(search);
+      const codeCopy = page.locator('.lc-code-block-action[aria-label="复制代码"]');
+      await codeCopy.waitFor();
+      await codeCopy.hover();
+      await page.waitForFunction(() => getComputedStyle(document.querySelector('.message-floor .message-actions')).opacity === '1');
+      const geometry = await page.evaluate(() => {
+        const box = (selector) => {
+          const rect = document.querySelector(selector)?.getBoundingClientRect();
+          return rect ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom } : null;
+        };
+        const copyButton = document.querySelector('.lc-code-block-action[aria-label="复制代码"]');
+        const copyRect = copyButton.getBoundingClientRect();
+        const topElement = document.elementFromPoint(copyRect.left + copyRect.width / 2, copyRect.top + copyRect.height / 2);
+        return {
+          codeHeader: box('.lc-code-block-header'),
+          actions: box('.message-floor .message-actions'),
+          tokens: box('.token-usage-row'),
+          actionsInFooter: !!document.querySelector('.message-footer .message-actions'),
+          actionCount: document.querySelectorAll('.message-floor .message-actions').length,
+          copyButtonHit: copyButton.contains(topElement)
+        };
+      });
+      assert.equal(geometry.actionCount, 1, search);
+      assert.equal(geometry.actionsInFooter, search.includes('concise'), search);
+      assert.equal(rectsOverlap(geometry.actions, geometry.codeHeader), false, `${search}: actions overlap code header: ${JSON.stringify(geometry)}`);
+      assert.equal(rectsOverlap(geometry.actions, geometry.tokens), false, `${search}: actions overlap token usage: ${JSON.stringify(geometry)}`);
+      assert.equal(geometry.copyButtonHit, true, `${search}: code copy button was occluded on hover`);
+    }
+
     assert.deepEqual(errors, []);
     await page.close();
   } finally {

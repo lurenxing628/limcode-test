@@ -1,19 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
-  IconArrowBackUp,
-  IconArrowFork,
   IconArrowNarrowDown,
   IconArrowNarrowUp,
   IconBolt,
-  IconCheck,
   IconClock,
-  IconCopy,
-  IconEdit,
   IconHourglassEmpty,
   IconHash,
-  IconRefresh,
-  IconTrash,
   IconX
 } from '@tabler/icons-vue';
 import { isVisibleTextPart, type LlmUsageMetadataRecord, type MessageContent, type MessageRecord, type RunTerminationRecord } from '@shared/protocol';
@@ -22,6 +15,7 @@ import { isManualStop, terminationNotice as terminationNoticeText } from './term
 import RichContentView from '@webview/components/content/RichContentView.vue';
 import ConfirmPanel, { type ConfirmPanelAction } from '@webview/components/ui/ConfirmPanel.vue';
 import HoverTooltipPanel from '@webview/components/ui/HoverTooltipPanel.vue';
+import MessageActions from './MessageActions.vue';
 import { useGlobalSettingsStore } from '@webview/stores/useGlobalSettingsStore';
 import { normalizeTokenUsage } from './tokenUsageModel';
 import { modelRunMetrics, type ModelRunRound } from './runMetricsModel';
@@ -332,6 +326,8 @@ const compactFloor = computed(() => {
   if (loaded && (loaded.firstSequence > 1 || loaded.lastSequence < loaded.totalItems)) return false;
   return !props.message.content.parts.some(part => isVisibleTextPart(part) && part.text.trim().length > 0);
 });
+// 简洁模式隐藏消息头后，有底栏的消息把操作条放进底栏，避免悬停时遮住顶部代码块的复制/换行按钮或首行正文。
+const actionsInFooter = computed(() => conciseFloor.value && !compactFloor.value);
 const terminationNotice = computed(() => terminationNoticeText(props.termination, props.runHadCompletedTools));
 const terminationTooltipRows = computed(() => props.termination ? [
   { label: '原因', value: props.termination.detail?.trim() || props.termination.reasonCode },
@@ -761,7 +757,7 @@ function onRetryConfirmAction(action: ConfirmPanelAction): void {
 </script>
 
 <template>
-  <article class="message-floor" :class="[message.role, { streaming, 'is-deleting': deleting, 'is-entering': entering, 'is-edit-target': editingHighlighted, 'is-mutation-pending': mutationPending, 'is-compact': conciseFloor }]" :data-scroll-marker-id="message.id" :data-message-id="message.id">
+  <article class="message-floor" :class="[message.role, { streaming, 'is-deleting': deleting, 'is-entering': entering, 'is-edit-target': editingHighlighted, 'is-mutation-pending': mutationPending, 'is-compact': conciseFloor, 'has-footer-actions': actionsInFooter }]" :data-scroll-marker-id="message.id" :data-message-id="message.id">
     <div class="floor-container">
       <div class="floor-content-column">
         <header v-if="!conciseFloor" class="floor-header">
@@ -824,7 +820,7 @@ function onRetryConfirmAction(action: ConfirmPanelAction): void {
             class="message-content-page-control" :disabled="contentWindow.loading" @click="emit('retry-content')">重试读取内容</button>
           <p v-if="copyError" class="message-content-read-error" role="alert">{{ copyError }}</p>
         </div>
-        <footer v-if="messageFooterVisible && !compactFloor" class="message-footer">
+        <footer v-if="messageFooterVisible && !compactFloor" class="message-footer" :class="{ 'has-inline-actions': actionsInFooter }">
           <div v-if="floorNumber > 0 || runMetricItems.length > 0 || conciseFloor" class="message-turn-metrics" aria-label="消息楼层与 LLM 调用指标">
             <span v-if="conciseFloor" class="message-floor-model">{{ roleLabel }}</span>
             <span v-if="floorNumber > 0" class="message-floor-index">#{{ floorNumber }}</span>
@@ -844,6 +840,31 @@ function onRetryConfirmAction(action: ConfirmPanelAction): void {
               <span class="message-turn-metric-value">{{ metric.value }}</span>
             </HoverTooltipPanel>
           </div>
+          <MessageActions
+            v-if="actionsInFooter"
+            in-footer
+            :role="message.role"
+            :steering-input="message.steeringInput"
+            :detail-ready="detailReady"
+            :edit-mutation-blocked="editMutationBlocked"
+            :retry-mutation-blocked="retryMutationBlocked"
+            :compact-mutation-blocked="compactMutationBlocked"
+            :compact-count="compactCount"
+            :fork-mutation-blocked="forkMutationBlocked"
+            :terminated-partial="terminatedPartial"
+            :floor-number="floorNumber"
+            :copying="copying"
+            :copied="copied"
+            :copy-disabled="copying || !showMessageContent || (!copyableMessageText && !loadCompleteContent)"
+            :message-mutation-blocked="messageMutationBlocked"
+            @resend-as-new="emit('resend-as-new', message)"
+            @edit="editMessage"
+            @retry="openRetryConfirm"
+            @compact="openCompactConfirm"
+            @fork="openForkConfirm"
+            @copy="copyMessage"
+            @delete="openDeleteConfirm"
+          />
           <div v-if="tokenUsageItems.length > 0" class="token-usage-row" aria-label="Token 用量">
             <HoverTooltipPanel
               v-for="item in tokenUsageItems"
@@ -869,87 +890,30 @@ function onRetryConfirmAction(action: ConfirmPanelAction): void {
         </footer>
       </div>
     </div>
-    <div class="message-actions" aria-label="消息操作">
-      <button
-        v-if="message.role === 'user' && message.steeringInput"
-        type="button"
-        class="message-action-button"
-        :disabled="!detailReady"
-        aria-label="作为新消息发送"
-        title="转向消息不能编辑重跑；把内容放回输入框，作为新消息发送"
-        @click="emit('resend-as-new', message)"
-      >
-        <IconArrowBackUp class="message-action-icon" stroke="2" aria-hidden="true" />
-      </button>
-      <button
-        v-if="message.role === 'user' && !message.steeringInput"
-        type="button"
-        class="message-action-button"
-        :disabled="editMutationBlocked"
-        aria-label="编辑消息"
-        :title="!detailReady ? '消息附件仍在加载，请稍候' : '编辑消息'"
-        @click="editMessage"
-      >
-        <IconEdit class="message-action-icon" stroke="2" aria-hidden="true" />
-      </button>
-      <button
-        v-if="message.role !== 'user'"
-        type="button"
-        class="message-action-button"
-        :disabled="retryMutationBlocked"
-        aria-label="重试此消息"
-        title="重试此消息"
-        @click="openRetryConfirm"
-      >
-        <IconRefresh class="message-action-icon" stroke="2" aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        class="message-action-button"
-        :disabled="compactMutationBlocked || compactCount < 1"
-        aria-label="总结到此处"
-        title="总结到此处"
-        data-testid="compression-start-to"
-        @click="openCompactConfirm"
-      >
-        <svg class="message-action-icon message-compact-icon" viewBox="0 0 24 24" focusable="false" aria-hidden="true">
-          <path class="message-compact-icon-top" d="M5 5h14l-7 6z" />
-          <path class="message-compact-icon-bottom" d="M5 19h14l-7 -6z" />
-        </svg>
-      </button>
-      <button
-        type="button"
-        class="message-action-button"
-        :disabled="forkMutationBlocked || terminatedPartial || floorNumber < 1"
-        :aria-label="terminatedPartial ? '已终止的未完成回复不能作为分支位置' : '复制本对话至此'"
-        :title="terminatedPartial ? '请选择上一条完整消息创建分支' : '复制本对话至此'"
-        @click="openForkConfirm"
-      >
-        <IconArrowFork class="message-action-icon" stroke="2" aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        class="message-action-button"
-        :class="{ 'is-copied': copied }"
-        :disabled="copying || !showMessageContent || (!copyableMessageText && !loadCompleteContent)"
-        :aria-label="copying ? '正在读取完整消息' : copied ? '已复制消息' : '复制消息'"
-        :title="copying ? '正在读取完整消息' : copied ? '已复制' : '复制完整消息'"
-        @click="copyMessage"
-      >
-        <IconCheck v-if="copied" class="message-action-icon" stroke="2" aria-hidden="true" />
-        <IconCopy v-else class="message-action-icon" stroke="2" aria-hidden="true" />
-      </button>
-      <button
-        type="button"
-        class="message-action-button"
-        :disabled="messageMutationBlocked"
-        aria-label="删除到此消息"
-        title="删除到此消息"
-        @click="openDeleteConfirm"
-      >
-        <IconTrash class="message-action-icon" stroke="2" aria-hidden="true" />
-      </button>
-    </div>
+    <MessageActions
+      v-if="!actionsInFooter"
+      :role="message.role"
+      :steering-input="message.steeringInput"
+      :detail-ready="detailReady"
+      :edit-mutation-blocked="editMutationBlocked"
+      :retry-mutation-blocked="retryMutationBlocked"
+      :compact-mutation-blocked="compactMutationBlocked"
+      :compact-count="compactCount"
+      :fork-mutation-blocked="forkMutationBlocked"
+      :terminated-partial="terminatedPartial"
+      :floor-number="floorNumber"
+      :copying="copying"
+      :copied="copied"
+      :copy-disabled="copying || !showMessageContent || (!copyableMessageText && !loadCompleteContent)"
+      :message-mutation-blocked="messageMutationBlocked"
+      @resend-as-new="emit('resend-as-new', message)"
+      @edit="editMessage"
+      @retry="openRetryConfirm"
+      @compact="openCompactConfirm"
+      @fork="openForkConfirm"
+      @copy="copyMessage"
+      @delete="openDeleteConfirm"
+    />
     <ConfirmPanel
       :open="confirmRetryOpen"
       title="重试消息？"
@@ -1020,8 +984,8 @@ function onRetryConfirmAction(action: ConfirmPanelAction): void {
   color: var(--vscode-descriptionForeground);
 }
 
-/* 没有头部时操作按钮浮在步骤摘要上，垫一层底色免得和文字叠在一起。 */
-.message-floor.is-compact .message-actions {
+/* 没有头部且没有底栏的单行步骤摘要消息，操作按钮浮在步骤摘要右侧，垫一层底色免得和文字叠在一起。 */
+.message-floor.is-compact:not(.has-footer-actions) :deep(.message-actions) {
   border-radius: var(--radius-sm);
   background-color: color-mix(in srgb, var(--vscode-editor-background) 97%, var(--vscode-foreground) 3%);
 }
@@ -1041,10 +1005,6 @@ function onRetryConfirmAction(action: ConfirmPanelAction): void {
   will-change: opacity, transform;
 }
 
-.message-floor.is-deleting .message-actions {
-  opacity: 0;
-}
-
 .message-floor.is-edit-target {
   box-shadow: inset 0 0 0 1px var(--vscode-editorWarning-foreground, #cca700);
 }
@@ -1061,75 +1021,21 @@ function onRetryConfirmAction(action: ConfirmPanelAction): void {
 .floor-header {
   display: flex;
   align-items: center;
+  min-height: 26px;
   gap: var(--space-2);
   margin-bottom: var(--space-2);
   padding-right: 150px;
   flex-wrap: wrap;
 }
 
-.message-actions {
-  position: absolute;
-  top: var(--message-floor-padding-block, var(--space-2));
-  right: var(--conversation-content-padding-right, calc(var(--space-4) + 24px));
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--lc-message-actions-fade-duration) ease-out;
-}
-
-.message-floor:hover .message-actions {
+.message-floor:hover :deep(.message-actions) {
   opacity: 1;
   pointer-events: auto;
 }
 
-.message-action-button {
-  width: 26px;
-  height: 26px;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--vscode-descriptionForeground);
-  background: transparent;
-  cursor: pointer;
-}
-
-.message-action-button:hover:not(:disabled),
-.message-action-button:focus-visible {
-  color: var(--vscode-foreground);
-  background: transparent;
-  border-color: transparent;
-}
-
-.message-action-button:focus-visible {
-  outline: none;
-}
-
-.message-action-button:disabled {
-  opacity: 0.45;
-  border-color: transparent;
-  cursor: default;
-}
-
-.message-action-button.is-loading .message-action-icon {
-  opacity: 0.55;
-}
-
-.message-action-icon {
-  width: 15px;
-  height: 15px;
+.message-floor.is-deleting :deep(.message-actions) {
+  opacity: 0;
   pointer-events: none;
-}
-
-.message-compact-icon path {
-  fill: currentColor;
-  stroke: none;
 }
 
 .role-chip {
@@ -1283,6 +1189,12 @@ function onRetryConfirmAction(action: ConfirmPanelAction): void {
   gap: 12px;
   min-width: 0;
   margin-top: var(--space-2);
+}
+
+.message-footer.has-inline-actions {
+  flex-wrap: wrap;
+  row-gap: 4px;
+  column-gap: 10px;
 }
 
 .message-turn-metrics {
