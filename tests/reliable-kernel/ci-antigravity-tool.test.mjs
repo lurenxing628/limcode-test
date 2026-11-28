@@ -15,13 +15,16 @@ const {
   antigravityFinalReport,
   encodeAntigravityRunnerRequest
 } = require('../../dist/extension/backend/reliableKernel/antigravityRunner.js');
-const { antigravityProcessCommand } = require('../../dist/extension/backend/reliableKernel/antigravityProcess.js');
+const { antigravityProcessCommand, writeAntigravityRequestFile } = require('../../dist/extension/backend/reliableKernel/antigravityProcess.js');
 const {
   antigravityTool,
+  isReadonlyAntigravityOperation,
   resolveAgyExecutable,
   validateAntigravityToolArguments
 } = require('../../dist/extension/backend/world/modules/tools/definitions/antigravity/index.js');
 const { buildModelHandleCatalog, resolveModelToolArguments } = require('../../dist/extension/backend/reliableKernel/modelHandleCatalog.js');
+const { historicalProcessHandleCard } = require('../../dist/extension/backend/reliableKernel/historicalProcessHandleCard.js');
+const { ProcessCompletionDeliveryControlPlane } = require('../../dist/extension/backend/reliableKernel/processCompletionDelivery.js');
 
 /** A stand-in for agy: prints the stream-json events the real CLI emits and edits one file. */
 const FAKE_AGY = String.raw`
@@ -240,4 +243,154 @@ test('AG09 read and stop use the process paths; a missing agy is rejected instea
   assert.match(missing.settlements[0].detail.reason, /找不到 agy/);
   assert.equal(resolveAgyExecutable({ agyPath: path.join(f.directory, 'no-agy.exe') }), undefined);
   assert.equal(resolveAgyExecutable({ agyPath: f.agyPath }), f.agyPath);
+});
+
+test('AG10 --request-file keeps huge prompts tiny on shell argv and runs cleanly on platform shell', (t) => {
+  const f = fixtureDirectory(t);
+  const hugePrompt = `长任务：${'中'.repeat(50_000)}`;
+  const request = {
+    agyPath: f.agyPath,
+    prompt: hugePrompt,
+    model: 'gemini-4-neon-high',
+    cwd: f.workspace,
+    logDirectory: f.logDirectory
+  };
+  const requestFile = writeAntigravityRequestFile(request, { toolCallId: 'tool-call-huge', logDirectory: f.logDirectory });
+  const linuxCommand = antigravityProcessCommand(request, { platform: 'linux', nodeExecutable: '/opt/node', runnerFile: '/r.js', requestFile });
+  assert.ok(linuxCommand.length < 512, `expected short command, got ${linuxCommand.length}`);
+  assert.ok(!linuxCommand.includes('长任务'), 'prompt must not be inlined in command when requestFile is used');
+
+  const command = antigravityProcessCommand(request, { nodeExecutable: process.execPath, requestFile });
+  const result = process.platform === 'win32'
+    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { cwd: f.workspace, encoding: 'utf8' })
+    : spawnSync('/bin/bash', ['-c', command], { cwd: f.workspace, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const answer = finalAnswer(result.stdout);
+  assert.equal(answer.task, hugePrompt.length);
+});
+
+test('AG11 operation=read is readonly: bypasses approval when autoApproveExecution=false and schedules parallel', (t) => {
+  const f = fixtureDirectory(t);
+  const d = dispatcherFixture(t, f.agyPath);
+  const manualAuthority = {
+    ...d.authority,
+    toolConfig: { autoApproveExecution: false, config: { agyPath: f.agyPath } }
+  };
+  const definition = {
+    name: 'antigravity',
+    description: antigravityTool.declaration.description,
+    parameters: antigravityTool.declaration.parameters,
+    metadata: antigravityTool.declaration.metadata
+  };
+  assert.equal(isReadonlyAntigravityOperation({ operation: ' read ' }), true);
+  assert.equal(isReadonlyAntigravityOperation({ operation: 'start' }), false);
+
+  const readDecision = d.dispatcher.freezeDecision(
+    { toolName: 'antigravity', toolCallId: 'c-read', arguments: { operation: ' read ', processId: 'p1' }, definition },
+    antigravityTool,
+    manualAuthority
+  );
+  assert.equal(readDecision.executionGate, 'automatic');
+  assert.equal(readDecision.schedulingMode, 'parallel');
+
+  const startDecision = d.dispatcher.freezeDecision(
+    { toolName: 'antigravity', toolCallId: 'c-start', arguments: { prompt: 'do work' }, definition },
+    antigravityTool,
+    manualAuthority
+  );
+  assert.equal(startDecision.executionGate, 'approval_required');
+  assert.equal(startDecision.schedulingMode, 'serial');
+});
+
+test('AG12 handle resolution reports model-facing processRef/cursor on misuse or omission', () => {
+  const catalog = buildModelHandleCatalog([{ processId: 'internal-process', nextOutputHandle: 'rk-process-output:cursor-one' }]);
+  const processRef = catalog.entries.find((entry) => entry.kind === 'process').ref;
+  const cursor = catalog.entries.find((entry) => entry.kind === 'cursor').ref;
+  assert.throws(
+    () => resolveModelToolArguments('antigravity', { operation: 'read' }, catalog),
+    /operation=read 需要 processRef/
+  );
+  assert.throws(
+    () => resolveModelToolArguments('antigravity', { operation: 'stop' }, catalog),
+    /operation=stop 需要 processRef/
+  );
+  assert.throws(
+    () => resolveModelToolArguments('antigravity', { processRef, prompt: 'x' }, catalog),
+    /processRef 只用于 operation=read/
+  );
+  assert.throws(
+    () => resolveModelToolArguments('antigravity', { operation: 'stop', processRef, cursor }, catalog),
+    /operation=stop 不接受 cursor/
+  );
+  assert.throws(
+    () => resolveModelToolArguments('antigravity', { operation: 'read', processId: 'internal-process' }, catalog),
+    /processRef/
+  );
+});
+
+test('AG13 historicalProcessHandleCard and processCompletionDelivery recognize antigravity processes', async () => {
+  const catalog = buildModelHandleCatalog([{ processId: 'proc-ag-1' }]);
+  const retiredCatalog = { ...catalog, retiredRefs: ['P99'] };
+  const argsJson = Buffer.from(JSON.stringify({ operation: 'start', model: 'gemini-4-neon-high', prompt: '重构 parser' }), 'utf8');
+  const fakeDb = {
+    async snapshot(reads) {
+      return {
+        snapshot: reads.map((read) => {
+          if (read.domain === 'ProcessCompletionSourceLink') {
+            return [{ process_id: 'proc-ag-1', source_turn_id: 'turn-1', source_tool_call_id: 'call-ag-1' }];
+          }
+          if (read.domain === 'Process') return { id: 'proc-ag-1', status: 'running', started_at: '2026-11-29T00:00:00Z' };
+          if (read.domain === 'Turn') return { id: 'turn-1', conversation_id: 'conv-1' };
+          if (read.domain === 'ToolCall') return { id: 'call-ag-1', turn_id: 'turn-1', tool_name: 'antigravity', arguments_object_id: 'obj-1' };
+          if (read.domain === 'ContentObject') return { id: 'obj-1', byte_length: argsJson.byteLength };
+          return null;
+        })
+      };
+    }
+  };
+  const fakeStore = { async read() { return argsJson; } };
+  const card = await historicalProcessHandleCard(fakeDb, fakeStore, 'conv-1', retiredCatalog);
+  assert.ok(card, 'expected historicalProcessHandleCard to include antigravity process');
+  assert.match(card, /Antigravity · gemini-4-neon-high · 重构 parser/);
+
+  let preparedPayload;
+  const coordinator = new ProcessCompletionDeliveryControlPlane(
+    {
+      onCommit() { return () => {}; },
+      async snapshot(reads) {
+        return {
+          snapshot: reads.map((read) => {
+            if (read.domain === 'RuntimeInboxItem') return read.kind === 'list' ? [] : { id: 'inbox-1' };
+            if (read.domain === 'ToolCall') return { id: 'call-ag-1', tool_name: 'antigravity' };
+            return { id: 'link-1' };
+          })
+        };
+      },
+      async transaction() { return { commitSeq: '1' }; }
+    },
+    {
+      async prepare(_db, bytes) {
+        preparedPayload = JSON.parse(bytes.toString('utf8'));
+        return { metadata: { id: 'payload-obj-1', sha256: '0'.repeat(64), byte_length: BigInt(bytes.byteLength), content_type: 'application/vnd.limcode.process-completion+json', storage_key: '00/00', created_at: '2026-11-29T00:00:00Z' }, steps: [] };
+      }
+    },
+    {
+      async reconcileOutput() {},
+      async readOutputTail() { return { stdout: Buffer.from('done\n'), stderr: Buffer.alloc(0), retainedBytes: 5, retainedChunks: 1, droppedBytes: 0, truncated: false }; }
+    },
+    {}
+  );
+  await coordinator.ensureCompletionFacts({
+    process: { id: 'proc-ag-1', status: 'exited', wrapper_nonce: 'n1', start_fingerprint: 'fp1', completed_at: '2026-11-29T00:00:01Z' },
+    receipt: { id: 'rcpt-1', process_id: 'proc-ag-1', outcome: 'exited', exit_code: 0n, exit_signal: null, wrapper_nonce: 'n1', start_fingerprint: 'fp1', received_at: '2026-11-29T00:00:01Z' },
+    sourceLink: { id: 'link-1', process_id: 'proc-ag-1', conversation_id: 'conv-1', source_turn_id: 'turn-1', source_tool_call_id: 'call-ag-1' },
+    processId: 'proc-ag-1',
+    toolCallId: 'call-ag-1',
+    sourceTurnId: 'turn-1',
+    conversationId: 'conv-1'
+  });
+  assert.deepEqual(preparedPayload.outputHandle, {
+    tool: 'antigravity',
+    arguments: { operation: 'read', processId: 'proc-ag-1' }
+  });
 });

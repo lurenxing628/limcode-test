@@ -28,6 +28,19 @@ export const ANTIGRAVITY_INLINE_PROMPT_MAX_CHARS = 20_000;
 const ANSWER_TAIL_NOTICE_BYTES = 5_000;
 const PROGRESS_TEXT_MAX_CHARS = 160;
 const STDERR_TAIL_MAX_CHARS = 1_500;
+const LOG_RETENTION_MAX_FILES = 200;
+const LOG_RETENTION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
+
+export function defaultAntigravityLogDirectory(): string {
+  return path.join(os.tmpdir(), 'limcode-antigravity');
+}
+
+export function ensurePrivateAntigravityDirectory(directory: string): void {
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    try { fs.chmodSync(directory, 0o700); } catch { /* ignore on non-owner dirs */ }
+  }
+}
 
 /**
  * Measured on agy 1.5.18 headless: ask_question returns an empty answer at once and the model carries
@@ -50,7 +63,9 @@ export function encodeAntigravityRunnerRequest(request: AntigravityRunnerRequest
 }
 
 export function decodeAntigravityRunnerRequest(encoded: string): AntigravityRunnerRequest {
-  const parsed = JSON.parse(Buffer.from(encoded.trim(), 'base64').toString('utf8')) as Partial<AntigravityRunnerRequest>;
+  const trimmed = encoded.trim();
+  const jsonText = trimmed.startsWith('{') ? trimmed : Buffer.from(trimmed, 'base64').toString('utf8');
+  const parsed = JSON.parse(jsonText) as Partial<AntigravityRunnerRequest>;
   if (!parsed || typeof parsed !== 'object') throw new Error('Antigravity 启动参数无效。');
   for (const key of ['agyPath', 'prompt', 'model', 'cwd'] as const) {
     if (typeof parsed[key] !== 'string' || !parsed[key]) throw new Error(`Antigravity 启动参数缺少 ${key}。`);
@@ -61,13 +76,14 @@ export function decodeAntigravityRunnerRequest(encoded: string): AntigravityRunn
   return parsed as AntigravityRunnerRequest;
 }
 
-/** agy argv for one turn; a long task is written to a file that agy is told to read first. */
+/** agy argv for one turn; a long task (or Windows batch shim) goes through a file agy reads first. */
 export function antigravityAgyArguments(
   request: AntigravityRunnerRequest,
-  writeTaskFile: (text: string) => string
+  writeTaskFile: (text: string) => string,
+  options: { forceTaskFile?: boolean } = {}
 ): string[] {
   const fullPrompt = `${NO_QUESTIONS_PREFIX}${request.prompt}`;
-  const prompt = fullPrompt.length <= ANTIGRAVITY_INLINE_PROMPT_MAX_CHARS
+  const prompt = !options.forceTaskFile && fullPrompt.length <= ANTIGRAVITY_INLINE_PROMPT_MAX_CHARS
     ? fullPrompt
     : `${NO_QUESTIONS_PREFIX}任务内容较长，已写入文件：${writeTaskFile(request.prompt)}\n先完整读取这个文件，再按其中的要求完成任务。`;
   return [
@@ -238,33 +254,75 @@ export function antigravityFinalReport(input: {
   return `${lines.join('\n')}\n`;
 }
 
+async function readRunnerRequest(argv: readonly string[]): Promise<{ request: AntigravityRunnerRequest; requestFile?: string }> {
+  const flagIndex = argv.indexOf('--request-file');
+  if (flagIndex >= 0) {
+    const requestFile = argv[flagIndex + 1];
+    if (!requestFile) throw new Error('Antigravity --request-file 缺少文件路径。');
+    return { request: decodeAntigravityRunnerRequest(fs.readFileSync(requestFile, 'utf8')), requestFile };
+  }
+  return { request: decodeAntigravityRunnerRequest(await readStdin()) };
+}
+
+function pruneAntigravityDirectory(directory: string, keepPaths: ReadonlySet<string>): void {
+  try {
+    const cutoff = Date.now() - LOG_RETENTION_MAX_AGE_MS;
+    const entries: Array<{ fullPath: string; mtimeMs: number }> = [];
+    for (const name of fs.readdirSync(directory)) {
+      const fullPath = path.join(directory, name);
+      if (keepPaths.has(fullPath)) continue;
+      let stat: fs.Stats;
+      try { stat = fs.statSync(fullPath); } catch { continue; }
+      if (!stat.isFile()) continue;
+      entries.push({ fullPath, mtimeMs: stat.mtimeMs });
+    }
+    entries.sort((left, right) => right.mtimeMs - left.mtimeMs);
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index];
+      if (index >= LOG_RETENTION_MAX_FILES || entry.mtimeMs < cutoff) {
+        try { fs.unlinkSync(entry.fullPath); } catch { /* best-effort cleanup */ }
+      }
+    }
+  } catch {
+    // Cleanup is best-effort and must never fail a run.
+  }
+}
+
 async function main(): Promise<number> {
-  const request = decodeAntigravityRunnerRequest(await readStdin());
-  const logDirectory = request.logDirectory ?? path.join(os.tmpdir(), 'limcode-antigravity');
-  fs.mkdirSync(logDirectory, { recursive: true });
+  const { request, requestFile } = await readRunnerRequest(process.argv.slice(2));
+  const logDirectory = request.logDirectory ?? defaultAntigravityLogDirectory();
+  ensurePrivateAntigravityDirectory(logDirectory);
   const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
   const logPath = path.join(logDirectory, `${runId}.ndjson`);
-  const log = fs.createWriteStream(logPath, { flags: 'a' });
+  const log = fs.createWriteStream(logPath, { flags: 'a', mode: 0o600 });
   const startedAt = Date.now();
   const elapsed = () => (Date.now() - startedAt) / 1000;
   const reporter = new AntigravityEventReporter((line) => process.stdout.write(`${line}\n`));
+  const isWindowsBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(request.agyPath);
+  const keepPaths = new Set<string>([logPath]);
+  if (requestFile) keepPaths.add(requestFile);
   const args = antigravityAgyArguments(request, (text) => {
     const taskPath = path.join(logDirectory, `${runId}-task.md`);
-    fs.writeFileSync(taskPath, text, 'utf8');
+    fs.writeFileSync(taskPath, text, { encoding: 'utf8', mode: 0o600 });
+    keepPaths.add(taskPath);
     return taskPath;
-  });
+  }, { forceTaskFile: isWindowsBatch });
+  pruneAntigravityDirectory(logDirectory, keepPaths);
   process.stdout.write(`${stamp(0)} 正在启动 agy · 模型 ${request.model}${request.conversationId ? ` · 继续对话 ${request.conversationId}` : ''}\n`);
 
   let stderrTail = '';
   const exitCode = await new Promise<number | null>((resolve) => {
     // A JavaScript entry (an npm-installed agy shim, or a test double) runs on this same Node runtime.
+    // On Windows, .cmd/.bat shims require shell execution (Node >= 20.12 rejects direct spawn with EINVAL);
+    // forceTaskFile above keeps model-written text out of the batch command line.
     const [executable, prefix] = /\.[cm]?js$/i.test(request.agyPath)
       ? [process.execPath, [request.agyPath]]
       : [request.agyPath, []];
     const child = spawn(executable, [...prefix, ...args], {
       cwd: request.cwd,
       stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true
+      windowsHide: true,
+      ...(isWindowsBatch ? { shell: true } : {})
     });
     let pending = '';
     child.stdout.setEncoding('utf8');
@@ -282,13 +340,21 @@ async function main(): Promise<number> {
     child.stderr.on('data', (chunk: string) => {
       stderrTail = `${stderrTail}${chunk}`.slice(-STDERR_TAIL_MAX_CHARS);
     });
+    let settled = false;
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      process.off('SIGTERM', forward);
+      process.off('SIGINT', forward);
+      resolve(code);
+    };
     child.once('error', (error) => {
       stderrTail = `${stderrTail}\n无法启动 agy：${error.message}`.slice(-STDERR_TAIL_MAX_CHARS);
-      resolve(null);
+      finish(null);
     });
     child.once('close', (code) => {
       if (pending.trim()) reporter.handleLine(pending, elapsed());
-      resolve(code);
+      finish(code);
     });
     // A stop from limcode ends this runner; take agy down with it instead of leaving it running.
     const forward = () => { try { child.kill(); } catch { /* already gone */ } };
@@ -300,7 +366,7 @@ async function main(): Promise<number> {
   let answerPath: string | undefined;
   if (reporter.summary.response) {
     answerPath = path.join(logDirectory, `${runId}-answer.md`);
-    fs.writeFileSync(answerPath, reporter.summary.response, 'utf8');
+    fs.writeFileSync(answerPath, reporter.summary.response, { encoding: 'utf8', mode: 0o600 });
   }
   process.stdout.write(antigravityFinalReport({
     summary: reporter.summary,
@@ -342,7 +408,7 @@ function toolDetail(parameters: Record<string, unknown> | undefined): string {
 }
 
 function changedFilePath(toolName: string | undefined, parameters: Record<string, unknown> | undefined): string | undefined {
-  if (!toolName || !parameters || !/write|edit|replace|create/i.test(toolName)) return undefined;
+  if (!toolName || !parameters || !/write|edit|replace|create|patch|delete|remove/i.test(toolName)) return undefined;
   for (const key of ['Path', 'path', 'AbsolutePath', 'TargetFile', 'FilePath', 'file_path']) {
     const value = parameters[key];
     if (typeof value === 'string' && value.trim()) return value.trim();

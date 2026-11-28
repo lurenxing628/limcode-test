@@ -58,10 +58,11 @@ import {
   ANTIGRAVITY_TOOL_NAME,
   antigravityDefaultModel,
   antigravityExecutionTimeoutMs,
+  isReadonlyAntigravityOperation,
   resolveAgyExecutable,
   validateAntigravityToolArguments
 } from '../world/modules/tools/definitions/antigravity';
-import { antigravityProcessCommand } from './antigravityProcess';
+import { antigravityProcessCommand, writeAntigravityRequestFile } from './antigravityProcess';
 import { isSkillEnabledByPolicy } from '../world/modules/skill/policy';
 import { composeSkillsToolDescription } from '../world/modules/skill/skillDescription';
 import {
@@ -899,7 +900,10 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
       if (live?.declaration.source?.kind !== 'mcp') {
         // Policy must classify the selected command/agent action, using its normalized fields.
         const validated = validateBuiltinToolArguments(input.toolName, input.arguments);
-        if (PROCESS_TOOLS.has(input.toolName) || input.toolName === 'run_agent' || input.toolName === 'read_agent_answer') {
+        if (PROCESS_TOOLS.has(input.toolName)
+          || input.toolName === ANTIGRAVITY_TOOL_NAME
+          || input.toolName === 'run_agent'
+          || input.toolName === 'read_agent_answer') {
           analysisInput = { ...input, arguments: normalizePlainJson(validated, 'Tool policy arguments') };
         }
       }
@@ -1988,13 +1992,15 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
       ...input,
       arguments: args.cwd ? { cwd: args.cwd } : {}
     }, authority);
-    const command = antigravityProcessCommand({
+    const request = {
       agyPath,
       prompt: args.prompt!,
       model: args.model ?? antigravityDefaultModel(config),
       ...(args.agyConversationId ? { conversationId: args.agyConversationId } : {}),
       cwd
-    });
+    };
+    const requestFile = writeAntigravityRequestFile(request, { toolCallId: input.toolCallId });
+    const command = antigravityProcessCommand(request, { requestFile });
     return this.startProcess(input, signal, {
       command,
       cwd,
@@ -2996,6 +3002,7 @@ function sideAutomation(
       || input.toolName === 'ask_user'
       || input.toolName === 'submit_plan'
       || (input.toolName === RUN_AGENT_TOOL_NAME && isReadonlyRunAgentOperation(input.arguments))
+      || (input.toolName === ANTIGRAVITY_TOOL_NAME && isReadonlyAntigravityOperation(input.arguments))
       || isReadonlyAgentCollaborationTool(input.toolName)
       || isReadonlyCrossConversationTool(input.toolName)
       || (input.toolName === 'agent_board' && isReadonlyAgentBoardOperation(input.arguments))
@@ -3055,6 +3062,7 @@ function frozenSchedulingFallback(
   }
   const metadata = plainOptionalRecord(definition.metadata);
   if ((definition.name === RUN_AGENT_TOOL_NAME && isReadonlyRunAgentOperation(value))
+    || (definition.name === ANTIGRAVITY_TOOL_NAME && isReadonlyAntigravityOperation(value))
     || isReadonlyAgentCollaborationTool(definition.name)
     || isReadonlyCrossConversationTool(definition.name)
     || (definition.name === 'agent_board' && isReadonlyAgentBoardOperation(value))
@@ -3069,6 +3077,7 @@ function frozenPlanReviewRiskLevel(
   input: ReliableAgentToolDispatchInput
 ): FrozenPlanReviewRiskLevel {
   if (input.toolName === RUN_AGENT_TOOL_NAME && isReadonlyRunAgentOperation(input.arguments)) return 'read';
+  if (input.toolName === ANTIGRAVITY_TOOL_NAME && isReadonlyAntigravityOperation(input.arguments)) return 'read';
   if (isReadonlyAgentCollaborationTool(input.toolName) || isReadonlyCrossConversationTool(input.toolName)
     || (input.toolName === 'agent_board' && isReadonlyAgentBoardOperation(input.arguments))) return 'read';
   if (FILE_TOOLS.has(input.toolName)) return 'write';

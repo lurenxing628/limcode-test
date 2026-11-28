@@ -132,8 +132,7 @@ export const antigravityTool: ToolDefinition = {
   },
   execution: 'runtime',
   scheduling: (rawArgs) => {
-    const operation = isRecord(rawArgs) ? rawArgs.operation : undefined;
-    return operation === 'read'
+    return isReadonlyAntigravityOperation(rawArgs)
       ? { mode: 'parallel', reason: 'antigravity_read' }
       : { mode: 'serial', reason: 'antigravity_side_effect' };
   },
@@ -143,6 +142,10 @@ export const antigravityTool: ToolDefinition = {
     return { ok: false, output: 'antigravity 必须由可靠运行内核执行。' };
   }
 };
+
+export function isReadonlyAntigravityOperation(raw: unknown): boolean {
+  return isRecord(raw) && optionalText(raw.operation) === 'read';
+}
 
 export function validateAntigravityToolArguments(raw: unknown): AntigravityToolArguments {
   if (!isRecord(raw)) throw new ToolArgumentError('antigravity 参数必须是对象。');
@@ -191,9 +194,13 @@ export function resolveAgyExecutable(config: ToolConfigRecord | undefined, env: 
   } else {
     candidates.push(path.join(os.homedir(), '.local', 'bin', 'agy'));
   }
-  const executable = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const executables = process.platform === 'win32' ? ['agy.exe', 'agy.cmd'] : ['agy'];
   for (const directory of (env.PATH ?? env.Path ?? '').split(path.delimiter)) {
-    if (directory.trim()) candidates.push(path.join(directory.trim(), executable));
+    const trimmed = directory.trim();
+    if (!trimmed) continue;
+    for (const executable of executables) {
+      candidates.push(path.join(trimmed, executable));
+    }
   }
   return candidates.find(isFile);
 }
