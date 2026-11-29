@@ -440,6 +440,59 @@ export const scenario2 = async () => {
       }),
       (error) => error?.code === 'GUIDANCE_CONTROL_CONFLICT'
     );
+    // Structural mismatches (wrong conversation or non-guidance queued intent) must keep throwing
+    // the structural error expected by relocatedWorkSettlement rather than GUIDANCE_CONTROL_CONFLICT.
+    await assert.rejects(
+      firstApp.turns.editGuidance({
+        source: { kind: 'command', key: 'guidance-controls-wrong-conversation' },
+        conversationId: 'other-conversation',
+        intentId: paused.intentId,
+        expectedRevisionSeq: await currentIntentRevisionSeq(firstApp.database, paused.intentId),
+        text: 'wrong conversation'
+      }),
+      (error) => /not an ordinary queued guidance message/.test(String(error?.message))
+        && error?.code !== 'GUIDANCE_CONTROL_CONFLICT'
+    );
+    const nonGuidanceEnvelope = await firstApp.contentStore.ingest(
+      firstApp.database,
+      JSON.stringify({ version: 1, kind: 'runtime_continuation', sourceTurnId: active.turnId }),
+      'application/vnd.limcode.turn-intent+json'
+    );
+    const nonGuidanceIntentId = 'turn-intent-non-guidance-check';
+    const nonGuidanceTs = cancelledRow.updated_at;
+    await firstApp.database.transaction([
+      kernel.DOMAIN_REPOSITORIES.domain('TurnIntent').insert({
+        id: nonGuidanceIntentId,
+        conversation_id: conversationId,
+        turn_id: null,
+        state: 'queued',
+        created_at: nonGuidanceTs,
+        updated_at: nonGuidanceTs
+      }),
+      kernel.DOMAIN_REPOSITORIES.domain('TurnIntentRevision').insert({
+        id: 'turn-intent-rev-non-guidance-check',
+        intent_id: nonGuidanceIntentId,
+        revision_seq: 1n,
+        content_object_id: nonGuidanceEnvelope.id,
+        created_at: nonGuidanceTs
+      })
+    ]);
+    await assert.rejects(
+      firstApp.turns.cancelGuidance({
+        source: { kind: 'command', key: 'guidance-controls-cancel-non-guidance' },
+        conversationId,
+        intentId: nonGuidanceIntentId,
+        expectedRevisionSeq: '1'
+      }),
+      (error) => /not an ordinary queued guidance message/.test(String(error?.message))
+        && error?.code !== 'GUIDANCE_CONTROL_CONFLICT'
+    );
+    await firstApp.turns.cancelQueuedIntent({
+      source: { kind: 'command', key: 'guidance-controls-cancel-non-guidance-fallback' },
+      conversationId,
+      intentId: nonGuidanceIntentId,
+      expectedRevisionSeq: '1'
+    });
 
     await firstApp.turns.reorderGuidance({
       source: { kind: 'command', key: 'guidance-controls-reorder' },

@@ -431,58 +431,41 @@ export class TurnGuidanceQueueOperations {
     conversationId: string,
     intentId: string
   ): Promise<CurrentGuidanceIntent | null> {
-    const intent = await this.deps.requireExisting('TurnIntent', intentId);
-    if (
-      intent.conversation_id !== conversationId
-      || intent.state !== TURN_INTENT_STATE_QUEUED
-      || intent.turn_id !== null
-    ) return null;
-    const childLinks = await this.deps.listRows('ChildExecutionIntentLink', { turn_intent_id: intentId }, 1);
-    if (childLinks.length > 0) return null;
-    const revisions = await listAllDomainRows(this.deps.database, 'TurnIntentRevision', { intent_id: intentId });
-    if (revisions.length === 0) throw new Error(`TurnIntent ${intentId} has no content revision.`);
-    const currentRevision = [...revisions].sort((left, right) => {
-      const leftSeq = requireBigInt(left.revision_seq, 'TurnIntentRevision.revision_seq');
-      const rightSeq = requireBigInt(right.revision_seq, 'TurnIntentRevision.revision_seq');
-      return leftSeq < rightSeq ? 1 : leftSeq > rightSeq ? -1 : 0;
-    })[0]!;
-    const intentContent = await this.deps.readContentObject(
-      requireId(currentRevision.content_object_id, 'TurnIntentRevision.content_object_id')
-    );
-    let messageContent = intentContent;
-    let position = initialGuidancePosition(requireTimestamp(intent.created_at, 'TurnIntent.created_at'));
-    let hold: 'none' | 'paused' = 'none';
-    if (intentContent.content_type === TURN_INTENT_ENVELOPE_CONTENT_TYPE) {
-      const value = JSON.parse((await this.deps.contentStore.read(intentContent)).toString('utf8')) as unknown;
-      const envelope = parseInputTurnIntentEnvelope(value);
-      if (!envelope) return null;
-      messageContent = await this.deps.readContentObject(envelope.messageContentObjectId);
-      position = envelope.guidance.position;
-      hold = envelope.guidance.hold;
-    }
-    return {
-      intent,
-      revisions,
-      currentRevision,
-      currentRevisionSeq: requireBigInt(
-        currentRevision.revision_seq,
-        'TurnIntentRevision.revision_seq'
-      ).toString(),
-      messageContent,
-      position,
-      hold
-    };
+    const resolved = await this.resolveOrdinaryGuidanceIntent(conversationId, intentId, {
+      checkQueueStateEarly: true
+    });
+    return resolved.kind === 'queued' ? resolved.current : null;
   }
 
   private async currentGuidanceIntent(conversationId: string, intentId: string): Promise<CurrentGuidanceIntent> {
+    const resolved = await this.resolveOrdinaryGuidanceIntent(conversationId, intentId, {
+      checkQueueStateEarly: false
+    });
+    if (resolved.kind === 'non_ordinary') {
+      throw new Error(`TurnIntent ${intentId} is not an ordinary queued guidance message.`);
+    }
+    if (resolved.kind === 'not_queued') {
+      throw new GuidanceControlConflictError(conversationId, intentId);
+    }
+    return resolved.current;
+  }
+
+  private async resolveOrdinaryGuidanceIntent(
+    conversationId: string,
+    intentId: string,
+    options: { checkQueueStateEarly: boolean }
+  ): Promise<
+    | { kind: 'non_ordinary' }
+    | { kind: 'not_queued' }
+    | { kind: 'queued'; current: CurrentGuidanceIntent }
+  > {
     const intent = await this.deps.requireExisting('TurnIntent', intentId);
-    if (intent.conversation_id !== conversationId) {
-      throw new Error(`TurnIntent ${intentId} is not an ordinary queued guidance message.`);
-    }
+    if (intent.conversation_id !== conversationId) return { kind: 'non_ordinary' };
+    const isQueued = intent.state === TURN_INTENT_STATE_QUEUED && intent.turn_id === null;
+    if (options.checkQueueStateEarly && !isQueued) return { kind: 'not_queued' };
+
     const childLinks = await this.deps.listRows('ChildExecutionIntentLink', { turn_intent_id: intentId }, 1);
-    if (childLinks.length > 0) {
-      throw new Error(`TurnIntent ${intentId} is not an ordinary queued guidance message.`);
-    }
+    if (childLinks.length > 0) return { kind: 'non_ordinary' };
     const revisions = await listAllDomainRows(this.deps.database, 'TurnIntentRevision', { intent_id: intentId });
     if (revisions.length === 0) throw new Error(`TurnIntent ${intentId} has no content revision.`);
     const currentRevision = [...revisions].sort((left, right) => {
@@ -499,29 +482,32 @@ export class TurnGuidanceQueueOperations {
     if (intentContent.content_type === TURN_INTENT_ENVELOPE_CONTENT_TYPE) {
       const value = JSON.parse((await this.deps.contentStore.read(intentContent)).toString('utf8')) as unknown;
       const envelope = parseInputTurnIntentEnvelope(value);
-      if (!envelope) throw new Error(`TurnIntent ${intentId} is not an ordinary queued guidance message.`);
+      if (!envelope) return { kind: 'non_ordinary' };
+      // Check queue state after confirming this really is an ordinary guidance message, and before
+      // reading messageContentObjectId: non-guidance queued intents (retry / runtime continuation /
+      // child) keep returning non_ordinary for relocatedWorkSettlement, while already-admitted or
+      // already-cancelled ordinary guidance reports GuidanceControlConflictError without extra I/O.
+      if (!isQueued) return { kind: 'not_queued' };
       messageContent = await this.deps.readContentObject(envelope.messageContentObjectId);
       position = envelope.guidance.position;
       hold = envelope.guidance.hold;
-    }
-    // Check queue state after confirming this really is an ordinary guidance message:
-    // non-guidance queued intents (retry / runtime continuation / child) keep throwing the
-    // structural error expected by relocatedWorkSettlement, while an ordinary guidance message
-    // that was already admitted or cancelled reports GuidanceControlConflictError.
-    if (intent.state !== TURN_INTENT_STATE_QUEUED || intent.turn_id !== null) {
-      throw new GuidanceControlConflictError(conversationId, intentId);
+    } else if (!isQueued) {
+      return { kind: 'not_queued' };
     }
     return {
-      intent,
-      revisions,
-      currentRevision,
-      currentRevisionSeq: requireBigInt(
-        currentRevision.revision_seq,
-        'TurnIntentRevision.revision_seq'
-      ).toString(),
-      messageContent,
-      position,
-      hold
+      kind: 'queued',
+      current: {
+        intent,
+        revisions,
+        currentRevision,
+        currentRevisionSeq: requireBigInt(
+          currentRevision.revision_seq,
+          'TurnIntentRevision.revision_seq'
+        ).toString(),
+        messageContent,
+        position,
+        hold
+      }
     };
   }
 
