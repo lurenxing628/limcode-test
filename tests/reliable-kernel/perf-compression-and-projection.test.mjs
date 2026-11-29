@@ -521,37 +521,43 @@ test('BoundedClientFeed 在 200 消息窗口含 >200 Process 或基线超 200 �
         terminal_status: 'completed',
         reason: 'done',
         created_at: ts
-      }),
-      repo('Message').insert({ id: `msg-hist-${pad}`, created_at: ts, updated_at: ts, deleted_at: null }),
-      repo('MessageRevision').insert({
-        id: `rev-hist-${pad}`,
-        message_id: `msg-hist-${pad}`,
-        revision_seq: 1n,
-        role: 'model',
-        content_object_id: msgBody.id,
-        created_at: ts
-      }),
-      repo('MessageCurrentRevisionLink').insert({
-        id: `cur-hist-${pad}`,
-        message_id: `msg-hist-${pad}`,
-        revision_id: `rev-hist-${pad}`,
-        updated_at: ts
-      }),
-      repo('MessagePartOfConversation').insert({
-        id: `mem-hist-${pad}`,
-        conversation_id: scope.id,
-        message_id: `msg-hist-${pad}`,
-        message_seq: BigInt(i),
-        created_at: ts
-      }),
-      repo('MessageTurnLink').insert({
-        id: `mtl-hist-${pad}`,
-        message_id: `msg-hist-${pad}`,
-        turn_id: `turn-hist-${pad}`,
-        role: 'output',
-        created_at: ts
       })
     );
+    // Keep the oldest 2 parent turns unreferenced so evictOverflowLeafAndTurnWindows drops Turn
+    // from 205 -> 203 on the first commit, letting us verify snapshotBaselineCounts ratchets down.
+    if (i > 2) {
+      seedSteps.push(
+        repo('Message').insert({ id: `msg-hist-${pad}`, created_at: ts, updated_at: ts, deleted_at: null }),
+        repo('MessageRevision').insert({
+          id: `rev-hist-${pad}`,
+          message_id: `msg-hist-${pad}`,
+          revision_seq: 1n,
+          role: 'model',
+          content_object_id: msgBody.id,
+          created_at: ts
+        }),
+        repo('MessageCurrentRevisionLink').insert({
+          id: `cur-hist-${pad}`,
+          message_id: `msg-hist-${pad}`,
+          revision_id: `rev-hist-${pad}`,
+          updated_at: ts
+        }),
+        repo('MessagePartOfConversation').insert({
+          id: `mem-hist-${pad}`,
+          conversation_id: scope.id,
+          message_id: `msg-hist-${pad}`,
+          message_seq: BigInt(i),
+          created_at: ts
+        }),
+        repo('MessageTurnLink').insert({
+          id: `mtl-hist-${pad}`,
+          message_id: `msg-hist-${pad}`,
+          turn_id: `turn-hist-${pad}`,
+          role: 'output',
+          created_at: ts
+        })
+      );
+    }
   }
   for (let i = 1; i <= 205; i += 1) {
     const pad = String(i).padStart(4, '0');
@@ -729,18 +735,95 @@ test('BoundedClientFeed 在 200 消息窗口含 >200 Process 或基线超 200 �
     await new Promise((resolve) => setImmediate(resolve));
   }
 
-  const deadline = Date.now() + 5_000;
-  while (feed.inspectSession(connection.sessionId).inflightMessageSeq !== null || feed.inspectSession(connection.sessionId).queuedBatches > 0) {
-    if (Date.now() > deadline) throw new Error('Client feed did not drain in time');
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  const waitFeedDrained = async (predicate = () => true) => {
+    const deadline = Date.now() + 5_000;
+    while (
+      !predicate()
+      || feed.inspectSession(connection.sessionId).inflightMessageSeq !== null
+      || feed.inspectSession(connection.sessionId).queuedBatches > 0
+    ) {
+      if (Date.now() > deadline) throw new Error('Client feed did not drain in time');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  await waitFeedDrained(() => Object.keys(clientState.records.Process ?? {}).length === 210);
 
-  const snapshotFrames = frames.filter((frame) => frame.type === 'reliable-kernel.snapshot');
-  const changeFrames = frames.filter((frame) => frame.type === 'reliable-kernel.changes');
-  assert.equal(snapshotFrames.length, 1, `expected only 1 initial snapshot, got ${snapshotFrames.length}`);
-  assert.ok(changeFrames.length >= 1, 'subsequent commits must flow as incremental changes');
+  assert.equal(
+    frames.filter((frame) => frame.type === 'reliable-kernel.snapshot').length,
+    1,
+    'initial >200 Process & Turn baseline + Process growth must stay incremental without extra snapshots'
+  );
+  assert.ok(
+    frames.filter((frame) => frame.type === 'reliable-kernel.changes').length >= 1,
+    'subsequent commits must flow as incremental changes'
+  );
   assert.equal(Object.keys(clientState.records.Process ?? {}).length, 210);
-  assert.equal(Object.keys(clientState.records.Turn ?? {}).length, 205);
+  // 205 initial turns minus 2 unreferenced historical turns evicted on first commit -> baseline ratchets to 203.
+  assert.equal(Object.keys(clientState.records.Turn ?? {}).length, 203);
+
+  // 4) Adding a 6th referenced child Turn grows Turn from 203 -> 204 (< original 205 baseline,
+  // but > ratcheted 203 baseline), so commit_scope must trigger a fresh snapshot; afterwards,
+  // another unrelated commit must remain incremental against the updated 204 baseline.
+  const childScope6 = await fixture.scope('process-storm-child-6');
+  const growthTs = new Date(Date.UTC(2026, 10, 28, 0, 6, 1)).toISOString();
+  await database.transaction([
+    repo('ChildExecution').insert({
+      id: 'ce-0006',
+      child_conversation_id: childScope6.id,
+      status: 'running',
+      created_at: growthTs,
+      updated_at: growthTs
+    }),
+    repo('ChildExecutionParentLink').insert({
+      id: 'cepl-0006',
+      child_execution_id: 'ce-0006',
+      source_tool_call_id: 'tc-0006',
+      parent_child_execution_id: null,
+      parent_turn_id: 'turn-seed',
+      created_at: growthTs
+    }),
+    repo('Turn').insert({
+      id: 'child-turn-0006',
+      conversation_id: childScope6.id,
+      status: 'terminated',
+      created_at: growthTs,
+      updated_at: growthTs,
+      terminal_at: growthTs
+    }),
+    repo('TurnTermination').insert({
+      id: 'child-term-0006',
+      turn_id: 'child-turn-0006',
+      terminal_status: 'completed',
+      reason: 'done',
+      created_at: growthTs
+    }),
+    repo('ChildExecutionTurnLink').insert({
+      id: 'cetl-0006',
+      child_execution_id: 'ce-0006',
+      turn_seq: 1n,
+      turn_id: 'child-turn-0006',
+      created_at: growthTs
+    })
+  ]);
+  await waitFeedDrained(() => Boolean(clientState.records.ChildExecution?.['ce-0006']));
+  assert.equal(
+    frames.filter((frame) => frame.type === 'reliable-kernel.snapshot').length,
+    2,
+    'growing Turn above the ratcheted baseline (203 -> 204) must trigger a single commit_scope snapshot'
+  );
+
+  const followUpTs = new Date(Date.UTC(2026, 10, 28, 0, 6, 2)).toISOString();
+  await database.transaction([
+    repo('Conversation').update(scope.id, { updated_at: followUpTs })
+  ]);
+  await waitFeedDrained(() => clientState.records.Conversation?.[scope.id]?.updated_at === followUpTs);
+  assert.equal(
+    frames.filter((frame) => frame.type === 'reliable-kernel.snapshot').length,
+    2,
+    'unrelated commit after the refreshed snapshot must remain incremental'
+  );
+  // Refreshed snapshot loads 206 turns (200 parent + 6 child); follow-up commit evicts the 2 unreferenced parent turns -> 204.
+  assert.equal(Object.keys(clientState.records.Turn ?? {}).length, 204);
 });
 
 test('SQLite 关键投影查询无全表扫描，且消息计数支持带序号增量推进', (t) => {
@@ -813,24 +896,29 @@ test('SQLite 关键投影查询无全表扫描，且消息计数支持带序号�
        AND turn.conversation_id = @conversationId
      ORDER BY turn.created_at ASC, call.call_seq ASC, call.id ASC
   `, { conversationId: 'conv-a' });
-  assert.match(nonterminalToolsPlan, /ix_tool_call_02/);
-  assert.doesNotMatch(nonterminalToolsPlan, /ix_turn_01/);
+  assert.match(nonterminalToolsPlan, /MULTI-INDEX OR/);
+  assert.match(nonterminalToolsPlan, /SEARCH call USING INDEX ix_tool_call_02/);
+  assert.doesNotMatch(nonterminalToolsPlan, /\bSCAN call\b|ix_turn_01/);
 
   const activeChildrenPlan = explainDetails(`
-    SELECT child.id
-      FROM child_execution AS child INDEXED BY ix_child_execution_02
-      CROSS JOIN child_execution_parent_link AS parent_link ON parent_link.child_execution_id = child.id
+    WITH active_children(id) AS (
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status < 'closed'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'closed' AND status < 'needs_human'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'needs_human'
+    )
+    SELECT active.id
+      FROM active_children AS active
+      CROSS JOIN child_execution_parent_link AS parent_link ON parent_link.child_execution_id = active.id
       CROSS JOIN tool_call AS source_call ON source_call.id = parent_link.source_tool_call_id
       CROSS JOIN turn AS source_turn ON source_turn.id = source_call.turn_id
-     WHERE (
-             child.status < 'closed'
-             OR (child.status > 'closed' AND child.status < 'needs_human')
-             OR child.status > 'needs_human'
-           )
-       AND source_turn.conversation_id = @conversationId
+     WHERE source_turn.conversation_id = @conversationId
   `, { conversationId: 'conv-a' });
-  assert.match(activeChildrenPlan, /ix_child_execution_02/);
-  assert.doesNotMatch(activeChildrenPlan, /ix_turn_01/);
+  assert.match(activeChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status<\?\)/);
+  assert.match(activeChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status>\? AND status<\?\)/);
+  assert.match(activeChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status>\?\)/);
+  assert.doesNotMatch(activeChildrenPlan, /\bSCAN child_execution\b|ix_turn_01/);
 
   // Verify CompressionBlock anchor resolution preserves exact highest-position anchor (never flattened to segment_id order).
   const ts = '2026-11-18T00:00:00.000Z';
@@ -919,6 +1007,7 @@ test('sqlite_stat1 空闲偏态 (INDEX_ONE_VALUE) 下关键状态与恢复查询
   // which triggers SQLite `where.c`'s INDEX_ONE_VALUE rule against ordinary `=` / `IN` predicates.
   const poisonedStats = [
     ['tool_call', 'ix_tool_call_02', '25913 25913'],
+    ['child_execution', 'ix_child_execution_02', '5000 5000'],
     ['operation', 'ix_operation_03', '25913 25913'],
     ['effect_intent', 'ix_effect_intent_02', '15575 15575'],
     ['runtime_delivery_wake', 'ix_runtime_delivery_wake_02', '416 416 416'],
@@ -1008,6 +1097,40 @@ test('sqlite_stat1 空闲偏态 (INDEX_ONE_VALUE) 下关键状态与恢复查询
   `);
   assert.match(cleanupPlan, /SEARCH source_link USING INDEX/);
   assert.doesNotMatch(cleanupPlan, /SCAN source_link\b/);
+
+  // 3b. Snapshot nonterminal ToolCall and active ChildExecution split-range queries must keep
+  // MULTI-INDEX OR B-tree SEARCH even under poisoned sqlite_stat1 (INDEX_ONE_VALUE).
+  const poisonedNonterminalPlan = explainDetails(`
+    SELECT call.*
+      FROM tool_call AS call INDEXED BY ix_tool_call_02
+      CROSS JOIN turn ON turn.id = call.turn_id
+     WHERE (call.status < 'terminal' OR call.status > 'terminal')
+       AND turn.conversation_id = @conversationId
+     ORDER BY turn.created_at ASC, call.call_seq ASC, call.id ASC
+  `, { conversationId: 'conv-a' });
+  assert.match(poisonedNonterminalPlan, /MULTI-INDEX OR/);
+  assert.match(poisonedNonterminalPlan, /SEARCH call USING INDEX ix_tool_call_02/);
+  assert.doesNotMatch(poisonedNonterminalPlan, /\bSCAN call\b|ix_turn_01/);
+
+  const poisonedChildrenPlan = explainDetails(`
+    WITH active_children(id) AS (
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status < 'closed'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'closed' AND status < 'needs_human'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'needs_human'
+    )
+    SELECT active.id
+      FROM active_children AS active
+      CROSS JOIN child_execution_parent_link AS parent_link ON parent_link.child_execution_id = active.id
+      CROSS JOIN tool_call AS source_call ON source_call.id = parent_link.source_tool_call_id
+      CROSS JOIN turn AS source_turn ON source_turn.id = source_call.turn_id
+     WHERE source_turn.conversation_id = @conversationId
+  `, { conversationId: 'conv-a' });
+  assert.match(poisonedChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status<\?\)/);
+  assert.match(poisonedChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status>\? AND status<\?\)/);
+  assert.match(poisonedChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status>\?\)/);
+  assert.doesNotMatch(poisonedChildrenPlan, /\bSCAN child_execution\b|ix_turn_01/);
 
   // 4. End-to-end runtime database worker smoke check for executeRead closed-range & reconciliation queries.
   const rt = await createBehaviorRuntime('perf-stat1');

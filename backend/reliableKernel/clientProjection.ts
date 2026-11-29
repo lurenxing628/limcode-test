@@ -976,8 +976,9 @@ export function executeClientProjectionSnapshot(
          AND request.status = 'pending'
        ORDER BY request.created_at ASC, request.id ASC
     `, { conversationId });
-    // Drive from ix_tool_call_02 (status) via split range bounds instead of scanning every
-    // historical Turn and ToolCall in a long Conversation.
+    // Drive from ix_tool_call_02 (status) via BINARY-collation split range bounds instead of
+    // `<> 'terminal'`, so SQLite uses MULTI-INDEX OR seeks rather than scanning ix_tool_call_02
+    // or every historical Turn and ToolCall in a long Conversation.
     const nonterminalToolCalls = queryPlainRows(database, `
       SELECT call.*
         FROM tool_call AS call INDEXED BY ix_tool_call_02
@@ -3034,22 +3035,26 @@ function queryClientChildExecutions(
   conversationId: string
 ): Array<Record<string, unknown>> {
   return queryPlainRows(database, `
-    WITH matched_child_ids(id) AS (
+    WITH active_children(id) AS (
+      -- Three disjoint BINARY-collation range seeks ('closed' < 'needs_human') force B-tree
+      -- SEARCH on ix_child_execution_02 instead of SCAN ... USING INDEX ix_child_execution_02.
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status < 'closed'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'closed' AND status < 'needs_human'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'needs_human'
+    ),
+    matched_child_ids(id) AS (
       SELECT child.id
         FROM child_execution AS child
        WHERE child.child_conversation_id = @conversationId
       UNION
-      SELECT child.id
-        FROM child_execution AS child INDEXED BY ix_child_execution_02
-        CROSS JOIN child_execution_parent_link AS parent_link ON parent_link.child_execution_id = child.id
+      SELECT active.id
+        FROM active_children AS active
+        CROSS JOIN child_execution_parent_link AS parent_link ON parent_link.child_execution_id = active.id
         CROSS JOIN tool_call AS source_call ON source_call.id = parent_link.source_tool_call_id
         CROSS JOIN turn AS source_turn ON source_turn.id = source_call.turn_id
-       WHERE (
-               child.status < 'closed'
-               OR (child.status > 'closed' AND child.status < 'needs_human')
-               OR child.status > 'needs_human'
-             )
-         AND source_turn.conversation_id = @conversationId
+       WHERE source_turn.conversation_id = @conversationId
     )
     SELECT child.*
       FROM matched_child_ids

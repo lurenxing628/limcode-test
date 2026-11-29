@@ -673,15 +673,19 @@ export class BoundedClientFeed {
 
     if (!requiresSnapshot) {
       evictions.push(...evictOverflowLeafAndTurnWindows(session));
+      for (const [domain, baseline] of [...session.snapshotBaselineCounts]) {
+        const limit = liveSnapshotRootLimit(domain);
+        const count = session.activeRecordCounts.get(domain) ?? 0;
+        if (count <= limit) {
+          session.snapshotBaselineCounts.delete(domain);
+        } else if (count < baseline) {
+          session.snapshotBaselineCounts.set(domain, count);
+        }
+      }
       for (const [domain, count] of session.activeRecordCounts) {
         if (domain === 'Message' || !LIVE_SNAPSHOT_WINDOW_ROOT_DOMAINS.has(domain)) continue;
-        const limit = CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE
-          * (['RuntimeDeliveryTimelineLink', 'RuntimeDeliveryAnswerPresentation'].includes(domain) ? 2 : 1);
-        const baseline = session.snapshotBaselineCounts.get(domain) ?? 0;
-        const effectiveLimit = Math.max(limit, baseline);
-        if (baseline > limit && count < baseline) {
-          session.snapshotBaselineCounts.set(domain, Math.max(limit, count));
-        }
+        const limit = liveSnapshotRootLimit(domain);
+        const effectiveLimit = Math.max(limit, session.snapshotBaselineCounts.get(domain) ?? 0);
         if (count > effectiveLimit) {
           // Never evict a still-referenced relationship-bearing root type independently. The
           // snapshot builder chooses temporal roots and returns their complete normalized closure.
@@ -936,7 +940,10 @@ export class BoundedClientFeed {
     }
     for (const key of countedRecords) session.materializedRecordKeys.add(key);
     for (const [domain, count] of session.activeRecordCounts) {
-      if (count > 0) session.snapshotBaselineCounts.set(domain, count);
+      if (domain === 'Message' || !LIVE_SNAPSHOT_WINDOW_ROOT_DOMAINS.has(domain)) continue;
+      if (count > liveSnapshotRootLimit(domain)) {
+        session.snapshotBaselineCounts.set(domain, count);
+      }
     }
     const activeWindow = projections.activeConversationWindow;
     if (isPlainRecord(activeWindow)) {
@@ -2398,6 +2405,11 @@ const LIVE_SNAPSHOT_WINDOW_ROOT_DOMAINS = new Set([
   'RuntimeDeliveryAnswerPresentation',
   'CollaborationSendTimelineLink'
 ]);
+
+function liveSnapshotRootLimit(domain: string): number {
+  return CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE
+    * (domain === 'RuntimeDeliveryTimelineLink' || domain === 'RuntimeDeliveryAnswerPresentation' ? 2 : 1);
+}
 
 /** Text links which are intentionally not SQLite foreign keys still need an explicit type. */
 const EXPLICIT_REFERENCE_DOMAINS: Readonly<Record<string, string>> = Object.freeze({
