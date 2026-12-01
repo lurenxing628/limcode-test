@@ -718,3 +718,99 @@ test('two child reservations compete for one frozen capacity slot and only one t
   assert.equal((await f.rows('ChildExecutionParentLink', { parent_turn_id: turn.turnId })).length, 1);
   await assert.rejects(reserve(), /capacity/i);
 });
+
+test('所有子 Agent 均已结束且无活动状态时跳过每轮 runtimeStatusCard 注入，不泄漏句柄前沿且保留已建立的 A1', async () => {
+  const { projectTurnReminder } = load('backend/reliableKernel/turnReminderProjection.js');
+  const { resolveFrozenModelHandleCatalog } = load('backend/reliableKernel/frozenModelHandleCatalog.js');
+  const { modelHandleRef, resolveModelToolArguments } = load('backend/reliableKernel/modelHandleCatalog.js');
+  const { readCurrentConversationContextHandleState } = load('backend/reliableKernel/conversationContextHandleState.js');
+
+  const parent = await f.parent('idle-runtime-card');
+  const first = await f.app.turns.input(parent.input('seed turn'));
+  const source = await f.source(first.turnId);
+  const child = await f.app.runtime.children.spawn(f.command(source));
+  await f.app.database.transaction([
+    repo('ToolCall').update(source, { status: 'terminal', updated_at: f.now() })
+  ]);
+  await f.app.turns.terminal({
+    source: { kind: 'internal', key: `${first.turnId}-done` },
+    turnId: first.turnId,
+    terminalStatus: 'completed',
+    reason: 'done'
+  });
+
+  const readLatestRecipe = async (turnId) => {
+    const requests = await f.rows('ModelRequest', { turn_id: turnId });
+    assert.ok(requests.length >= 1);
+    const latest = requests[requests.length - 1];
+    const [co] = await f.rows('ContentObject', { id: latest.recipe_object_id });
+    return JSON.parse((await f.app.contentStore.read(co)).toString('utf8'));
+  };
+
+  // While the child is active/starting, runtimeStatusCard must still be injected into the prompt.
+  const activeTurn = await f.app.agentLoop.runInput(parent.input('while child active'));
+  const activeRecipe = await readLatestRecipe(activeTurn.turnId);
+  const activeReminder = projectTurnReminder(activeRecipe);
+  assert.match(activeReminder?.content ?? '', /Conversation child tasks and current-turn processes/);
+  assert.match(activeReminder?.content ?? '', /activeChildren=1/);
+  const stateAfterActive = await readCurrentConversationContextHandleState(f.app.database, f.app.contentStore, parent.id);
+  const highWaterAfterActive = stateAfterActive.catalog.allocationHighWater?.child ?? 0;
+
+  // Once the child settles to idle (no active work/queued input/awaiting handling/pending question/running process),
+  // consecutive idle turns omit runtimeStatusCard completely and never mint phantom A# handles or bump highWater.
+  await f.app.turns.terminal({
+    source: { kind: 'internal', key: `${child.childTurnId}-done` },
+    turnId: child.childTurnId,
+    terminalStatus: 'completed',
+    reason: 'done'
+  });
+  await f.app.runtime.children.observeTurnTerminal(child.childExecutionId, child.childTurnId);
+
+  const idleTurn1 = await f.app.agentLoop.runInput(parent.input('after child settled 1'));
+  const idleRecipe1 = await readLatestRecipe(idleTurn1.turnId);
+  assert.equal(idleRecipe1.runtimeStatusCard, undefined);
+  assert.equal(projectTurnReminder(idleRecipe1), undefined);
+  assert.deepEqual(
+    (idleRecipe1.modelHandleCatalogReference?.addedEntries ?? []).filter(entry => entry.kind === 'child'),
+    []
+  );
+  const stateAfterIdle1 = await readCurrentConversationContextHandleState(f.app.database, f.app.contentStore, parent.id);
+  assert.equal(stateAfterIdle1.catalog.allocationHighWater?.child ?? 0, highWaterAfterActive);
+
+  const idleTurn2 = await f.app.agentLoop.runInput(parent.input('after child settled 2'));
+  const idleRecipe2 = await readLatestRecipe(idleTurn2.turnId);
+  assert.equal(idleRecipe2.runtimeStatusCard, undefined);
+  assert.deepEqual(
+    (idleRecipe2.modelHandleCatalogReference?.addedEntries ?? []).filter(entry => entry.kind === 'child'),
+    []
+  );
+  const stateAfterIdle2 = await readCurrentConversationContextHandleState(f.app.database, f.app.contentStore, parent.id);
+  assert.equal(stateAfterIdle2.catalog.allocationHighWater?.child ?? 0, highWaterAfterActive);
+
+  // When a child's A1 handle is already established in Context (e.g., via run_agent output in conversation),
+  // an idle turn that omits runtimeStatusCard still resolves childRef=A1 cleanly with zero added child entries.
+  const idleTurn3 = await f.app.agentLoop.runInput({
+    ...parent.input('mention established bridge'),
+    content: JSON.stringify({ answerBridgeId: child.answerBridgeId })
+  });
+  const idleRecipe3 = await readLatestRecipe(idleTurn3.turnId);
+  assert.equal(idleRecipe3.runtimeStatusCard, undefined);
+  const catalog3 = await resolveFrozenModelHandleCatalog(f.app.database, f.app.contentStore, idleRecipe3);
+  const establishedRef = modelHandleRef(catalog3, 'child', child.answerBridgeId);
+  assert.ok(establishedRef, 'child handle referenced in conversation must resolve');
+
+  // Next idle turn still preserves that exact established handle with zero new child allocations.
+  const idleTurn4 = await f.app.agentLoop.runInput(parent.input('follow up after established handle'));
+  const idleRecipe4 = await readLatestRecipe(idleTurn4.turnId);
+  assert.equal(idleRecipe4.runtimeStatusCard, undefined);
+  assert.deepEqual(
+    (idleRecipe4.modelHandleCatalogReference?.addedEntries ?? []).filter(entry => entry.kind === 'child'),
+    []
+  );
+  const catalog4 = await resolveFrozenModelHandleCatalog(f.app.database, f.app.contentStore, idleRecipe4);
+  assert.equal(modelHandleRef(catalog4, 'child', child.answerBridgeId), establishedRef);
+  assert.equal(
+    resolveModelToolArguments('run_agent', { operation: 'read', childRef: establishedRef }, catalog4).answerBridgeId,
+    child.answerBridgeId
+  );
+});
