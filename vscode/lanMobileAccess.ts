@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import * as vscode from 'vscode';
 import type { ApplicationFacade } from './ApplicationFacade';
 import type { ApplicationStartup } from './ApplicationStartup';
@@ -504,7 +505,7 @@ export class LanMobileAccessServer {
     fs.createReadStream(file).pipe(response);
   }
 
-  private sendLocalImage(response: http.ServerResponse, encodedPath: string): void {
+  private async sendLocalImage(response: http.ServerResponse, encodedPath: string): Promise<void> {
     let decoded: string;
     try { decoded = decodeURIComponent(encodedPath); } catch { decoded = ''; }
     // Windows 上映射成 `/E:/...`，去掉开头的斜杠才是盘符路径。
@@ -515,7 +516,7 @@ export class LanMobileAccessServer {
       return;
     }
     response.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
-    fs.createReadStream(file).pipe(response);
+    await pipeline(fs.createReadStream(file), response);
   }
 
   private sendJson(response: http.ServerResponse, value: unknown, status = 200): void {
