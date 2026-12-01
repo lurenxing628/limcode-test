@@ -66,6 +66,8 @@ const session = useSessionStore();
 const { feed, conversationId, projection, ensureDetails, completeMessageContent } = useReliableConversation();
 const {
   retryMessageFrom,
+  canSwitchRunningRetryModel,
+  switchRunningRetryModel,
   deleteMessagesFrom,
   forkConversationFrom,
   compressContext,
@@ -432,6 +434,10 @@ const activeTurnRequests = computed(() => {
     .sort((left, right) => reliableInteger(right.request_seq) - reliableInteger(left.request_seq));
 });
 const latestActiveTurnRequest = computed(() => activeTurnRequests.value[0]);
+const retrySwitchModelRequestId = computed(() => {
+  const requestId = reliableText(latestActiveTurnRequest.value?.id);
+  return requestId && canSwitchRunningRetryModel(requestId) ? requestId : undefined;
+});
 const retryNow = ref(Date.now());
 const retryClock = createReliableRetryClock((now) => { retryNow.value = now; });
 watch(() => {
@@ -1040,6 +1046,8 @@ function messageRenderKey(message: MessageRecord): string {
           role="status"
         >
           {{ retryBoundaryLabel }}
+          <button v-if="retrySwitchModelRequestId" type="button"
+            @click="switchRunningRetryModel(retrySwitchModelRequestId)">按当前模型重试</button>
         </p>
         <MessageItem
           :message="displayedMessage(row.message)"
@@ -1124,6 +1132,8 @@ function messageRenderKey(message: MessageRecord): string {
       role="status"
     >
       {{ retryBoundaryLabel }}
+      <button v-if="retrySwitchModelRequestId" type="button"
+        @click="switchRunningRetryModel(retrySwitchModelRequestId)">按当前模型重试</button>
     </p>
     <template v-if="!hasLaterSegment">
       <div v-for="echo in unlocatedSubmissionEchoes" :key="echo.submission.commandId"
@@ -1260,7 +1270,8 @@ function messageRenderKey(message: MessageRecord): string {
   gap: var(--space-2);
 }
 
-.reliable-fork-ready button {
+.reliable-fork-ready button,
+.reliable-retry-boundary button {
   padding: 1px var(--space-2);
   border: 1px solid var(--vscode-panel-border);
   border-radius: var(--radius-sm);
@@ -1271,11 +1282,15 @@ function messageRenderKey(message: MessageRecord): string {
 }
 
 .reliable-fork-ready button:hover,
-.reliable-fork-ready button:focus-visible {
+.reliable-fork-ready button:focus-visible,
+.reliable-retry-boundary button:hover,
+.reliable-retry-boundary button:focus-visible {
   outline: 1px solid color-mix(in srgb, var(--vscode-foreground) 45%, transparent);
   outline-offset: 1px;
   background: color-mix(in srgb, var(--vscode-editor-background) 92%, var(--vscode-foreground) 8%);
 }
+
+.reliable-retry-boundary button { margin-left: var(--space-2); }
 
 .reliable-message-empty-container {
   padding: var(--space-6) var(--conversation-content-padding-right, var(--space-4))
