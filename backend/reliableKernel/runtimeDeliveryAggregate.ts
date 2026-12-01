@@ -251,7 +251,6 @@ const CORRUPTED_DELIVERY_OR_WAKE_PROBE_SQL = `
        OR length(w.acknowledged_at) = 0
        OR w.claim_owner_host_boot_id IS NOT NULL
        OR w.claim_expires_at IS NOT NULL
-       OR d.state IN ('failed', 'pending')
      )
    )
    OR (
@@ -423,7 +422,8 @@ export function reconcileCorruptedRuntimeDeliveriesOnOpen(
          AND (failure_reason IS NULL OR length(failure_reason) = 0)
     `).run({ now, reason: CORRUPTED_CONSUMED_DELIVERY_REASON }).changes);
 
-    // 6. Wake whose delivery is failed while wake was left pending/claimed or acknowledged-without-timestamp: dead-letter it.
+    // 6. Dead-letter unfinished or corrupt wakes whose delivery failed. A valid ACK may predate
+    //    cancellation of its queued delivery and remains the committed wake result.
     repairedWakes += Number(database.prepare(`
       UPDATE runtime_delivery_wake
          SET state = 'dead_letter',
@@ -443,10 +443,23 @@ export function reconcileCorruptedRuntimeDeliveriesOnOpen(
           WHERE d.id = runtime_delivery_wake.delivery_id
             AND d.state = 'failed'
        )
-         AND state IN ('pending', 'claimed', 'acknowledged')
+         AND (
+           state IN ('pending', 'claimed')
+           OR (
+             state = 'acknowledged'
+             AND (
+               acknowledged_at IS NULL
+               OR length(acknowledged_at) = 0
+               OR claim_owner_host_boot_id IS NOT NULL
+               OR claim_expires_at IS NOT NULL
+             )
+           )
+         )
     `).run({ now, reason: CORRUPTED_DELIVERY_WAKE_REASON }).changes);
 
-    // 7. Acknowledged wake missing acknowledged_at or retaining claim fields while delivery is consumed: normalize it.
+    // 7. Normalize corrupt ACK fields without reopening the wake. ACK confirms scheduling, not
+    //    input consumption: a queued continuation or an exhausted automatic-wake budget leaves
+    //    its delivery pending, and recovery must preserve that settled wake.
     repairedWakes += Number(database.prepare(`
       UPDATE runtime_delivery_wake
          SET acknowledged_at = COALESCE(NULLIF(acknowledged_at, ''), NULLIF(updated_at, ''), NULLIF(created_at, ''), @now),
@@ -463,28 +476,11 @@ export function reconcileCorruptedRuntimeDeliveriesOnOpen(
            SELECT 1
              FROM runtime_delivery AS d
             WHERE d.id = runtime_delivery_wake.delivery_id
-              AND d.state = 'consumed'
+              AND d.state IN ('pending', 'consumed')
          )
     `).run({ now }).changes);
 
-    // 8. Acknowledged wake while delivery is still pending (or retaining claim fields / missing timestamp): return wake to pending.
-    repairedWakes += Number(database.prepare(`
-      UPDATE runtime_delivery_wake
-         SET state = 'pending',
-             acknowledged_at = NULL,
-             claim_owner_host_boot_id = NULL,
-             claim_expires_at = NULL,
-             updated_at = @now
-       WHERE state = 'acknowledged'
-         AND EXISTS (
-           SELECT 1
-             FROM runtime_delivery AS d
-            WHERE d.id = runtime_delivery_wake.delivery_id
-              AND d.state = 'pending'
-         )
-    `).run({ now }).changes);
-
-    // 9. Orphan acknowledged wake (delivery missing) with corrupt fields, or dead-letter wake missing last_error: normalize to dead_letter.
+    // 8. Orphan acknowledged wake (delivery missing) with corrupt fields, or dead-letter wake missing last_error: normalize to dead_letter.
     repairedWakes += Number(database.prepare(`
       UPDATE runtime_delivery_wake
          SET state = 'dead_letter',
