@@ -4,6 +4,7 @@ import { createModelHandleTextProjection } from './modelHandleTextProjection';
 import { commandToolMode } from '../../shared/commandToolArguments';
 import { isEmptyToolArgument, ToolArgumentError } from '../../shared/toolArgumentUtils';
 import { compactReadFileToolArguments } from '../world/modules/tools/definitions/readFile';
+import { ANTIGRAVITY_TOOL_NAME } from '../world/modules/tools/definitions/antigravity';
 import { selectCollaborationToolArguments } from './collaborationToolDispatcher';
 
 export type ModelHandleKind = 'attachment' | 'process' | 'cursor' | 'child' | 'workEnvironment'
@@ -835,7 +836,7 @@ export function projectKnownToolValue(
   const record = asRecord(projected);
   if (!record) return projected;
 
-  if (toolName === 'bash' || toolName === 'shell') {
+  if (toolName === 'bash' || toolName === 'shell' || toolName === ANTIGRAVITY_TOOL_NAME) {
     const hasMore = record.hasMore === true;
     const running = record.status === 'running' || record.status === 'background_started'
       || record.complete === false;
@@ -879,6 +880,8 @@ export function resolveModelToolArguments(
     }
   } else if (toolName === 'bash' || toolName === 'shell') {
     resolveCommandArguments(toolName, record, catalog);
+  } else if (toolName === ANTIGRAVITY_TOOL_NAME) {
+    resolveAntigravityArguments(toolName, record, catalog);
   } else if (toolName === 'run_agent' || toolName === 'read_agent_answer') {
     const operation = typeof record.operation === 'string' ? record.operation.trim() : '';
     const ignoresChild = toolName === 'run_agent' && (operation === 'spawn' || operation === 'list');
@@ -1229,6 +1232,45 @@ function resolveCommandArguments(toolName: string, record: Record<string, unknow
   if (mode === 'output') replaceRef(toolName, record, 'cursor', 'outputHandle', 'cursor', catalog);
 }
 
+/**
+ * antigravity runs a new task by default (operation=start); processRef and cursor only observe or
+ * stop an existing background process. Report misuse with model-facing handle names, never raw IDs.
+ */
+function resolveAntigravityArguments(toolName: string, record: Record<string, unknown>, catalog: PreparedModelHandleCatalog): void {
+  if (isEmptyToolArgument(record.processId) || (typeof record.processId === 'string' && !record.processId.trim())) delete record.processId;
+  if (isEmptyToolArgument(record.outputHandle) || (typeof record.outputHandle === 'string' && !record.outputHandle.trim())) delete record.outputHandle;
+  if ('processId' in record) throw canonicalArgumentError(toolName, 'processId', 'processRef', 'process');
+  if ('outputHandle' in record) throw canonicalArgumentError(toolName, 'outputHandle', 'cursor', 'cursor');
+  const explicitOp = optionalText(record.operation);
+  const operation = explicitOp ?? 'start';
+  if (operation === 'start' || operation === 'send') {
+    const opText = explicitOp ? `operation=${operation}` : '未传 operation 时默认按 operation=start 启动新任务';
+    if ('processRef' in record) {
+      const ref = optionalText(record.processRef);
+      const known = ref && modelHandleTarget(catalog, 'process', ref) ? ref : undefined;
+      rejectArgument('process', 'processRef',
+        `processRef 只用于 operation=read（查看进度）或 operation=stop（停止运行），${opText}。`
+        + (known ? `要查看或停止 ${known}，请同时传 operation=read 或 operation=stop。` : '发起新任务或续接对话时不要传 processRef。'));
+    }
+    if ('cursor' in record) {
+      rejectArgument('cursor', 'cursor', `cursor 只用于 operation=read 的分页读取；${opText}。`);
+    }
+    return;
+  }
+  if (operation === 'read' || operation === 'stop') {
+    if (!('processRef' in record)) {
+      rejectArgument('process', 'processRef',
+        `operation=${operation} 需要 processRef：请传之前 ${toolName} 结果或后台完成通知中给出的${shortRefForm('process')}。`);
+    }
+    replaceRef(toolName, record, 'processRef', 'processId', 'process', catalog);
+    if (operation === 'read') {
+      replaceRef(toolName, record, 'cursor', 'outputHandle', 'cursor', catalog);
+    } else if ('cursor' in record) {
+      rejectArgument('cursor', 'cursor', 'cursor 只用于 operation=read 的分页读取；operation=stop 不接受 cursor。');
+    }
+  }
+}
+
 /** Joins a kind label and a following noun, keeping a space after a Latin word such as "Agent". */
 function kindNoun(kind: ModelHandleKind, noun: string): string {
   const label = handleKindLabel(kind);
@@ -1295,7 +1337,8 @@ function modelReferenceKeys(toolName: string, record: Record<string, unknown>): 
   switch (toolName) {
     case 'read': return ['attachmentRef'];
     case 'bash':
-    case 'shell': return ['processRef', 'cursor'];
+    case 'shell':
+    case ANTIGRAVITY_TOOL_NAME: return ['processRef', 'cursor'];
     case 'run_agent':
     case 'read_agent_answer': return ['childRef', 'childRefs'];
     case SWITCH_WORK_ENVIRONMENT_TOOL_NAME: return ['workEnvironmentRef'];
