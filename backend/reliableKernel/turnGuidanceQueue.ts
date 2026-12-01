@@ -431,14 +431,41 @@ export class TurnGuidanceQueueOperations {
     conversationId: string,
     intentId: string
   ): Promise<CurrentGuidanceIntent | null> {
+    const resolved = await this.resolveOrdinaryGuidanceIntent(conversationId, intentId, {
+      checkQueueStateEarly: true
+    });
+    return resolved.kind === 'queued' ? resolved.current : null;
+  }
+
+  private async currentGuidanceIntent(conversationId: string, intentId: string): Promise<CurrentGuidanceIntent> {
+    const resolved = await this.resolveOrdinaryGuidanceIntent(conversationId, intentId, {
+      checkQueueStateEarly: false
+    });
+    if (resolved.kind === 'non_ordinary') {
+      throw new Error(`TurnIntent ${intentId} is not an ordinary queued guidance message.`);
+    }
+    if (resolved.kind === 'not_queued') {
+      throw new GuidanceControlConflictError(conversationId, intentId);
+    }
+    return resolved.current;
+  }
+
+  private async resolveOrdinaryGuidanceIntent(
+    conversationId: string,
+    intentId: string,
+    options: { checkQueueStateEarly: boolean }
+  ): Promise<
+    | { kind: 'non_ordinary' }
+    | { kind: 'not_queued' }
+    | { kind: 'queued'; current: CurrentGuidanceIntent }
+  > {
     const intent = await this.deps.requireExisting('TurnIntent', intentId);
-    if (
-      intent.conversation_id !== conversationId
-      || intent.state !== TURN_INTENT_STATE_QUEUED
-      || intent.turn_id !== null
-    ) return null;
+    if (intent.conversation_id !== conversationId) return { kind: 'non_ordinary' };
+    const isQueued = intent.state === TURN_INTENT_STATE_QUEUED && intent.turn_id === null;
+    if (options.checkQueueStateEarly && !isQueued) return { kind: 'not_queued' };
+
     const childLinks = await this.deps.listRows('ChildExecutionIntentLink', { turn_intent_id: intentId }, 1);
-    if (childLinks.length > 0) return null;
+    if (childLinks.length > 0) return { kind: 'non_ordinary' };
     const revisions = await listAllDomainRows(this.deps.database, 'TurnIntentRevision', { intent_id: intentId });
     if (revisions.length === 0) throw new Error(`TurnIntent ${intentId} has no content revision.`);
     const currentRevision = [...revisions].sort((left, right) => {
@@ -455,29 +482,33 @@ export class TurnGuidanceQueueOperations {
     if (intentContent.content_type === TURN_INTENT_ENVELOPE_CONTENT_TYPE) {
       const value = JSON.parse((await this.deps.contentStore.read(intentContent)).toString('utf8')) as unknown;
       const envelope = parseInputTurnIntentEnvelope(value);
-      if (!envelope) return null;
+      if (!envelope) return { kind: 'non_ordinary' };
+      // Check queue state after confirming this really is an ordinary guidance message, and before
+      // reading messageContentObjectId: non-guidance queued intents (retry / runtime continuation /
+      // child) keep returning non_ordinary for relocatedWorkSettlement, while already-admitted or
+      // already-cancelled ordinary guidance reports GuidanceControlConflictError without extra I/O.
+      if (!isQueued) return { kind: 'not_queued' };
       messageContent = await this.deps.readContentObject(envelope.messageContentObjectId);
       position = envelope.guidance.position;
       hold = envelope.guidance.hold;
+    } else if (!isQueued) {
+      return { kind: 'not_queued' };
     }
     return {
-      intent,
-      revisions,
-      currentRevision,
-      currentRevisionSeq: requireBigInt(
-        currentRevision.revision_seq,
-        'TurnIntentRevision.revision_seq'
-      ).toString(),
-      messageContent,
-      position,
-      hold
+      kind: 'queued',
+      current: {
+        intent,
+        revisions,
+        currentRevision,
+        currentRevisionSeq: requireBigInt(
+          currentRevision.revision_seq,
+          'TurnIntentRevision.revision_seq'
+        ).toString(),
+        messageContent,
+        position,
+        hold
+      }
     };
-  }
-
-  private async currentGuidanceIntent(conversationId: string, intentId: string): Promise<CurrentGuidanceIntent> {
-    const current = await this.maybeCurrentGuidanceIntent(conversationId, intentId);
-    if (!current) throw new Error(`TurnIntent ${intentId} is not an ordinary queued guidance message.`);
-    return current;
   }
 
   private requireExpectedGuidanceRevision(current: CurrentGuidanceIntent, expectedRevisionSeq: string): void {

@@ -409,6 +409,90 @@ export const scenario2 = async () => {
     });
     const [cancelledRow] = await listRows(firstApp.database, 'TurnIntent', { id: cancelled.intentId });
     assert.equal(cancelledRow.state, 'cancelled');
+    // Racing edit / hold / cancel against an already-cancelled or already-admitted ordinary
+    // guidance intent must report GuidanceControlConflictError rather than an internal raw error.
+    await assert.rejects(
+      firstApp.turns.editGuidance({
+        source: { kind: 'command', key: 'guidance-controls-edit-after-cancel' },
+        conversationId,
+        intentId: cancelled.intentId,
+        expectedRevisionSeq: await currentIntentRevisionSeq(firstApp.database, cancelled.intentId),
+        text: 'late edit after cancel'
+      }),
+      (error) => error?.code === 'GUIDANCE_CONTROL_CONFLICT'
+    );
+    await assert.rejects(
+      firstApp.turns.setGuidanceHold({
+        source: { kind: 'command', key: 'guidance-controls-hold-after-admit' },
+        conversationId,
+        intentId: active.intentId,
+        expectedRevisionSeq: await currentIntentRevisionSeq(firstApp.database, active.intentId),
+        hold: 'paused'
+      }),
+      (error) => error?.code === 'GUIDANCE_CONTROL_CONFLICT'
+    );
+    await assert.rejects(
+      firstApp.turns.cancelGuidance({
+        source: { kind: 'command', key: 'guidance-controls-cancel-after-admit' },
+        conversationId,
+        intentId: active.intentId,
+        expectedRevisionSeq: await currentIntentRevisionSeq(firstApp.database, active.intentId)
+      }),
+      (error) => error?.code === 'GUIDANCE_CONTROL_CONFLICT'
+    );
+    // Structural mismatches (wrong conversation or non-guidance queued intent) must keep throwing
+    // the structural error expected by relocatedWorkSettlement rather than GUIDANCE_CONTROL_CONFLICT.
+    await assert.rejects(
+      firstApp.turns.editGuidance({
+        source: { kind: 'command', key: 'guidance-controls-wrong-conversation' },
+        conversationId: 'other-conversation',
+        intentId: paused.intentId,
+        expectedRevisionSeq: await currentIntentRevisionSeq(firstApp.database, paused.intentId),
+        text: 'wrong conversation'
+      }),
+      (error) => /not an ordinary queued guidance message/.test(String(error?.message))
+        && error?.code !== 'GUIDANCE_CONTROL_CONFLICT'
+    );
+    const nonGuidanceEnvelope = await firstApp.contentStore.ingest(
+      firstApp.database,
+      JSON.stringify({ version: 1, kind: 'runtime_continuation', sourceTurnId: active.turnId }),
+      'application/vnd.limcode.turn-intent+json'
+    );
+    const nonGuidanceIntentId = 'turn-intent-non-guidance-check';
+    const nonGuidanceTs = cancelledRow.updated_at;
+    await firstApp.database.transaction([
+      kernel.DOMAIN_REPOSITORIES.domain('TurnIntent').insert({
+        id: nonGuidanceIntentId,
+        conversation_id: conversationId,
+        turn_id: null,
+        state: 'queued',
+        created_at: nonGuidanceTs,
+        updated_at: nonGuidanceTs
+      }),
+      kernel.DOMAIN_REPOSITORIES.domain('TurnIntentRevision').insert({
+        id: 'turn-intent-rev-non-guidance-check',
+        intent_id: nonGuidanceIntentId,
+        revision_seq: 1n,
+        content_object_id: nonGuidanceEnvelope.id,
+        created_at: nonGuidanceTs
+      })
+    ]);
+    await assert.rejects(
+      firstApp.turns.cancelGuidance({
+        source: { kind: 'command', key: 'guidance-controls-cancel-non-guidance' },
+        conversationId,
+        intentId: nonGuidanceIntentId,
+        expectedRevisionSeq: '1'
+      }),
+      (error) => /not an ordinary queued guidance message/.test(String(error?.message))
+        && error?.code !== 'GUIDANCE_CONTROL_CONFLICT'
+    );
+    await firstApp.turns.cancelQueuedIntent({
+      source: { kind: 'command', key: 'guidance-controls-cancel-non-guidance-fallback' },
+      conversationId,
+      intentId: nonGuidanceIntentId,
+      expectedRevisionSeq: '1'
+    });
 
     await firstApp.turns.reorderGuidance({
       source: { kind: 'command', key: 'guidance-controls-reorder' },
