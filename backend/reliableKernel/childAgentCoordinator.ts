@@ -831,7 +831,7 @@ export class ReliableChildAgentCoordinator {
         // A parked child has no active dispatch to abort. Its durable stop is a local commit,
         // so externalDataVersion polling cannot wake it; route this exact Turn through its
         // normal ownership/lease checks even when cancelling a local dispatch failed.
-        await this.resumeInterruptedChildTurn(turnId);
+        await this.resumeSignaledChildTurn(turnId);
       }
     }));
     this.dependencies.ownedProcessCleanup?.notify();
@@ -1990,9 +1990,12 @@ export class ReliableChildAgentCoordinator {
     }
   }
 
-  /** A durable interrupt wakes only its still-active generation; foreign owners keep their work. */
-  private async resumeInterruptedChildTurn(turnId: string): Promise<void> {
+  /** A durable local signal wakes its still-active generation; foreign owners keep their work. */
+  private async resumeSignaledChildTurn(turnId: string): Promise<void> {
     if (this.disposing || this.handoff) return;
+    // A reply may arrive while the child is still unwinding into its waiting slot. Preserve that
+    // wake before the first fallible read, just as launch() does after successful lease lookup.
+    if (this.activeTurns.has(turnId)) this.pendingDriveWakes.add(turnId);
     const waiting = this.waitingOwned.get(turnId);
     if (waiting) {
       // Preserve this local wake before any fallible read. A transient failure must leave the
@@ -2430,7 +2433,7 @@ export class ReliableChildAgentCoordinator {
       } finally {
         // Wake a parked current generation before waiting for its durable terminal boundary.
         // Waiting until the foreground deadline would leave a same-Host interrupt unobserved.
-        await this.resumeInterruptedChildTurn(affectedTurnId);
+        await this.resumeSignaledChildTurn(affectedTurnId);
       }
       if (completionPolicy === 'background') {
         this.triggerRecoveryPass();
@@ -2588,7 +2591,8 @@ export class ReliableChildAgentCoordinator {
       } else if (resolvedExisting.length > 0) {
         resolvedExisting.sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id));
         const latest = resolvedExisting[0];
-        if (activeTurnId) await this.resume(activeTurnId).catch(() => false);
+        if (activeTurnId) await this.resumeSignaledChildTurn(activeTurnId)
+          .catch(error => this.reportError(error, 'resume-answered-child', activeTurnId));
         return this.settleOwnTool(input.toolCallId, {
           ok: true,
           operation: 'answer_question',
@@ -2617,7 +2621,8 @@ export class ReliableChildAgentCoordinator {
         childExecutionId: task.childExecutionId
       }
     });
-    await this.resume(childTurnId).catch(() => false);
+    await this.resumeSignaledChildTurn(childTurnId)
+      .catch(error => this.reportError(error, 'resume-answered-child', childTurnId));
     if (!resolution.won) {
       return this.settleOwnTool(input.toolCallId, {
         ok: true,
