@@ -1838,6 +1838,24 @@ export function useChat() {
     });
   }
 
+  function canSwitchRunningRetryModel(modelRequestId: string): boolean {
+    const action = currentConversationAction.value;
+    const feed = reliableConversation.feed;
+    return Boolean(action
+      && feed.records.ModelRequest?.[modelRequestId]?.turn_id === action.operationTurnId
+      && retrySwitchReplacesIdleRetry(
+        action, currentAuthoritySelection().model, feed.records, feed.transientModelRequests
+      ));
+  }
+
+  function switchRunningRetryModel(modelRequestId: string): boolean {
+    if (!canSwitchRunningRetryModel(modelRequestId)) return false;
+    // The original Message was removed when the first retry started. Target this retry's
+    // actual request, which becomes terminal before the existing action queue submits again.
+    return retryMessageFrom(reliableConversation.conversationId.value,
+      { kind: 'model_request', modelRequestId }, currentAuthoritySelection());
+  }
+
   function currentAuthoritySelection(): TurnAuthoritySelection {
     const conversationId = clientState.currentConversationId;
     const agentId = agentStore.activeAgentForConversation(conversationId)?.id.trim() ?? '';
@@ -2015,9 +2033,11 @@ export function useChat() {
         setActionNotice(next.conversationId, HISTORY_COMMAND_CONTEXT_CHANGED_MESSAGE);
         return false;
       }
-      if (retrySwitchReplacesIdleRetry(
-        existing, next, reliableConversation.feed.records, reliableConversation.feed.transientModelRequests
-      )) {
+      if (next.action === 'retry' && next.commandPayload.type === BridgeMessageType.MessageRetryFrom
+        && retrySwitchReplacesIdleRetry(
+          existing, next.commandPayload.payload.model,
+          reliableConversation.feed.records, reliableConversation.feed.transientModelRequests
+        )) {
         // The user changed model/channel and asked again while the prior retry has produced
         // nothing. Its Turn has no committed output to lose, so stop it and submit the new
         // selection instead of making the user stop it by hand.
@@ -2558,6 +2578,8 @@ export function useChat() {
     sendMessage,
     editMessage,
     retryMessageFrom,
+    canSwitchRunningRetryModel,
+    switchRunningRetryModel,
     currentAuthoritySelection,
     deleteMessagesFrom,
     forkConversationFrom,
@@ -2799,17 +2821,15 @@ function sameConversationActionSemantics(
 
 function retrySwitchReplacesIdleRetry(
   existing: ConversationActionState,
-  next: ConversationActionState,
+  after: TurnAuthoritySelection['model'],
   records: ReliableKernelBoundedClientState['records'],
   transient: Record<string, ReliableKernelTransientState>
 ): boolean {
-  if (existing.action !== 'retry' || next.action !== 'retry' || existing.phase !== 'running') return false;
+  if (existing.action !== 'retry' || existing.phase !== 'running') return false;
   const turnId = existing.operationTurnId;
   if (!turnId || interruptTargetHasSettled(records, turnId)) return false;
-  if (existing.commandPayload.type !== BridgeMessageType.MessageRetryFrom
-    || next.commandPayload.type !== BridgeMessageType.MessageRetryFrom) return false;
+  if (existing.commandPayload.type !== BridgeMessageType.MessageRetryFrom) return false;
   const before = existing.commandPayload.payload.model;
-  const after = next.commandPayload.payload.model;
   if (before?.providerConfigId === after?.providerConfigId && before?.model === after?.model) return false;
   return !turnHasCommittedOutput(records, turnId) && !turnHasStreamingOutput(transient, turnId);
 }
