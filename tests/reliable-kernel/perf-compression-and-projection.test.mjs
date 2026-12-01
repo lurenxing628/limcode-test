@@ -382,6 +382,450 @@ test('BoundedClientFeed 跨 210 轮命令收据与主回合滚动淘汰，不触
   assert.equal(Object.keys(clientState.records.Message ?? {}).length, 200);
 });
 
+test('BoundedClientFeed 在 200 消息窗口含 >200 Process 或基线超 200 的根域时不陷入 commit_scope 全量快照风暴', async (t) => {
+  const fixture = await createBehaviorRuntime('feed-process-baseline-no-storm');
+  t.after(() => fixture.close());
+  const scope = await fixture.scope('process-storm-conv');
+  const database = fixture.app.database;
+  const repo = (domain) => kernel.DOMAIN_REPOSITORIES.domain(domain);
+
+  const msgBody = await fixture.app.contentStore.ingest(
+    database,
+    JSON.stringify({ role: 'model', parts: [{ text: 'ran bash commands' }] }),
+    'application/vnd.limcode.message+json'
+  );
+  const argsBody = await fixture.app.contentStore.ingest(
+    database,
+    JSON.stringify({ command: 'echo ok' }),
+    'application/json'
+  );
+  const reqBody = await fixture.app.contentStore.ingest(
+    database,
+    JSON.stringify({}),
+    'application/json'
+  );
+
+  // 1) Seed 1 Turn + 1 Message + 1 ModelRequest + 205 completed Process records in the live window.
+  const baseTs = '2026-11-28T00:00:00.000Z';
+  const seedSteps = [
+    repo('Turn').insert({
+      id: 'turn-seed',
+      conversation_id: scope.id,
+      status: 'terminated',
+      created_at: baseTs,
+      updated_at: baseTs,
+      terminal_at: baseTs
+    }),
+    repo('TurnTermination').insert({
+      id: 'term-seed',
+      turn_id: 'turn-seed',
+      terminal_status: 'completed',
+      reason: 'done',
+      created_at: baseTs
+    }),
+    repo('Message').insert({ id: 'msg-seed', created_at: baseTs, updated_at: baseTs, deleted_at: null }),
+    repo('MessageRevision').insert({
+      id: 'rev-seed',
+      message_id: 'msg-seed',
+      revision_seq: 1n,
+      role: 'model',
+      content_object_id: msgBody.id,
+      created_at: baseTs
+    }),
+    repo('MessageCurrentRevisionLink').insert({
+      id: 'cur-seed',
+      message_id: 'msg-seed',
+      revision_id: 'rev-seed',
+      updated_at: baseTs
+    }),
+    repo('MessagePartOfConversation').insert({
+      id: 'mem-seed',
+      conversation_id: scope.id,
+      message_id: 'msg-seed',
+      message_seq: 200n,
+      created_at: baseTs
+    }),
+    repo('MessageTurnLink').insert({
+      id: 'mtl-seed',
+      message_id: 'msg-seed',
+      turn_id: 'turn-seed',
+      role: 'output',
+      created_at: baseTs
+    }),
+    repo('AuthoritySnapshot').insert({
+      id: 'auth-seed',
+      turn_id: 'turn-seed',
+      content_object_id: reqBody.id,
+      created_at: baseTs
+    }),
+    repo('ModelRequest').insert({
+      id: 'req-seed',
+      turn_id: 'turn-seed',
+      request_seq: 1n,
+      status: 'prepared',
+      terminal_state: null,
+      provider_id: 'openai',
+      model_id: 'test-model',
+      context_window_tokens: 128000n,
+      compression_threshold_tokens: 100000n,
+      estimated_context_tokens: 1000n,
+      authority_snapshot_id: 'auth-seed',
+      settings_snapshot_object_id: null,
+      recipe_object_id: reqBody.id,
+      usage_json: null,
+      stream_stats_json: { attemptSeq: '1', socketGeneration: '0', retryReason: null },
+      created_at: baseTs,
+      updated_at: baseTs
+    }),
+    repo('Operation').insert({
+      id: 'op-seed',
+      owner_kind: 'model_request',
+      owner_id: 'req-seed',
+      operation_seq: 1n,
+      tool_call_id: null,
+      status: 'pending',
+      created_at: baseTs,
+      updated_at: baseTs
+    }),
+    repo('Attempt').insert({
+      id: 'att-seed',
+      operation_id: 'op-seed',
+      attempt_seq: 1n,
+      status: 'pending',
+      created_at: baseTs,
+      updated_at: baseTs,
+      completed_at: null
+    }),
+    repo('ModelRequestMessageLink').insert({
+      id: 'mrml-seed',
+      model_request_id: 'req-seed',
+      message_id: 'msg-seed',
+      created_at: baseTs
+    })
+  ];
+  for (let i = 1; i <= 199; i += 1) {
+    const pad = String(i).padStart(4, '0');
+    const ts = new Date(Date.UTC(2026, 10, 27, 23, 0, i)).toISOString();
+    seedSteps.push(
+      repo('Turn').insert({
+        id: `turn-hist-${pad}`,
+        conversation_id: scope.id,
+        status: 'terminated',
+        created_at: ts,
+        updated_at: ts,
+        terminal_at: ts
+      }),
+      repo('TurnTermination').insert({
+        id: `term-hist-${pad}`,
+        turn_id: `turn-hist-${pad}`,
+        terminal_status: 'completed',
+        reason: 'done',
+        created_at: ts
+      })
+    );
+    // Keep the oldest 2 parent turns unreferenced so evictOverflowLeafAndTurnWindows drops Turn
+    // from 205 -> 203 on the first commit, letting us verify snapshotBaselineCounts ratchets down.
+    if (i > 2) {
+      seedSteps.push(
+        repo('Message').insert({ id: `msg-hist-${pad}`, created_at: ts, updated_at: ts, deleted_at: null }),
+        repo('MessageRevision').insert({
+          id: `rev-hist-${pad}`,
+          message_id: `msg-hist-${pad}`,
+          revision_seq: 1n,
+          role: 'model',
+          content_object_id: msgBody.id,
+          created_at: ts
+        }),
+        repo('MessageCurrentRevisionLink').insert({
+          id: `cur-hist-${pad}`,
+          message_id: `msg-hist-${pad}`,
+          revision_id: `rev-hist-${pad}`,
+          updated_at: ts
+        }),
+        repo('MessagePartOfConversation').insert({
+          id: `mem-hist-${pad}`,
+          conversation_id: scope.id,
+          message_id: `msg-hist-${pad}`,
+          message_seq: BigInt(i),
+          created_at: ts
+        }),
+        repo('MessageTurnLink').insert({
+          id: `mtl-hist-${pad}`,
+          message_id: `msg-hist-${pad}`,
+          turn_id: `turn-hist-${pad}`,
+          role: 'output',
+          created_at: ts
+        })
+      );
+    }
+  }
+  for (let i = 1; i <= 205; i += 1) {
+    const pad = String(i).padStart(4, '0');
+    const ts = new Date(Date.UTC(2026, 10, 28, 0, 0, i)).toISOString();
+    seedSteps.push(
+      repo('ToolCall').insert({
+        id: `tc-${pad}`,
+        turn_id: 'turn-seed',
+        call_seq: BigInt(i),
+        tool_name: 'bash',
+        status: 'terminal',
+        arguments_object_id: argsBody.id,
+        created_at: ts,
+        updated_at: ts
+      }),
+      repo('ToolCallSourceLink').insert({
+        id: `tcsl-${pad}`,
+        tool_call_id: `tc-${pad}`,
+        model_request_id: 'req-seed',
+        message_id: 'msg-seed',
+        provider_call_id: `call-${pad}`,
+        provider_ordinal: BigInt(i - 1),
+        batch_id: 'batch-seed',
+        batch_ordinal: BigInt(i - 1),
+        thought_signature: null,
+        created_at: ts
+      }),
+      repo('Process').insert({
+        id: `proc-${pad}`,
+        status: 'exited',
+        wrapper_nonce: `nonce-${pad}`,
+        wrapper_pid: BigInt(1000 + i),
+        child_pid: BigInt(2000 + i),
+        process_group_id: null,
+        start_fingerprint: `fp-${pad}`,
+        command_digest: `digest-${pad}`,
+        spool_locator: `spool-${pad}`,
+        retained_bytes: 0n,
+        retained_chunks: 0n,
+        dropped_bytes: 0n,
+        truncated: 0n,
+        started_at: ts,
+        updated_at: ts,
+        completed_at: ts
+      }),
+      repo('ProcessOriginLink').insert({
+        id: `pol-${pad}`,
+        process_id: `proc-${pad}`,
+        tool_call_id: `tc-${pad}`,
+        created_at: ts
+      })
+    );
+  }
+  for (let i = 1; i <= 5; i += 1) {
+    const pad = String(i).padStart(4, '0');
+    const ts = new Date(Date.UTC(2026, 10, 28, 0, 4, i)).toISOString();
+    const childScope = await fixture.scope(`process-storm-child-${i}`);
+    seedSteps.push(
+      repo('ChildExecution').insert({
+        id: `ce-${pad}`,
+        child_conversation_id: childScope.id,
+        status: 'running',
+        created_at: ts,
+        updated_at: ts
+      }),
+      repo('ChildExecutionParentLink').insert({
+        id: `cepl-${pad}`,
+        child_execution_id: `ce-${pad}`,
+        source_tool_call_id: `tc-${pad}`,
+        parent_child_execution_id: null,
+        parent_turn_id: 'turn-seed',
+        created_at: ts
+      }),
+      repo('Turn').insert({
+        id: `child-turn-${pad}`,
+        conversation_id: childScope.id,
+        status: 'terminated',
+        created_at: ts,
+        updated_at: ts,
+        terminal_at: ts
+      }),
+      repo('TurnTermination').insert({
+        id: `child-term-${pad}`,
+        turn_id: `child-turn-${pad}`,
+        terminal_status: 'completed',
+        reason: 'done',
+        created_at: ts
+      }),
+      repo('ChildExecutionTurnLink').insert({
+        id: `cetl-${pad}`,
+        child_execution_id: `ce-${pad}`,
+        turn_seq: 1n,
+        turn_id: `child-turn-${pad}`,
+        created_at: ts
+      })
+    );
+  }
+  await database.transaction(seedSteps);
+
+  // 2) Connect feed and verify initial snapshot delivers all 205 processes.
+  const frames = [];
+  let clientState = createEmptyReliableKernelClientState();
+  const feed = new kernel.BoundedClientFeed(database);
+  t.after(() => feed.close());
+  const connection = await feed.connect({
+    activeConversationId: scope.id,
+    send: (frame) => {
+      frames.push(frame);
+      const applied = applyReliableKernelDataMessage(clientState, frame);
+      assert.equal(applied.snapshotRequired, false);
+      clientState = applied.state;
+      setImmediate(() => {
+        try {
+          feed.acknowledge(applied.ack);
+        } catch {
+          // Ignore ack after close.
+        }
+      });
+    }
+  });
+
+  // 3) Commit 5 subsequent updates (including new Process #206..#210 and ordinary Conversation touches).
+  for (let i = 206; i <= 210; i += 1) {
+    const pad = String(i).padStart(4, '0');
+    const ts = new Date(Date.UTC(2026, 10, 28, 0, 5, i - 200)).toISOString();
+    await database.transaction([
+      repo('ToolCall').insert({
+        id: `tc-${pad}`,
+        turn_id: 'turn-seed',
+        call_seq: BigInt(i),
+        tool_name: 'bash',
+        status: 'terminal',
+        arguments_object_id: argsBody.id,
+        created_at: ts,
+        updated_at: ts
+      }),
+      repo('ToolCallSourceLink').insert({
+        id: `tcsl-${pad}`,
+        tool_call_id: `tc-${pad}`,
+        model_request_id: 'req-seed',
+        message_id: 'msg-seed',
+        provider_call_id: `call-${pad}`,
+        provider_ordinal: BigInt(i - 1),
+        batch_id: 'batch-seed',
+        batch_ordinal: BigInt(i - 1),
+        thought_signature: null,
+        created_at: ts
+      }),
+      repo('Process').insert({
+        id: `proc-${pad}`,
+        status: 'exited',
+        wrapper_nonce: `nonce-${pad}`,
+        wrapper_pid: BigInt(1000 + i),
+        child_pid: BigInt(2000 + i),
+        process_group_id: null,
+        start_fingerprint: `fp-${pad}`,
+        command_digest: `digest-${pad}`,
+        spool_locator: `spool-${pad}`,
+        retained_bytes: 0n,
+        retained_chunks: 0n,
+        dropped_bytes: 0n,
+        truncated: 0n,
+        started_at: ts,
+        updated_at: ts,
+        completed_at: ts
+      }),
+      repo('ProcessOriginLink').insert({
+        id: `pol-${pad}`,
+        process_id: `proc-${pad}`,
+        tool_call_id: `tc-${pad}`,
+        created_at: ts
+      }),
+      repo('Conversation').update(scope.id, { updated_at: ts })
+    ]);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+
+  const waitFeedDrained = async (predicate = () => true) => {
+    const deadline = Date.now() + 5_000;
+    while (
+      !predicate()
+      || feed.inspectSession(connection.sessionId).inflightMessageSeq !== null
+      || feed.inspectSession(connection.sessionId).queuedBatches > 0
+    ) {
+      if (Date.now() > deadline) throw new Error('Client feed did not drain in time');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  await waitFeedDrained(() => Object.keys(clientState.records.Process ?? {}).length === 210);
+
+  assert.equal(
+    frames.filter((frame) => frame.type === 'reliable-kernel.snapshot').length,
+    1,
+    'initial >200 Process & Turn baseline + Process growth must stay incremental without extra snapshots'
+  );
+  assert.ok(
+    frames.filter((frame) => frame.type === 'reliable-kernel.changes').length >= 1,
+    'subsequent commits must flow as incremental changes'
+  );
+  assert.equal(Object.keys(clientState.records.Process ?? {}).length, 210);
+  // 205 initial turns minus 2 unreferenced historical turns evicted on first commit -> baseline ratchets to 203.
+  assert.equal(Object.keys(clientState.records.Turn ?? {}).length, 203);
+
+  // 4) Adding a 6th referenced child Turn grows Turn from 203 -> 204 (< original 205 baseline,
+  // but > ratcheted 203 baseline), so commit_scope must trigger a fresh snapshot; afterwards,
+  // another unrelated commit must remain incremental against the updated 204 baseline.
+  const childScope6 = await fixture.scope('process-storm-child-6');
+  const growthTs = new Date(Date.UTC(2026, 10, 28, 0, 6, 1)).toISOString();
+  await database.transaction([
+    repo('ChildExecution').insert({
+      id: 'ce-0006',
+      child_conversation_id: childScope6.id,
+      status: 'running',
+      created_at: growthTs,
+      updated_at: growthTs
+    }),
+    repo('ChildExecutionParentLink').insert({
+      id: 'cepl-0006',
+      child_execution_id: 'ce-0006',
+      source_tool_call_id: 'tc-0006',
+      parent_child_execution_id: null,
+      parent_turn_id: 'turn-seed',
+      created_at: growthTs
+    }),
+    repo('Turn').insert({
+      id: 'child-turn-0006',
+      conversation_id: childScope6.id,
+      status: 'terminated',
+      created_at: growthTs,
+      updated_at: growthTs,
+      terminal_at: growthTs
+    }),
+    repo('TurnTermination').insert({
+      id: 'child-term-0006',
+      turn_id: 'child-turn-0006',
+      terminal_status: 'completed',
+      reason: 'done',
+      created_at: growthTs
+    }),
+    repo('ChildExecutionTurnLink').insert({
+      id: 'cetl-0006',
+      child_execution_id: 'ce-0006',
+      turn_seq: 1n,
+      turn_id: 'child-turn-0006',
+      created_at: growthTs
+    })
+  ]);
+  await waitFeedDrained(() => Boolean(clientState.records.ChildExecution?.['ce-0006']));
+  assert.equal(
+    frames.filter((frame) => frame.type === 'reliable-kernel.snapshot').length,
+    2,
+    'growing Turn above the ratcheted baseline (203 -> 204) must trigger a single commit_scope snapshot'
+  );
+
+  const followUpTs = new Date(Date.UTC(2026, 10, 28, 0, 6, 2)).toISOString();
+  await database.transaction([
+    repo('Conversation').update(scope.id, { updated_at: followUpTs })
+  ]);
+  await waitFeedDrained(() => clientState.records.Conversation?.[scope.id]?.updated_at === followUpTs);
+  assert.equal(
+    frames.filter((frame) => frame.type === 'reliable-kernel.snapshot').length,
+    2,
+    'unrelated commit after the refreshed snapshot must remain incremental'
+  );
+  // Refreshed snapshot loads 206 turns (200 parent + 6 child); follow-up commit evicts the 2 unreferenced parent turns -> 204.
+  assert.equal(Object.keys(clientState.records.Turn ?? {}).length, 204);
+});
+
 test('SQLite 关键投影查询无全表扫描，且消息计数支持带序号增量推进', (t) => {
   const f = projectionDatabase(t);
   f.conversation('conv-a');
@@ -443,6 +887,38 @@ test('SQLite 关键投影查询无全表扫描，且消息计数支持带序号�
      ORDER BY conversation.updated_at DESC, conversation.id DESC
   `, { seed0: 'conv-a' });
   assert.doesNotMatch(pageConvPlan, /SCAN conversation\b/);
+
+  const nonterminalToolsPlan = explainDetails(`
+    SELECT call.*
+      FROM tool_call AS call INDEXED BY ix_tool_call_02
+      CROSS JOIN turn ON turn.id = call.turn_id
+     WHERE (call.status < 'terminal' OR call.status > 'terminal')
+       AND turn.conversation_id = @conversationId
+     ORDER BY turn.created_at ASC, call.call_seq ASC, call.id ASC
+  `, { conversationId: 'conv-a' });
+  assert.match(nonterminalToolsPlan, /MULTI-INDEX OR/);
+  assert.match(nonterminalToolsPlan, /SEARCH call USING INDEX ix_tool_call_02/);
+  assert.doesNotMatch(nonterminalToolsPlan, /\bSCAN call\b|ix_turn_01/);
+
+  const activeChildrenPlan = explainDetails(`
+    WITH active_children(id) AS (
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status < 'closed'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'closed' AND status < 'needs_human'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'needs_human'
+    )
+    SELECT active.id
+      FROM active_children AS active
+      CROSS JOIN child_execution_parent_link AS parent_link ON parent_link.child_execution_id = active.id
+      CROSS JOIN tool_call AS source_call ON source_call.id = parent_link.source_tool_call_id
+      CROSS JOIN turn AS source_turn ON source_turn.id = source_call.turn_id
+     WHERE source_turn.conversation_id = @conversationId
+  `, { conversationId: 'conv-a' });
+  assert.match(activeChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status<\?\)/);
+  assert.match(activeChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status>\? AND status<\?\)/);
+  assert.match(activeChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status>\?\)/);
+  assert.doesNotMatch(activeChildrenPlan, /\bSCAN child_execution\b|ix_turn_01/);
 
   // Verify CompressionBlock anchor resolution preserves exact highest-position anchor (never flattened to segment_id order).
   const ts = '2026-11-18T00:00:00.000Z';
@@ -531,6 +1007,7 @@ test('sqlite_stat1 空闲偏态 (INDEX_ONE_VALUE) 下关键状态与恢复查询
   // which triggers SQLite `where.c`'s INDEX_ONE_VALUE rule against ordinary `=` / `IN` predicates.
   const poisonedStats = [
     ['tool_call', 'ix_tool_call_02', '25913 25913'],
+    ['child_execution', 'ix_child_execution_02', '5000 5000'],
     ['operation', 'ix_operation_03', '25913 25913'],
     ['effect_intent', 'ix_effect_intent_02', '15575 15575'],
     ['runtime_delivery_wake', 'ix_runtime_delivery_wake_02', '416 416 416'],
@@ -620,6 +1097,40 @@ test('sqlite_stat1 空闲偏态 (INDEX_ONE_VALUE) 下关键状态与恢复查询
   `);
   assert.match(cleanupPlan, /SEARCH source_link USING INDEX/);
   assert.doesNotMatch(cleanupPlan, /SCAN source_link\b/);
+
+  // 3b. Snapshot nonterminal ToolCall and active ChildExecution split-range queries must keep
+  // MULTI-INDEX OR B-tree SEARCH even under poisoned sqlite_stat1 (INDEX_ONE_VALUE).
+  const poisonedNonterminalPlan = explainDetails(`
+    SELECT call.*
+      FROM tool_call AS call INDEXED BY ix_tool_call_02
+      CROSS JOIN turn ON turn.id = call.turn_id
+     WHERE (call.status < 'terminal' OR call.status > 'terminal')
+       AND turn.conversation_id = @conversationId
+     ORDER BY turn.created_at ASC, call.call_seq ASC, call.id ASC
+  `, { conversationId: 'conv-a' });
+  assert.match(poisonedNonterminalPlan, /MULTI-INDEX OR/);
+  assert.match(poisonedNonterminalPlan, /SEARCH call USING INDEX ix_tool_call_02/);
+  assert.doesNotMatch(poisonedNonterminalPlan, /\bSCAN call\b|ix_turn_01/);
+
+  const poisonedChildrenPlan = explainDetails(`
+    WITH active_children(id) AS (
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status < 'closed'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'closed' AND status < 'needs_human'
+      UNION ALL
+      SELECT id FROM child_execution INDEXED BY ix_child_execution_02 WHERE status > 'needs_human'
+    )
+    SELECT active.id
+      FROM active_children AS active
+      CROSS JOIN child_execution_parent_link AS parent_link ON parent_link.child_execution_id = active.id
+      CROSS JOIN tool_call AS source_call ON source_call.id = parent_link.source_tool_call_id
+      CROSS JOIN turn AS source_turn ON source_turn.id = source_call.turn_id
+     WHERE source_turn.conversation_id = @conversationId
+  `, { conversationId: 'conv-a' });
+  assert.match(poisonedChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status<\?\)/);
+  assert.match(poisonedChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status>\? AND status<\?\)/);
+  assert.match(poisonedChildrenPlan, /SEARCH child_execution USING INDEX ix_child_execution_02 \(status>\?\)/);
+  assert.doesNotMatch(poisonedChildrenPlan, /\bSCAN child_execution\b|ix_turn_01/);
 
   // 4. End-to-end runtime database worker smoke check for executeRead closed-range & reconciliation queries.
   const rt = await createBehaviorRuntime('perf-stat1');

@@ -142,6 +142,13 @@ interface ClientFeedSession {
   materializedByDomainFieldValue: Map<string, Set<string>>;
   materializedRecordTemporal: Map<string, string>;
   activeRecordCounts: Map<string, number>;
+  /**
+   * Authoritative per-domain counts produced by the latest snapshot. Closure-bound roots (e.g.
+   * primary Turns plus childTurns, or merged RuntimeDelivery windows) can legitimately start above
+   * CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE; re-requesting snapshots without exceeding that baseline
+   * causes an infinite commit_scope full-snapshot storm on every subsequent commit.
+   */
+  snapshotBaselineCounts: Map<string, number>;
   latestMessageSeq: bigint;
   latestVisibleMessageFloor: bigint;
   messageDisplayFloors: Map<string, bigint>;
@@ -216,6 +223,7 @@ export class BoundedClientFeed {
       materializedByDomainFieldValue: new Map<string, Set<string>>(),
       materializedRecordTemporal: new Map<string, string>(),
       activeRecordCounts: new Map<string, number>(),
+      snapshotBaselineCounts: new Map<string, number>(),
       latestMessageSeq: 0n,
       latestVisibleMessageFloor: 0n,
       messageDisplayFloors: new Map<string, bigint>(),
@@ -665,11 +673,20 @@ export class BoundedClientFeed {
 
     if (!requiresSnapshot) {
       evictions.push(...evictOverflowLeafAndTurnWindows(session));
+      for (const [domain, baseline] of [...session.snapshotBaselineCounts]) {
+        const limit = liveSnapshotRootLimit(domain);
+        const count = session.activeRecordCounts.get(domain) ?? 0;
+        if (count <= limit) {
+          session.snapshotBaselineCounts.delete(domain);
+        } else if (count < baseline) {
+          session.snapshotBaselineCounts.set(domain, count);
+        }
+      }
       for (const [domain, count] of session.activeRecordCounts) {
         if (domain === 'Message' || !LIVE_SNAPSHOT_WINDOW_ROOT_DOMAINS.has(domain)) continue;
-        const limit = CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE
-          * (['RuntimeDeliveryTimelineLink', 'RuntimeDeliveryAnswerPresentation'].includes(domain) ? 2 : 1);
-        if (count > limit) {
+        const limit = liveSnapshotRootLimit(domain);
+        const effectiveLimit = Math.max(limit, session.snapshotBaselineCounts.get(domain) ?? 0);
+        if (count > effectiveLimit) {
           // Never evict a still-referenced relationship-bearing root type independently. The
           // snapshot builder chooses temporal roots and returns their complete normalized closure.
           requiresSnapshot = true;
@@ -889,6 +906,7 @@ export class BoundedClientFeed {
     session.materializedByDomainFieldValue.clear();
     session.materializedRecordTemporal.clear();
     session.activeRecordCounts.clear();
+    session.snapshotBaselineCounts.clear();
     session.latestMessageSeq = 0n;
     session.latestVisibleMessageFloor = 0n;
     session.messageDisplayFloors.clear();
@@ -921,6 +939,12 @@ export class BoundedClientFeed {
       );
     }
     for (const key of countedRecords) session.materializedRecordKeys.add(key);
+    for (const [domain, count] of session.activeRecordCounts) {
+      if (domain === 'Message' || !LIVE_SNAPSHOT_WINDOW_ROOT_DOMAINS.has(domain)) continue;
+      if (count > liveSnapshotRootLimit(domain)) {
+        session.snapshotBaselineCounts.set(domain, count);
+      }
+    }
     const activeWindow = projections.activeConversationWindow;
     if (isPlainRecord(activeWindow)) {
       session.latestMessageSeq = plainNonNegativeBigInt(activeWindow.lastMessageSeq);
@@ -2369,7 +2393,10 @@ const LIVE_SNAPSHOT_WINDOW_ROOT_DOMAINS = new Set([
   'ConversationCommandReceipt',
   'TurnIntent',
   'CompressionBlock',
-  'Process',
+  // Process rows are closure-owned by visible ToolCalls (plus pinned running processes) and
+  // evicted atomically with their Message by planMessageWindowEviction, like FileChangeSet and
+  // InteractionRequest. Keeping Process here would force a commit_scope snapshot on every commit
+  // whenever 200 visible messages span more than 200 bash/shell processes.
   'ChildExecution',
   'AnswerSubmission',
   'RuntimeDelivery',
@@ -2378,6 +2405,11 @@ const LIVE_SNAPSHOT_WINDOW_ROOT_DOMAINS = new Set([
   'RuntimeDeliveryAnswerPresentation',
   'CollaborationSendTimelineLink'
 ]);
+
+function liveSnapshotRootLimit(domain: string): number {
+  return CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE
+    * (domain === 'RuntimeDeliveryTimelineLink' || domain === 'RuntimeDeliveryAnswerPresentation' ? 2 : 1);
+}
 
 /** Text links which are intentionally not SQLite foreign keys still need an explicit type. */
 const EXPLICIT_REFERENCE_DOMAINS: Readonly<Record<string, string>> = Object.freeze({
