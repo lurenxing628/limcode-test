@@ -205,7 +205,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     return pending;
   }
 
-  private async loadModelSelectionRecords(paths: StoragePaths, conversationId: string, executorAgentId: string): Promise<ModelSelectionRecords> {
+  private async loadModelSelectionRecords(paths: StoragePaths, conversationId: string, executorAgentId: string, turnId?: string): Promise<ModelSelectionRecords> {
     const [agents, workflows, conversationWorkflowSelections, providers, selection] = await Promise.all([
       loadRecordStore<AgentRecord, 'agent'>(paths.agentsRootUri, paths.agentsIndexUri, 'agent'),
       loadRecordStore<WorkflowRecord, 'workflow'>(paths.workflowsRootUri, paths.workflowsIndexUri, 'workflow'),
@@ -219,7 +219,8 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     const scoped = await loadScopedModelProfiles(paths, [
       { scopeKind: 'global' }, { scopeKind: 'agent', scopeId: executorAgentId },
       ...(selectedWorkflow?.scopeKind === 'workflow' ? [{ scopeKind: 'workflow' as const, scopeId: selectedWorkflow.workflowId }] : []),
-      { scopeKind: 'conversation', scopeId: conversationId }
+      { scopeKind: 'conversation', scopeId: conversationId },
+      ...(turnId ? [{ scopeKind: 'run' as const, scopeId: turnId }] : [])
     ]);
     return { agents: mergeAgentsWithBuiltins(agents ?? []), workflows: mergeWorkflowsWithBuiltins(workflows ?? []),
       ...scoped,
@@ -236,7 +237,20 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
 
   /** The model members compile() would freeze for this request, without reading prompts, tools or folders. */
   public async compileModel(request: TurnAuthorityCompilationRequest): Promise<TurnFrozenModelAuthority> {
-    const records = await this.loadRecords();
+    const paths = this.getPaths();
+    const [modelRecords, compressionConfigs, compressionSelection] = await Promise.all([
+      this.loadModelSelectionRecords(paths, request.conversationId, request.executorAgentId, request.turnId),
+      loadLlmCompressionConfigsSettings(paths),
+      loadGlobalSettingsFile(paths.settingsRootUri, 'llmCompression')
+    ]);
+    const records = {
+      ...modelRecords,
+      compressionConfigs: compressionConfigs.settings.configs,
+      compressionSettings: normalizeLlmCompressionSettings(
+        compressionSelection.settings as Partial<LlmCompressionSettingsRecord> | undefined,
+        compressionConfigs.settings.configs
+      )
+    };
     return frozenModelAuthority(records, request, resolveModelSelection(records, request));
   }
 
@@ -1105,7 +1119,8 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
  * and a runtime continuation that keeps its source Turn's other authority share this one derivation.
  */
 function frozenModelAuthority(
-  records: ConfigurationRecords,
+  records: Pick<ConfigurationRecords, 'modelProfiles' | 'modelProfileScopeLinks' | 'providerConfigs'
+    | 'compressionConfigs' | 'compressionSettings'>,
   request: TurnAuthorityCompilationRequest,
   { modelProfile, provider, modelId }: Pick<ReturnType<typeof resolveModelSelection>, 'modelProfile' | 'provider' | 'modelId'>
 ): TurnFrozenModelAuthority {
