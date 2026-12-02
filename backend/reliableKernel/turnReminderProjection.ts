@@ -32,6 +32,32 @@ export interface TurnReminderIdentitySplit {
   system?: string;
 }
 
+export interface RuntimeStatusCardReminderState {
+  activeChildCount: number;
+  runningProcessCount: number;
+  awaitingHandlingCount: number;
+  queuedInputCount: number;
+  hasPendingQuestion: boolean;
+  hasInheritedChildRefs: boolean;
+}
+
+/**
+ * Only materialize runtimeStatusCard into handleSources / the frozen recipe when there is
+ * active/pending runtime state or inherited fork child refs. Settled historical children (all
+ * idle/closed, handled, no queued input, no pending question, no running processes) remain
+ * discoverable via run_agent list/read (and any already-established A# handles stay in
+ * ConversationContextHandleState) without repeatedly injecting a user-role status card or minting
+ * phantom A# handles on every future idle turn.
+ */
+export function shouldInjectRuntimeStatusCard(state: RuntimeStatusCardReminderState): boolean {
+  return state.activeChildCount > 0
+    || state.runningProcessCount > 0
+    || state.awaitingHandlingCount > 0
+    || state.queuedInputCount > 0
+    || state.hasPendingQuestion
+    || state.hasInheritedChildRefs;
+}
+
 export function projectTurnReminder(recipe: PlainJsonValue | undefined): TurnReminderProjection | undefined {
   if (!isRecord(recipe) || recipe.kind !== 'reliable-agent-turn') return undefined;
   const task = recipe.turnTaskCardReminderEnabled === false
