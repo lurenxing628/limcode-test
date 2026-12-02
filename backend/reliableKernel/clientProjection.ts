@@ -44,6 +44,7 @@ import { toolArtifactIdentifiesCallInWorker } from './copiedToolIdentity';
 import {
   approvedSubmitPlanTaskOperation,
   buildCurrentTurnTaskProjection,
+  isApprovedCurrentConversationPlanArtifact,
   taskListOperationFromSettledArtifact,
   type CurrentTurnTaskOperationFact
 } from './currentTurnTaskProjection';
@@ -1569,7 +1570,8 @@ function projectCurrentTaskList(
   conversationId: string,
   content: ClientProjectionContentAccess
 ): Record<string, unknown> | null {
-  const calls = queryPlainRows(database, `
+  // Keep the message-sequence index as the outer scan; only calls within one Message need sorting.
+  const calls = prepareCached(database, `
     SELECT call.id,
            call.turn_id,
            call.call_seq,
@@ -1579,17 +1581,16 @@ function projectCurrentTaskList(
            source.message_id,
            source.provider_ordinal,
            membership.message_seq
-      FROM tool_call AS call
-      JOIN turn ON turn.id = call.turn_id
-      JOIN tool_result_artifact AS artifact
+      FROM message_part_of_conversation AS membership
+      CROSS JOIN message ON message.id = membership.message_id
+      CROSS JOIN tool_call_source_link AS source ON source.message_id = membership.message_id
+      CROSS JOIN tool_call AS call ON call.id = source.tool_call_id
+      CROSS JOIN turn ON turn.id = call.turn_id
+      CROSS JOIN tool_result_artifact AS artifact
         ON artifact.tool_call_id = call.id
        AND artifact.role = 'no_effect_result'
-      JOIN tool_call_source_link AS source ON source.tool_call_id = call.id
-      JOIN message_part_of_conversation AS membership
-        ON membership.message_id = source.message_id
-       AND membership.conversation_id = turn.conversation_id
-      JOIN message ON message.id = membership.message_id
-     WHERE turn.conversation_id = @conversationId
+     WHERE membership.conversation_id = @conversationId
+       AND turn.conversation_id = @conversationId
        AND message.deleted_at IS NULL
        AND call.tool_name IN ('update_task_list', 'submit_plan')
        -- Settled by this call's own Operation, or, for a fork's copied ToolCall (which carries its
@@ -1604,22 +1605,22 @@ function projectCurrentTaskList(
             WHERE task_outcome.tool_call_id = call.id AND task_outcome.status = 'succeeded'
          )
        )
-     ORDER BY membership.message_seq ASC,
-              source.provider_ordinal ASC,
-              call.call_seq ASC,
-              call.id ASC
-  `, { conversationId });
-  if (calls.length === 0) return null;
+     ORDER BY membership.message_seq DESC,
+              source.provider_ordinal DESC,
+              call.call_seq DESC,
+              call.id DESC
+  `).iterate({ conversationId });
+  const reverseOperations: CurrentTurnTaskOperationFact[] = [];
+  let latestTurnId: string | undefined;
 
   // The task panel is an optional client projection. A pre-hard-cut or malformed artifact must
   // never prevent the bounded Conversation Feed from opening; omit the card without interpreting
   // the old shape. ModelRequest recipe reads remain strict in readCurrentTurnTaskCard().
-  try {
-    // Updates before the latest eligible `rewrite` baseline are ignored by buildCurrentTurnTaskProjection;
-    // walk newest-to-oldest and stop at that baseline instead of reading all historical task artifacts.
-    const reverseOperations: CurrentTurnTaskOperationFact[] = [];
-    for (let index = calls.length - 1; index >= 0; index -= 1) {
-      const call = calls[index]!;
+  // Keep iterator advancement outside the catch so SQLite execution errors still propagate.
+  for (const value of calls) {
+    const call = value as Record<string, unknown>;
+    latestTurnId ??= String(call.turn_id);
+    try {
       const toolCallId = String(call.id);
       const artifact = taskArtifactForCall(database, readTaskProjectionJson(
         database,
@@ -1643,6 +1644,7 @@ function projectCurrentTaskList(
         if (operation.mode === 'rewrite') break;
         continue;
       }
+      if (!isApprovedCurrentConversationPlanArtifact(artifact, toolCallId)) continue;
       const argumentsValue = readTaskProjectionJson(
         database,
         call.arguments_object_id,
@@ -1667,10 +1669,16 @@ function projectCurrentTaskList(
         providerOrdinal: String(call.provider_ordinal)
       });
       if (operation.mode === 'rewrite') break;
+    } catch {
+      return null;
     }
+  }
+  if (!latestTurnId) return null;
+
+  try {
     const operations = reverseOperations.reverse();
     const projection = buildCurrentTurnTaskProjection({
-      turnId: String(calls[calls.length - 1].turn_id),
+      turnId: latestTurnId,
       operations
     });
     if (!projection) return null;
