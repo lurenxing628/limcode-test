@@ -22,7 +22,7 @@ export interface ChildTaskCurrentState {
 
 export type ConversationChildTaskSnapshotOptions =
   | { kind: 'current'; childExecutionIds?: string[] }
-  | { kind: 'runtime'; limit: number }
+  | { kind: 'runtime'; limit: number; includeSettledDetails?: boolean }
   | { kind: 'history'; childExecutionId: string; after?: ChildTaskSourceCursor; upper?: ChildTaskSourceCursor; limit: number };
 
 export interface ChildTaskSourceCursor {
@@ -308,6 +308,15 @@ function collectConversationChildTaskFacts(
     for (const descendant of descendants.values()) queue.push({ link: descendant, depth: depth + 1 });
   }
   if (options.kind === 'runtime' && (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 100)) throw new Error('child_task_runtime_limit_invalid');
+  // The recipe can omit settled children unless it still needs their details for a process or fork card.
+  // Reuse this transaction's current state before selecting or loading task/answer details.
+  if (options.kind === 'runtime' && options.includeSettledDetails === false
+    && !taskStates.some(state => state.depth === 1 && (
+      ['starting', 'active', 'interrupting'].includes(state.status)
+      || state.queuedInputCount > 0 || state.awaitingHandling || state.hasPendingQuestion
+    ))) {
+    return { conversationId, conversation, taskStates, selectedChildIds: [], ...rows };
+  }
   const selectedChildIds = options.kind === 'runtime'
     ? taskStates.filter(state => state.depth === 1).sort(compareChildTaskCurrentPriority).slice(0, options.limit).map(state => state.childExecutionId)
     : options.kind === 'history' ? [options.childExecutionId]

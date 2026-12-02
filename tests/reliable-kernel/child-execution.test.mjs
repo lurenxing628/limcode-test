@@ -13,7 +13,7 @@ const { splitPreloadedSkills } = load('backend/reliableKernel/childSkillPreload.
 const { prepareCollaborationCapacity } = load('backend/reliableKernel/collaborationCapacity.js');
 const { executeConversationChildTaskSnapshot } = load('backend/reliableKernel/childTaskFactsSnapshot.js');
 const { preparedContentObjectSteps } = load('backend/reliableKernel/contentObjectTransaction.js');
-const { readConversationChildTaskRuntimeStatus } = load('backend/reliableKernel/conversationChildTaskProjection.js');
+const { buildConversationChildTaskRuntimeStatus, readConversationChildTaskRuntimeStatus } = load('backend/reliableKernel/conversationChildTaskProjection.js');
 let f;
 before(async () => { f = await openChildFixture(); });
 after(async () => { await f?.close(); });
@@ -599,6 +599,12 @@ test('current child work preserves first input, old answer and continuation orig
   assert.equal(status.children[0].answerAvailable, true);
   assert.equal(status.queuedInputCount, 1);
   assert.equal(status.awaitingHandlingCount, 1);
+  const compact = await f.app.database.conversationChildTaskSnapshot(parent.id,
+    { kind: 'runtime', limit: 32, includeSettledDetails: false });
+  assert.deepEqual(compact.snapshot.selectedChildIds, [child.childExecutionId]);
+  assert.equal(compact.snapshot.taskStates[0].awaitingHandling, true,
+    'an older unhandled answer still requires details even after a newer answer exists');
+  assert.deepEqual(await readConversationChildTaskRuntimeStatus(f.app.database, f.app.contentStore, parent.id, 32, false), status);
   const pageOptions = { childExecutionId: child.childExecutionId, limit: 4 };
   let page = await f.app.runtime.children.readConversationTaskHistory(parent.id, pageOptions);
   const firstPage = page, chunks = [...page.timelineSources], cursors = new Set();
@@ -651,6 +657,21 @@ test('32 task cards retain every direct task and descendant handle while hydrati
   assert.equal(status.children.length, 32);
   assert.equal(status.childHandleTargets.length, 36);
   assert.ok(status.childHandleTargets.some(target => target.answerBridgeId === `${childIds[35]}-bridge`));
+  const compact = await f.app.database.conversationChildTaskSnapshot(parent.id,
+    { kind: 'runtime', limit: 32, includeSettledDetails: false });
+  assert.deepEqual(compact.snapshot.selectedChildIds, []);
+  assert.equal(compact.snapshot.turns.length, 0);
+  assert.equal(compact.snapshot.sourceToolCalls.length, 0);
+  assert.equal(compact.snapshot.contentObjects.length, 0);
+  const summary = await buildConversationChildTaskRuntimeStatus(compact,
+    { async read() { assert.fail('settled child summary must not read task or answer bodies'); } }, 32);
+  assert.equal(summary.totalChildCount, status.totalChildCount);
+  assert.equal(summary.descendantCount, status.descendantCount);
+  assert.deepEqual(summary.childHandleTargets, status.childHandleTargets);
+  assert.deepEqual(summary.children, []);
+  const explicitDetails = await f.app.database.conversationChildTaskSnapshot(parent.id,
+    { kind: 'runtime', limit: 32, includeSettledDetails: true });
+  assert.deepEqual(explicitDetails.snapshot, facts.snapshot);
   const subtree = await f.app.database.childExecutionSubtreeSnapshot(childIds[0]);
   assert.deepEqual(new Set(subtree.snapshot.lineages.map(child => child.id)), new Set([childIds[0], childIds[35]]));
 });
@@ -813,4 +834,73 @@ test('所有子 Agent 均已结束且无活动状态时跳过每轮 runtimeStatu
     resolveModelToolArguments('run_agent', { operation: 'read', childRef: establishedRef }, catalog4).answerBridgeId,
     child.answerBridgeId
   );
+});
+
+test('空闲子任务保留已投递未处理答案，Context 接纳后跳过详情，排队续聊重新保留详情', async () => {
+  const fixture = await openChildFixture({ holdRuntimeConvergence: true });
+  try {
+    const parent = await fixture.parent('settled-runtime-details');
+    const turn = await fixture.app.turns.input(parent.input('delegate'));
+    const child = await startedChildForQueuedWait(turn.turnId, fixture);
+    const submitted = await fixture.app.runtime.answers.submit({ answerBridgeId: child.answerBridgeId,
+      submissionId: `${child.childExecutionId}-answer`, sourceTurnId: child.childTurnId,
+      content: 'Retained child answer', contentType: 'text/plain' });
+    await fixture.app.turns.terminal({ source: { kind: 'internal', key: `${child.childTurnId}-done` },
+      turnId: child.childTurnId, terminalStatus: 'completed', reason: 'done' });
+    await fixture.app.runtime.children.observeTurnTerminal(child.childExecutionId, child.childTurnId);
+    const created = await fixture.app.runtime.deliveries.create({ inboxItemId: submitted.inboxItemId,
+      targetConversationId: parent.id, targetTurnId: turn.turnId, phase: 'current_turn' });
+    const snapshot = () => fixture.app.database.conversationChildTaskSnapshot(parent.id,
+      { kind: 'runtime', limit: 12, includeSettledDetails: false });
+    const pending = await snapshot();
+    assert.equal(pending.snapshot.taskStates[0].status, 'idle');
+    assert.equal(pending.snapshot.taskStates[0].awaitingHandling, true);
+    assert.deepEqual(pending.snapshot.selectedChildIds, [child.childExecutionId]);
+
+    const consumed = await fixture.app.runtime.deliveries.advance(created.delivery.id);
+    assert.equal(consumed.delivery.state, 'consumed');
+    assert.equal(consumed.inputLink.handled_at, null);
+    assert.deepEqual((await snapshot()).snapshot.selectedChildIds, [child.childExecutionId]);
+    const unhandledStatus = await fixture.app.agentLoop.readRuntimeStatusCard(turn.turnId);
+    assert.equal(unhandledStatus.statusCard.activeChildCount, 0);
+    assert.equal(unhandledStatus.statusCard.awaitingHandlingCount, 1);
+    assert.equal(unhandledStatus.statusCard.children[0].answerHandling, 'runtime_pending');
+
+    assert.equal(await fixture.app.agentLoop.absorbRuntimeDeliveryInputs(turn.turnId), 1);
+    assert.equal((await fixture.rows('ContextSegmentSource', {
+      source_kind: 'runtime_context', source_id: consumed.inputLink.pending_turn_input_id
+    })).length, 1);
+    const settled = await snapshot();
+    assert.deepEqual(settled.snapshot.selectedChildIds, []);
+    assert.equal(settled.snapshot.turns.length, 0);
+    assert.equal(settled.snapshot.sourceToolCalls.length, 0);
+    assert.equal(settled.snapshot.contentObjects.length, 0);
+    let bodyReads = 0;
+    const summary = await buildConversationChildTaskRuntimeStatus(settled, { async read() {
+      bodyReads += 1;
+      assert.fail('handled idle child must not read task or answer bodies');
+    } }, 12);
+    assert.equal(bodyReads, 0);
+    assert.equal(summary.totalChildCount, 1);
+    assert.equal(summary.activeChildCount, 0);
+    assert.equal(summary.awaitingHandlingCount, 0);
+    assert.deepEqual(summary.childHandleTargets, [{ answerBridgeId: child.answerBridgeId }]);
+    assert.deepEqual(summary.children, []);
+    const detailed = await readConversationChildTaskRuntimeStatus(
+      fixture.app.database, fixture.app.contentStore, parent.id, 12, true);
+    assert.equal(detailed.children[0].initialTask, 'Inspect');
+    assert.equal(detailed.children[0].answerHandling, 'handled');
+
+    await fixture.app.runtime.children.send({ sourceKey: `${parent.id}-followup`,
+      sourceToolCallId: await fixture.source(turn.turnId), childExecutionId: child.childExecutionId,
+      mode: 'queue_next_turn', content: 'Inspect the next item', completionPolicy: 'background' });
+    const queued = await snapshot();
+    assert.equal(queued.snapshot.taskStates[0].status, 'idle');
+    assert.equal(queued.snapshot.taskStates[0].queuedInputCount, 1);
+    assert.deepEqual(queued.snapshot.selectedChildIds, [child.childExecutionId]);
+    const queuedStatus = await fixture.app.agentLoop.readRuntimeStatusCard(turn.turnId);
+    assert.equal(queuedStatus.statusCard.activeChildCount, 0);
+    assert.equal(queuedStatus.statusCard.queuedInputCount, 1);
+    assert.deepEqual(queuedStatus.statusCard.children[0].queuedTasks, ['Inspect the next item']);
+  } finally { await fixture.close(); }
 });
