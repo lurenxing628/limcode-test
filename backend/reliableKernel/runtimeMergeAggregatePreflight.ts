@@ -1,13 +1,17 @@
 import Database from 'better-sqlite3';
 import type { RuntimeDatabase } from './runtimeDatabase';
 import { DOMAIN_REPOSITORIES, type DomainRow } from './repositories';
-import { assertModelRequestAggregate } from './runtimeModelRequestAggregate';
+import {
+  assertModelRequestAggregateRows,
+  type ModelRequestAggregateAttempt,
+  type ModelRequestAggregateFence,
+  type ModelRequestAggregateOperation
+} from './runtimeModelRequestAggregate';
 import { RuntimeDataInvariantError, isRuntimeDataInvariant } from './runtimeDataInvariant';
 import { RUNTIME_DOMAIN_SCHEMA_BY_KEY } from './schema/domainManifest';
 import { attachRuntimeStatementCache, detachRuntimeStatementCache, prepareCached } from './runtimeStatementCache';
 
-const DOMAINS = ['ModelRequest', 'Operation', 'Attempt', 'ModelStreamFence'] as const;
-type AggregateDomain = typeof DOMAINS[number];
+type AggregateDomain = 'ModelRequest' | 'Operation' | 'Attempt' | 'ModelStreamFence';
 export interface MergeModelAggregate {
   modelRequestId: string;
   rows: Record<AggregateDomain, DomainRow[]>;
@@ -42,8 +46,8 @@ export function readMergeModelAggregates(database: Database.Database, ids: reado
  * Checks the effective aggregate (kept source rows UNION target rows), not just new request rows.
  * Both directions of the soft ModelRequest/Operation relationship are covered, including attempts
  * added to an existing target request. A TEMP key set keeps memory bounded across all source chunks;
- * only one bounded aggregate is materialized in a separate in-memory connection for the very same
- * assertion the writer runs. No transaction or schema object of either real database is changed.
+ * only one bounded, decoded aggregate is passed to the very same assertion the writer runs.
+ * No transaction or schema object of either real database is changed.
  * The final writer check remains authoritative when the target changes after this dry run.
  */
 export class MergeAggregatePreflight {
@@ -59,11 +63,6 @@ export class MergeAggregatePreflight {
       this.scratch.defaultSafeIntegers(true);
       this.scratch.pragma('temp_store = FILE');
       this.scratch.pragma('temp.cache_size = -1024');
-      for (const domain of DOMAINS) {
-        const schema = RUNTIME_DOMAIN_SCHEMA_BY_KEY.get(domain)!;
-        this.scratch.exec(`CREATE TABLE ${schema.table} (${schema.columns.map((c) =>
-          `"${c.name}" ${c.type}${c.name === 'id' ? ' PRIMARY KEY' : ''}`).join(', ')})`);
-      }
       attachRuntimeStatementCache(this.scratch);
       this.scratch.exec(`CREATE TEMP TABLE ${TOUCHED} (id TEXT PRIMARY KEY, flags INTEGER NOT NULL) WITHOUT ROWID`);
     } catch (error) {
@@ -148,14 +147,17 @@ export class MergeAggregatePreflight {
       ModelStreamFence: union(target.rows.ModelStreamFence, this.sourceRows('ModelStreamFence', 'model_request_id = ?', id))
     };
     if (rows.ModelStreamFence.length > 1) throw new RuntimeDataInvariantError('ModelRequest', id, `ModelRequest ${id} has more than one terminal fence.`);
-    for (const domain of DOMAINS) {
-      const schema = RUNTIME_DOMAIN_SCHEMA_BY_KEY.get(domain)!;
-      this.scratch.exec(`DELETE FROM ${schema.table}`);
-      const columns = schema.columns.map((c) => c.name);
-      const insert = prepareCached(this.scratch, `INSERT INTO ${schema.table} (${columns.join(',')}) VALUES (${columns.map((c) => `@${c}`).join(',')})`);
-      for (const row of rows[domain]) insert.run(DOMAIN_REPOSITORIES.codec(domain).encodeInsert(row));
-    }
-    assertModelRequestAggregate(this.scratch, id);
+    const request = rows.ModelRequest[0];
+    if (!request) throw new RuntimeDataInvariantError('ModelRequest', id, `ModelRequest ${id} does not exist.`);
+    // Both readers already applied the full domain codecs. Keep duplicate sequence numbers and
+    // different operation IDs: those are aggregate errors, not identities the union may collapse.
+    const attempts = rows.Attempt as unknown as ModelRequestAggregateAttempt[];
+    attempts.sort((left, right) => left.attempt_seq < right.attempt_seq ? -1 : left.attempt_seq > right.attempt_seq ? 1 : 0);
+    assertModelRequestAggregateRows(id, request, {
+      operations: operations as unknown as ModelRequestAggregateOperation[],
+      attempts,
+      fence: rows.ModelStreamFence[0] as unknown as ModelRequestAggregateFence | undefined
+    });
   }
 
 }

@@ -35,9 +35,11 @@ import { isPathBelow } from '../capabilities/filesystem/pathContainment';
 import {
   assertModelRequestAggregate,
   assertNativeResponseUsageTransition,
+  decodeModelRequestAggregateRow,
   decodeModelStreamIdentity,
   optionalDecimalInteger,
-  optionalPositiveInteger
+  optionalPositiveInteger,
+  type ModelStreamIdentity
 } from './runtimeModelRequestAggregate';
 import {
   assertClaimedOutboxInsert,
@@ -1076,7 +1078,9 @@ function readTransactionChanges(database: Database.Database): RuntimeChange[] {
       const repository = DOMAIN_REPOSITORIES.domain(row.domain);
       const raw = prepareCached(database, `SELECT * FROM ${quote(repository.schema.table)} WHERE id = ?`).get(row.id);
       if (!raw) throw new Error(`Committed upsert projection ${row.domain}/${row.id} is missing.`);
-      let record = repository.codec.decode(raw as Record<string, unknown>);
+      let record = row.domain === 'ModelRequest'
+        ? decodeModelRequestAggregateRow(row.id, raw as Record<string, unknown>)
+        : repository.codec.decode(raw as Record<string, unknown>);
       if (row.domain === 'TurnIntent') {
         const projected = projectQueuedTurnIntentRecord(database, row.id);
         if (!projected) return { ...row, kind: 'remove' as const };
@@ -1187,8 +1191,8 @@ function executeTransaction(
   try {
     database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
     executeSteps(database, steps, allocatedSequences, attachmentScopeCache);
-    assertTouchedRuntimeAggregates(database, steps);
     changes = readTransactionChanges(database);
+    assertChangedModelRequestAggregates(database, changes);
     internalChangedDomains = readInternalChangedDomains(database);
     commitMeasuredWrite(database);
   } catch (error) {
@@ -1228,7 +1232,6 @@ function executeExecutionLeaseRenewal(
       expires_at: renewal.renewedExpiresAt
     })];
     executeSteps(database, steps, allocatedSequences, attachmentScopeCache);
-    assertTouchedRuntimeAggregates(database, steps);
     const changes = readTransactionChanges(database);
     const internalChangedDomains = readInternalChangedDomains(database);
     commitMeasuredWrite(database);
@@ -1329,7 +1332,7 @@ function appendMaintenanceSteps(
   const allocated: RuntimeAllocatedSequence[] = [];
   HISTORICAL_COPIES.set(allocated, open.historicalCopies);
   executeSteps(database, steps, allocated, attachmentScopeCache);
-  assertTouchedRuntimeAggregates(database, steps, open.touched);
+  collectMaintenanceRuntimeAggregates(database, steps, open.touched);
   database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
   open.allocatedSequences += allocated.length;
 }
@@ -1486,7 +1489,7 @@ function executeModelStreamEvent(
       ...(input.contentInsert ? { insert: input.contentInsert } : {})
     }], 'model_stream_content');
     executeSteps(database, contentSteps, [], attachmentScopeCache);
-    insertStreamFact(database, 'ModelStreamCheckpoint', {
+    const checkpoint = insertStreamFact(database, 'ModelStreamCheckpoint', {
       id: checkpointId,
       model_request_id: modelRequestId,
       attempt_seq: attemptSeq,
@@ -1496,6 +1499,7 @@ function executeModelStreamEvent(
       content_object_id: contentId,
       created_at: input.now
     });
+    let completedIdentity: ModelStreamIdentity | undefined;
     if (input.checkpointKind === 'terminal_summary') {
       const terminalFenceId = requireRuntimeId(input.terminalFenceId);
       if (!input.terminalStats || typeof input.terminalStats !== 'object' || Array.isArray(input.terminalStats)) {
@@ -1505,15 +1509,8 @@ function executeModelStreamEvent(
       if (terminalIdentity.attemptSeq !== attemptSeq || terminalIdentity.socketGeneration !== socketGeneration) {
         throw new Error('Completed ModelStream terminalStats do not match the active stream identity.');
       }
-      const operation = prepareCached(database,
-        "SELECT id FROM operation WHERE owner_kind = 'model_request' AND owner_id = ? LIMIT 1"
-      ).get(modelRequestId) as { id?: unknown } | undefined;
-      if (typeof operation?.id !== 'string') throw new Error(`ModelRequest ${modelRequestId} has no Operation.`);
-      const attempt = prepareCached(database,
-        'SELECT id FROM attempt WHERE operation_id = ? AND attempt_seq = ? LIMIT 1'
-      ).get(operation.id, attemptSeq) as { id?: unknown } | undefined;
-      if (typeof attempt?.id !== 'string') throw new Error(`ModelRequest ${modelRequestId} has no attempt ${attemptSeq}.`);
-      insertStreamFact(database, 'ModelStreamFence', {
+      const { operation, attempt } = readCurrentModelRequestOperation(database, modelRequestId, attemptSeq);
+      const terminalFence = insertStreamFact(database, 'ModelStreamFence', {
         id: terminalFenceId,
         model_request_id: modelRequestId,
         attempt_seq: attemptSeq,
@@ -1522,36 +1519,35 @@ function executeModelStreamEvent(
         outcome: 'completed',
         created_at: input.now
       });
-      executeSteps(database, [
-        DOMAIN_REPOSITORIES.domain('Attempt').update(attempt.id, {
-          status: 'completed', updated_at: input.now, completed_at: input.now
-        }),
-        DOMAIN_REPOSITORIES.domain('Operation').update(operation.id, {
-          status: 'completed', updated_at: input.now
-        })
-      ], [], attachmentScopeCache);
+      executeMutation(database, DOMAIN_REPOSITORIES.domain('Attempt').update(String(attempt.id), {
+        status: 'completed', updated_at: input.now, completed_at: input.now
+      }), [], attachmentScopeCache, { row: attempt });
+      executeMutation(database, DOMAIN_REPOSITORIES.domain('Operation').update(String(operation.id), {
+        status: 'completed', updated_at: input.now
+      }), [], attachmentScopeCache, { row: operation });
       executeMutation(database, DOMAIN_REPOSITORIES.domain('ModelRequest').update(modelRequestId, {
         status: 'terminal',
         terminal_state: 'completed',
         usage_json: input.usage,
         stream_stats_json: input.terminalStats,
         updated_at: input.now
-      }), [], attachmentScopeCache, request);
-      executeSteps(database, [
-        DOMAIN_REPOSITORIES.domain('ModelStreamCheckpoint').pruneAfterTerminalFence(
-          modelRequestId,
-          attemptSeq,
-          socketGeneration,
-          checkpointId
-        )
-      ], [], attachmentScopeCache);
-      assertModelRequestAggregate(database, modelRequestId);
+      }), [], attachmentScopeCache, { row: request, identity, nextIdentity: terminalIdentity });
+      executeMutation(database, DOMAIN_REPOSITORIES.domain('ModelStreamCheckpoint').pruneAfterTerminalFence(
+        modelRequestId,
+        attemptSeq,
+        socketGeneration,
+        checkpointId
+      ), [], attachmentScopeCache, undefined, { fence: terminalFence, checkpoint });
+      completedIdentity = terminalIdentity;
     } else {
       if (input.terminalFenceId !== null || input.terminalStats !== null || input.usage !== null) {
         throw new TypeError('Non-terminal ModelStream event cannot carry terminal facts.');
       }
     }
     const changes = readTransactionChanges(database);
+    if (completedIdentity) {
+      assertChangedModelRequestAggregates(database, changes, { modelRequestId, identity: completedIdentity });
+    }
     const internalChangedDomains = readInternalChangedDomains(database);
     commitMeasuredWrite(database);
     const commit: RuntimeCommitResult = {
@@ -1629,7 +1625,7 @@ function executeModelStreamActivity(
         lastStreamEventAt: nextAt
       },
       updated_at: input.now
-    }), [], attachmentScopeCache, request);
+    }), [], attachmentScopeCache, { row: request, identity });
     const changes = readTransactionChanges(database);
     const internalChangedDomains = readInternalChangedDomains(database);
     commitMeasuredWrite(database);
@@ -1678,29 +1674,18 @@ function executeCancelCurrentModelRequest(
       'SELECT id FROM model_stream_fence WHERE model_request_id = ? LIMIT 1'
     ).get(modelRequestId);
     if (fence) throw new Error(`Active ModelRequest ${modelRequestId} unexpectedly has a terminal fence.`);
-    const operation = prepareCached(database,
-      "SELECT id FROM operation WHERE owner_kind = 'model_request' AND owner_id = ? LIMIT 1"
-    ).get(modelRequestId) as { id?: unknown } | undefined;
-    if (typeof operation?.id !== 'string') throw new Error(`ModelRequest ${modelRequestId} has no Operation.`);
-    const attempt = prepareCached(database,
-      'SELECT id FROM attempt WHERE operation_id = ? AND attempt_seq = ? LIMIT 1'
-    ).get(operation.id, identity.attemptSeq) as { id?: unknown } | undefined;
-    if (typeof attempt?.id !== 'string') {
-      throw new Error(`ModelRequest ${modelRequestId} has no current attempt ${identity.attemptSeq}.`);
-    }
-    executeSteps(database, [
-      DOMAIN_REPOSITORIES.domain('Attempt').update(attempt.id, {
-        status: 'cancelled', updated_at: input.now, completed_at: input.now
-      }),
-      DOMAIN_REPOSITORIES.domain('Operation').update(operation.id, {
-        status: 'cancelled', updated_at: input.now
-      })
-    ], [], attachmentScopeCache);
+    const { operation, attempt } = readCurrentModelRequestOperation(database, modelRequestId, identity.attemptSeq);
+    executeMutation(database, DOMAIN_REPOSITORIES.domain('Attempt').update(String(attempt.id), {
+      status: 'cancelled', updated_at: input.now, completed_at: input.now
+    }), [], attachmentScopeCache, { row: attempt });
+    executeMutation(database, DOMAIN_REPOSITORIES.domain('Operation').update(String(operation.id), {
+      status: 'cancelled', updated_at: input.now
+    }), [], attachmentScopeCache, { row: operation });
     executeMutation(database, DOMAIN_REPOSITORIES.domain('ModelRequest').update(modelRequestId, {
       status: 'terminal', terminal_state: input.terminalState, updated_at: input.now
-    }), [], attachmentScopeCache, request);
-    assertModelRequestAggregate(database, modelRequestId);
+    }), [], attachmentScopeCache, { row: request, identity });
     const changes = readTransactionChanges(database);
+    assertChangedModelRequestAggregates(database, changes, { modelRequestId, identity });
     const internalChangedDomains = readInternalChangedDomains(database);
     commitMeasuredWrite(database);
     const commit: RuntimeCommitResult = {
@@ -1720,6 +1705,32 @@ function executeCancelCurrentModelRequest(
     database.exec('ROLLBACK');
     throw error;
   }
+}
+
+/** Locate the two mutable rows once; their states belong to this fixed writer transaction. */
+function readCurrentModelRequestOperation(
+  database: Database.Database,
+  modelRequestId: string,
+  attemptSeq: bigint
+): { operation: DomainRow; attempt: DomainRow } {
+  const current = prepareCached(database, `
+    SELECT operation.id AS operation_id, operation.status AS operation_status,
+           attempt.id AS attempt_id, attempt.status AS attempt_status
+      FROM operation
+      LEFT JOIN attempt ON attempt.operation_id = operation.id AND attempt.attempt_seq = ?
+     WHERE operation.owner_kind = 'model_request' AND operation.owner_id = ?
+     LIMIT 1
+  `).get(attemptSeq, modelRequestId) as {
+    operation_id: string; operation_status: string;
+    attempt_id: string | null; attempt_status: string | null;
+  } | undefined;
+  if (!current) throw new Error(`ModelRequest ${modelRequestId} has no Operation.`);
+  if (current.attempt_id === null) throw new Error(`ModelRequest ${modelRequestId} has no current attempt ${attemptSeq}.`);
+  // The full final aggregate still proves exactly one Operation and checks every prior Attempt.
+  return {
+    operation: { id: current.operation_id, status: current.operation_status, owner_kind: 'model_request' },
+    attempt: { id: current.attempt_id, status: current.attempt_status, owner_kind: 'model_request' }
+  };
 }
 
 function assertExecutionLeaseFence(
@@ -2104,12 +2115,24 @@ function executeAssertNone(database: Database.Database, domain: string, where: D
 
 const CAPTURED_ANSWER_PRESENTATIONS = new WeakSet<object>();
 
+interface RuntimeTransitionSnapshot {
+  row: DomainRow;
+  identity?: ModelStreamIdentity;
+  nextIdentity?: ModelStreamIdentity;
+}
+
+interface InsertedModelStreamFacts {
+  fence: DomainRow;
+  checkpoint: DomainRow;
+}
+
 function executeMutation(
   database: Database.Database,
   mutation: RepositoryMutation,
   allocatedSequences: RuntimeAllocatedSequence[],
   attachmentScopeCache: AttachmentProjectionScopeCache,
-  currentModelRequest?: DomainRow
+  currentState?: RuntimeTransitionSnapshot,
+  insertedStreamFacts?: InsertedModelStreamFacts
 ): void {
   const repository = DOMAIN_REPOSITORIES.domain(mutation.domain);
   const schema = repository.schema;
@@ -2125,7 +2148,7 @@ function executeMutation(
   historyMessageCounts.beforeMutation(mutation);
   if (mutation.kind !== 'insert') attachmentScopeCache.beforeMutation(mutation);
   if (mutation.kind === 'pruneModelStreamCheckpoints') {
-    executeCheckpointPrune(database, mutation);
+    executeCheckpointPrune(database, mutation, insertedStreamFacts);
   } else if (mutation.kind === 'insert') {
     const historicalCopy = mutation.historicalCopy === true;
     if (schema.key === 'RuntimeDeliveryAnswerPresentation') {
@@ -2284,7 +2307,7 @@ function executeMutation(
   } else if (mutation.kind === 'update') {
     const id = requireRuntimeId(mutation.id);
     assertRuntimeDomainUpdatePatch(schema.key, mutation.patch);
-    const currentDelivery = assertRuntimeStateTransition(database, schema.key, id, mutation.patch, currentModelRequest);
+    const currentDelivery = assertRuntimeStateTransition(database, schema.key, id, mutation.patch, currentState);
     const acceptedNotification = schema.key === 'RuntimeDelivery' && mutation.patch.state === 'consumed'
       && currentDelivery?.state === 'pending' && currentDelivery.phase === 'notify_only';
     const encoded = repository.codec.encodePatch(mutation.patch);
@@ -2377,7 +2400,7 @@ function insertStreamFact(
   database: Database.Database,
   domain: 'ModelStreamCheckpoint' | 'ModelStreamFence',
   row: DomainRow
-): void {
+): DomainRow {
   const repository = DOMAIN_REPOSITORIES.domain(domain);
   const encoded = repository.codec.encodeInsert(row);
   const names = Object.keys(encoded);
@@ -2385,37 +2408,44 @@ function insertStreamFact(
     `INSERT INTO ${quote(repository.schema.table)} (${names.map(quote).join(', ')}) `
       + `VALUES (${names.map((name) => `@${name}`).join(', ')})`
   ).run(encoded);
+  return row;
 }
 
 function executeCheckpointPrune(
   database: Database.Database,
-  mutation: RepositoryCheckpointPruneMutation
+  mutation: RepositoryCheckpointPruneMutation,
+  inserted?: InsertedModelStreamFacts
 ): void {
   const modelRequestId = requireRuntimeId(mutation.modelRequestId);
   const terminalCheckpointId = requireRuntimeId(mutation.terminalCheckpointId);
-  const fence = prepareCached(database, `
-    SELECT attempt_seq, socket_generation
+  // The fixed stream writer passes the exact rows it just inserted. Repository pruning still
+  // reads committed facts here and must prove the same terminal identity before deleting.
+  const fence = inserted ? inserted.fence : prepareCached(database, `
+    SELECT model_request_id, attempt_seq, socket_generation
       FROM model_stream_fence
      WHERE model_request_id = ?
      LIMIT 1
-  `).get(modelRequestId) as { attempt_seq?: unknown; socket_generation?: unknown } | undefined;
+  `).get(modelRequestId) as { model_request_id?: unknown; attempt_seq?: unknown; socket_generation?: unknown } | undefined;
   if (
-    fence?.attempt_seq !== mutation.attemptSeq
+    fence?.model_request_id !== modelRequestId
+    || fence.attempt_seq !== mutation.attemptSeq
     || fence.socket_generation !== mutation.socketGeneration
   ) throw new Error('ModelStream checkpoint prune requires the matching terminal fence identity.');
-  const terminal = prepareCached(database, `
-    SELECT model_request_id, attempt_seq, socket_generation, checkpoint_kind
+  const terminal = inserted ? inserted.checkpoint : prepareCached(database, `
+    SELECT id, model_request_id, attempt_seq, socket_generation, checkpoint_kind
       FROM model_stream_checkpoint
      WHERE id = ?
      LIMIT 1
   `).get(terminalCheckpointId) as {
+    id?: unknown;
     model_request_id?: unknown;
     attempt_seq?: unknown;
     socket_generation?: unknown;
     checkpoint_kind?: unknown;
   } | undefined;
   if (
-    terminal?.model_request_id !== modelRequestId
+    terminal?.id !== terminalCheckpointId
+    || terminal.model_request_id !== modelRequestId
     || terminal.attempt_seq !== mutation.attemptSeq
     || terminal.socket_generation !== mutation.socketGeneration
     || terminal.checkpoint_kind !== 'terminal_summary'
@@ -2485,20 +2515,15 @@ interface TouchedRuntimeAggregates {
 }
 
 /**
- * Checks the ModelRequest aggregates the executed `steps` touched. Ordinary RuntimeDelivery
- * aggregates reuse the final rows in readTransactionChanges. With `accumulated`, maintenance ids
- * (including deliveries) are collected here and checked at commit without a client projection.
+ * Maintenance appends have no client projection. Retain their touched ids until the entire
+ * maintenance transaction is complete, including Turns whose requests must be checked at commit.
  */
-function assertTouchedRuntimeAggregates(
+function collectMaintenanceRuntimeAggregates(
   database: Database.Database,
   steps: readonly RepositoryTransactionStep[],
-  accumulated?: TouchedRuntimeAggregates
+  accumulated: TouchedRuntimeAggregates
 ): void {
-  const collected = accumulated
-    ? undefined
-    : { modelRequestIds: new Set<string>(), turnIds: new Set<string>() };
-  const { modelRequestIds, turnIds } = accumulated ?? collected!;
-  const runtimeDeliveryIds = accumulated?.runtimeDeliveryIds;
+  const { modelRequestIds, turnIds, runtimeDeliveryIds } = accumulated;
   const visit = (step: RepositoryTransactionStep): void => {
     if (step.kind === 'savepoint') {
       step.steps.forEach(visit);
@@ -2548,10 +2573,10 @@ function assertTouchedRuntimeAggregates(
       if (typeof id === 'string') turnIds.add(id);
     } else if (step.domain === 'TurnTermination' && step.kind === 'insert') {
       if (typeof step.row.turn_id === 'string') turnIds.add(step.row.turn_id);
-    } else if (runtimeDeliveryIds && step.domain === 'RuntimeDelivery') {
+    } else if (step.domain === 'RuntimeDelivery') {
       const id = step.kind === 'insert' ? step.row.id : 'id' in step ? step.id : null;
       if (typeof id === 'string') runtimeDeliveryIds.add(id);
-    } else if (runtimeDeliveryIds && step.domain === 'RuntimeDeliveryInputLink' && step.kind === 'insert') {
+    } else if (step.domain === 'RuntimeDeliveryInputLink' && step.kind === 'insert') {
       // Updates only acknowledge handled_at; aggregate membership and delivery fields stay fixed.
       if (typeof step.row.delivery_id === 'string') {
         runtimeDeliveryIds.add(step.row.delivery_id);
@@ -2559,20 +2584,49 @@ function assertTouchedRuntimeAggregates(
     }
   };
   steps.forEach(visit);
-  if (collected) assertCollectedRuntimeAggregates(database, collected);
 }
 
-/** Ordinary request aggregates on the transaction's final state. Deliveries are checked by its projection. */
-function assertCollectedRuntimeAggregates(
+/**
+ * Validate only changes that survived the transaction's savepoints. These decoded final rows are
+ * already needed by the commit feed; ownership is immutable, so only unchanged owners/requests
+ * need another read. Fixed stream writers may reuse their same-transaction decoded identity.
+ */
+function assertChangedModelRequestAggregates(
   database: Database.Database,
-  touched: {
-    modelRequestIds: ReadonlySet<string>;
-    turnIds: ReadonlySet<string>;
-  }
+  changes: readonly RuntimeChange[],
+  streamIdentity?: { modelRequestId: string; identity: ModelStreamIdentity }
 ): void {
-  // Each changed request/operation/attempt is checked here. A Turn's terminal-set assertion is
-  // part of its existing terminal writer; ending it does not mutate old request aggregates.
-  for (const modelRequestId of touched.modelRequestIds) assertModelRequestAggregate(database, modelRequestId);
+  const requests = new Map<string, DomainRow>();
+  const operations = new Map<string, DomainRow | undefined>();
+  const attemptOperationIds = new Set<string>();
+  const requestIds = new Set<string>();
+  for (const change of changes) {
+    if (change.kind !== 'upsert' || !change.record) continue;
+    if (change.domain === 'ModelRequest') {
+      requests.set(change.id, change.record);
+      requestIds.add(change.id);
+    } else if (change.domain === 'Operation') {
+      operations.set(change.id, change.record);
+    } else if (change.domain === 'Attempt') {
+      attemptOperationIds.add(String(change.record.operation_id));
+    }
+  }
+  for (const operationId of attemptOperationIds) {
+    if (!operations.has(operationId)) {
+      operations.set(operationId, prepareCached(database,
+        'SELECT owner_kind, owner_id FROM operation WHERE id = ?'
+      ).get(operationId) as DomainRow | undefined);
+    }
+  }
+  for (const operation of operations.values()) {
+    if (operation?.owner_kind === 'model_request' && typeof operation.owner_id === 'string') {
+      requestIds.add(operation.owner_id);
+    }
+  }
+  for (const modelRequestId of requestIds) {
+    assertModelRequestAggregate(database, modelRequestId, requests.get(modelRequestId),
+      streamIdentity?.modelRequestId === modelRequestId ? streamIdentity.identity : undefined);
+  }
 }
 
 /** A maintenance transaction's touched ids, rows of its TEMP scratch table. */
@@ -2629,8 +2683,11 @@ function assertRuntimeStateTransition(
   domain: string,
   id: string,
   patch: DomainRow,
-  currentModelRequest?: DomainRow
+  currentState?: RuntimeTransitionSnapshot
 ): { state: string; phase: unknown } | undefined {
+  if (currentState && currentState.row.id !== id) {
+    throw new Error(`${domain} transition snapshot does not match its update.`);
+  }
   if (domain === 'ConversationContextHandleState') {
     assertConversationContextHandleStateUpdate(database, id, patch);
     return;
@@ -2660,13 +2717,12 @@ function assertRuntimeStateTransition(
   if (domain === 'ModelRequest') {
     // Fixed stream operations already read this row in the same writer transaction. Reuse that
     // snapshot; ordinary Repository updates still acquire their current row here.
-    let current = currentModelRequest;
+    let current = currentState?.row;
     if (!current) {
       const raw = prepareCached(database, 'SELECT * FROM model_request WHERE id = ?').get(id);
       if (!raw) throw new Error(`ModelRequestRepository update expected one row: ${id}`);
       current = DOMAIN_REPOSITORIES.codec('ModelRequest').decode(raw as Record<string, unknown>);
     }
-    if (current.id !== id) throw new Error('ModelRequest transition snapshot does not match its update.');
     const currentStatus = String(current.status);
     const nextStatus = 'status' in patch ? String(patch.status) : currentStatus;
     const allowed: Record<string, readonly string[]> = {
@@ -2687,8 +2743,8 @@ function assertRuntimeStateTransition(
       throw new Error('Non-terminal ModelRequest cannot have terminal_state.');
     }
     if ('stream_stats_json' in patch) {
-      const currentIdentity = decodeModelStreamIdentity(current.stream_stats_json);
-      const nextIdentity = decodeModelStreamIdentity(patch.stream_stats_json);
+      const currentIdentity = currentState?.identity ?? decodeModelStreamIdentity(current.stream_stats_json);
+      const nextIdentity = currentState?.nextIdentity ?? decodeModelStreamIdentity(patch.stream_stats_json);
       assertNativeResponseUsageTransition(
         current.stream_stats_json, patch.stream_stats_json, currentIdentity, nextIdentity
       );
@@ -2714,7 +2770,8 @@ function assertRuntimeStateTransition(
   const ownerJoin = domain === 'Attempt'
     ? 'SELECT current.status, owner.owner_kind FROM attempt AS current JOIN operation AS owner ON owner.id = current.operation_id WHERE current.id = ?'
     : 'SELECT current.status, current.owner_kind FROM operation AS current WHERE current.id = ?';
-  const current = prepareCached(database, ownerJoin).get(id) as { status?: unknown; owner_kind?: unknown } | undefined;
+  const current = currentState?.row
+    ?? prepareCached(database, ownerJoin).get(id) as { status?: unknown; owner_kind?: unknown } | undefined;
   if (!current || current.owner_kind !== 'model_request') return;
   const currentStatus = String(current.status);
   const nextStatus = 'status' in patch ? String(patch.status) : currentStatus;

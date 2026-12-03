@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { compressionExecutionMetadata, readProviderRequestFailure, readProviderRetryFailure } from '../../shared/compressionExecution';
 import { parseNativeResponseMetrics } from './nativeResponseMetrics';
-import { DOMAIN_REPOSITORIES } from './repositories';
+import { DOMAIN_REPOSITORIES, type DomainRow } from './repositories';
 import { requireRuntimeId } from './runtimeSqlRows';
 import { prepareCached } from './runtimeStatementCache';
 import { RuntimeDataInvariantError } from './runtimeDataInvariant';
@@ -28,6 +28,14 @@ const NATIVE_RESPONSE_USAGE_FIELDS = new Set([
   'physicalResponseCount', 'inputTokens', 'outputTokens', 'contextRootId', 'contextCovered'
 ]);
 const MAX_NATIVE_PHYSICAL_RESPONSE_COUNT = 8;
+const MODEL_STREAM_STATS_FIELDS = new Set([
+  'attemptSeq', 'socketGeneration', 'retryReason', 'retryMaxAttempts', 'retryDelayMs',
+  'retryConfiguredDelayMs', 'retryProviderDelayMs', 'retryForced', 'retryNotBeforeAt',
+  'providerStartedAt', 'firstOutputAt', 'completedAt', 'streamOutputDurationMs',
+  'lastStreamSeq', 'lastStreamEventAt', 'nativeCapabilities', 'thinkingSelection',
+  'nativeInitialPromptTokenCount', 'nativeLatestResponseUsage', 'nativeResponseMetrics',
+  'compressionPurpose', 'compressionDecision', 'failure', 'lastRetryFailure', 'claudeThinkingBinding'
+]);
 
 interface NativeResponseUsageStats {
   responseId: string;
@@ -53,39 +61,12 @@ export function decodeModelStreamIdentity(value: unknown): {
     throw new TypeError('ModelRequest.stream_stats_json must be an object.');
   }
   const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  const allowedKeys = new Set([
-    'attemptSeq',
-    'socketGeneration',
-    'retryReason',
-    'retryMaxAttempts',
-    'retryDelayMs',
-    'retryConfiguredDelayMs',
-    'retryProviderDelayMs',
-    'retryForced',
-    'retryNotBeforeAt',
-    'providerStartedAt',
-    'firstOutputAt',
-    'completedAt',
-    'streamOutputDurationMs',
-    'lastStreamSeq',
-    'lastStreamEventAt',
-    'nativeCapabilities',
-    'thinkingSelection',
-    'nativeInitialPromptTokenCount',
-    'nativeLatestResponseUsage',
-    'nativeResponseMetrics',
-    'compressionPurpose',
-    'compressionDecision',
-    'failure',
-    'lastRetryFailure',
-    'claudeThinkingBinding'
-  ]);
+  const keys = Object.keys(record);
   if (
     !keys.includes('attemptSeq')
     || !keys.includes('retryReason')
     || !keys.includes('socketGeneration')
-    || keys.some((key) => !allowedKeys.has(key))
+    || keys.some((key) => !MODEL_STREAM_STATS_FIELDS.has(key))
     || (
       record.retryReason !== null
       && record.retryReason !== 'connection_interrupted'
@@ -327,27 +308,97 @@ function decimalRuntimeInteger(value: unknown, label: string): bigint {
   return BigInt(value);
 }
 
-export function assertModelRequestAggregate(database: Database.Database, modelRequestId: string): void {
-  const requestRaw = prepareCached(database, 'SELECT * FROM model_request WHERE id = ?').get(modelRequestId);
-  if (!requestRaw) throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `ModelRequest ${modelRequestId} does not exist.`);
-  let request: ReturnType<ReturnType<typeof DOMAIN_REPOSITORIES.codec>['decode']>;
-  let identity: ReturnType<typeof decodeModelStreamIdentity>;
+export type ModelStreamIdentity = ReturnType<typeof decodeModelStreamIdentity>;
+
+export interface ModelRequestAggregateOperation {
+  id: string;
+  status: string;
+}
+
+export interface ModelRequestAggregateAttempt {
+  id: string;
+  attempt_seq: bigint;
+  status: string;
+  completed_at: string | null;
+}
+
+export interface ModelRequestAggregateFence {
+  attempt_seq: bigint;
+  socket_generation: bigint;
+  outcome: string;
+}
+
+export interface ModelRequestAggregateRelations {
+  operations: ModelRequestAggregateOperation[];
+  attempts: ModelRequestAggregateAttempt[];
+  fence?: ModelRequestAggregateFence;
+}
+
+/** Decode once at the row boundary, including when the transaction already needs its client row. */
+export function decodeModelRequestAggregateRow(modelRequestId: string, raw: Record<string, unknown>): DomainRow {
   try {
-    request = DOMAIN_REPOSITORIES.codec('ModelRequest').decode(requestRaw as Record<string, unknown>);
-    identity = decodeModelStreamIdentity(request.stream_stats_json);
+    return DOMAIN_REPOSITORIES.codec('ModelRequest').decode(raw);
   } catch (error) {
     // Only codec/metadata validation errors are data refusals; engine/SQLite failures stay transient.
     if (!(error instanceof TypeError) && !(error instanceof SyntaxError)) throw error;
     throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, error.message);
   }
-  const operations = prepareCached(database,
-    "SELECT id, status FROM operation WHERE owner_kind = 'model_request' AND owner_id = ?"
-  ).all(modelRequestId) as Array<{ id: string; status: string }>;
+}
+
+/** Keep request JSON out of the one-to-many join; the owner, fence and attempts use their existing indexes. */
+export function readModelRequestAggregateRelations(
+  database: Database.Database,
+  modelRequestId: string
+): ModelRequestAggregateRelations {
+  const rows = prepareCached(database, `
+    SELECT operation.id AS operation_id, operation.status AS operation_status,
+           attempt.id AS attempt_id, attempt.attempt_seq, attempt.status AS attempt_status, attempt.completed_at,
+           fence.id AS fence_id, fence.attempt_seq AS fence_attempt_seq,
+           fence.socket_generation AS fence_socket_generation, fence.outcome AS fence_outcome
+      FROM operation
+      LEFT JOIN model_stream_fence AS fence ON fence.model_request_id = operation.owner_id
+      LEFT JOIN attempt ON attempt.operation_id = operation.id
+     WHERE operation.owner_kind = 'model_request' AND operation.owner_id = ?
+     ORDER BY operation.operation_seq, attempt.attempt_seq
+  `).all(modelRequestId) as Array<{
+    operation_id: string; operation_status: string;
+    attempt_id: string | null; attempt_seq: bigint | null; attempt_status: string | null; completed_at: string | null;
+    fence_id: string | null; fence_attempt_seq: bigint | null; fence_socket_generation: bigint | null; fence_outcome: string | null;
+  }>;
+  const operations: ModelRequestAggregateOperation[] = [];
+  const attempts: ModelRequestAggregateAttempt[] = [];
+  let fence: ModelRequestAggregateFence | undefined;
+  for (const row of rows) {
+    if (operations[operations.length - 1]?.id !== row.operation_id) {
+      operations.push({ id: row.operation_id, status: row.operation_status });
+    }
+    if (row.attempt_id !== null) {
+      attempts.push({ id: row.attempt_id, attempt_seq: row.attempt_seq!, status: row.attempt_status!, completed_at: row.completed_at });
+    }
+    if (!fence && row.fence_id !== null) {
+      fence = { attempt_seq: row.fence_attempt_seq!, socket_generation: row.fence_socket_generation!, outcome: row.fence_outcome! };
+    }
+  }
+  return { operations, attempts, fence };
+}
+
+/** The final state in one writer transaction, or the decoded source/target union of a merge preflight. */
+export function assertModelRequestAggregateRows(
+  modelRequestId: string,
+  request: DomainRow,
+  relations: ModelRequestAggregateRelations,
+  knownIdentity?: ModelStreamIdentity
+): void {
+  let identity: ModelStreamIdentity;
+  try {
+    identity = knownIdentity ?? decodeModelStreamIdentity(request.stream_stats_json);
+  } catch (error) {
+    if (!(error instanceof TypeError) && !(error instanceof SyntaxError)) throw error;
+    throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, error.message);
+  }
+  const { operations, attempts, fence } = relations;
   if (operations.length !== 1) throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `ModelRequest ${modelRequestId} must own exactly one Operation.`);
   const operation = operations[0];
-  const attempts = prepareCached(database,
-    'SELECT id, attempt_seq, status, completed_at FROM attempt WHERE operation_id = ? ORDER BY attempt_seq'
-  ).all(operation.id) as Array<{ id: string; attempt_seq: bigint; status: string; completed_at: string | null }>;
   if (attempts.length < 1 || attempts.length > 11) {
     throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `ModelRequest ${modelRequestId} must have between one and eleven Attempts.`);
   }
@@ -356,20 +407,17 @@ export function assertModelRequestAggregate(database: Database.Database, modelRe
       throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `ModelRequest ${modelRequestId} Attempt sequence is not contiguous.`);
     }
   });
-  const currentAttempt = attempts.find((attempt) => attempt.attempt_seq === identity.attemptSeq);
-  if (!currentAttempt) throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `ModelRequest ${modelRequestId} stream identity has no matching Attempt.`);
+  if (identity.attemptSeq < 1n || identity.attemptSeq > BigInt(attempts.length)) {
+    throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `ModelRequest ${modelRequestId} stream identity has no matching Attempt.`);
+  }
   if (identity.attemptSeq !== BigInt(attempts.length)) {
     throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `ModelRequest ${modelRequestId} current Attempt must be the contiguous tail.`);
   }
+  const currentAttempt = attempts[attempts.length - 1];
   const priorAttempts = attempts.slice(0, -1);
   if (priorAttempts.some((attempt) => attempt.status !== 'transient_failed' || attempt.completed_at === null)) {
     throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `ModelRequest ${modelRequestId} prior Attempts must be durably transient_failed.`);
   }
-  const fence = prepareCached(database, 'SELECT * FROM model_stream_fence WHERE model_request_id = ?').get(modelRequestId) as {
-    attempt_seq?: unknown;
-    socket_generation?: unknown;
-    outcome?: unknown;
-  } | undefined;
   const status = String(request.status);
   const terminalState = request.terminal_state;
   if (status !== 'terminal' && terminalState !== null) {
@@ -403,13 +451,11 @@ export function assertModelRequestAggregate(database: Database.Database, modelRe
   if (status === 'retrying') {
     if (
       identity.attemptSeq < 2n
-      || identity.attemptSeq > 11n
       || identity.socketGeneration !== 0n
       || identity.retryDelayMs === undefined
       || identity.retryNotBeforeAt === undefined
       || operation.status !== 'running'
       || currentAttempt.status !== 'pending'
-      || priorAttempts.length !== Number(identity.attemptSeq - 1n)
       || fence
     ) throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `Retrying ModelRequest ${modelRequestId} aggregate is inconsistent.`);
     return;
@@ -432,4 +478,19 @@ export function assertModelRequestAggregate(database: Database.Database, modelRe
     !['cancelled', 'failed'].includes(currentAttempt.status)
     || operation.status !== currentAttempt.status
   ) throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `Terminal ModelRequest ${modelRequestId} aggregate is inconsistent.`);
+}
+
+export function assertModelRequestAggregate(
+  database: Database.Database,
+  modelRequestId: string,
+  knownRequest?: DomainRow,
+  identity?: ModelStreamIdentity
+): void {
+  let request = knownRequest;
+  if (!request) {
+    const raw = prepareCached(database, 'SELECT * FROM model_request WHERE id = ?').get(modelRequestId);
+    if (!raw) throw new RuntimeDataInvariantError('ModelRequest', modelRequestId, `ModelRequest ${modelRequestId} does not exist.`);
+    request = decodeModelRequestAggregateRow(modelRequestId, raw as Record<string, unknown>);
+  }
+  assertModelRequestAggregateRows(modelRequestId, request, readModelRequestAggregateRelations(database, modelRequestId), identity);
 }
