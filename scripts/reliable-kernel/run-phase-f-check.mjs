@@ -1815,14 +1815,7 @@ async function checkClientSnapshotBounds() {
     assert.ok(maxArrayLength(snapshot.projections) <= 200);
     assert.ok(maxRecordBytes(snapshot.projections) <= 2048);
     assert.ok(wireBytes(snapshot) <= 5_242_880);
-    assert.equal(snapshot.projections.activeConversationWindow.taskList.length, 2);
-    assert.deepEqual(snapshot.projections.activeConversationWindow.taskList[0].items, [
-      { title: 'bounded projection', status: 'in_progress' }
-    ]);
-    assert.equal(snapshot.projections.activeConversationWindow.taskList[0].detail_on_demand, false);
-    assert.equal(snapshot.projections.activeConversationWindow.taskList[1].outcome, 'failed');
-    assert.equal(snapshot.projections.activeConversationWindow.taskList[1].items, null);
-    assert.equal(snapshot.projections.activeConversationWindow.taskList[1].detail_on_demand, false);
+    assert.equal(Object.hasOwn(snapshot.projections.activeConversationWindow, 'taskList'), false);
     const taskListBeforeNewTurn = structuredClone(
       snapshot.projections.activeConversationWindow.currentTaskList
     );
@@ -1832,7 +1825,7 @@ async function checkClientSnapshotBounds() {
     ]);
     assert.equal(JSON.stringify(snapshot).includes('user-input-snapshot'), false);
     assert.ok(metrics.snapshotTenThousandMs < 5_000, `10k snapshot took ${metrics.snapshotTenThousandMs}ms`);
-    assertions.push('10,000个可见楼层的snapshot仍只发送最新200条且保留绝对display_seq=9801..10000；五类projection/单记录摘要/实际UTF-8总字节均受硬上限，task list不含正文/full Context；failed task artifact不做canonical解析且不阻断snapshot');
+    assertions.push('10,000个可见楼层的snapshot仍只发送最新200条且保留绝对display_seq=9801..10000；五类projection/单记录摘要/实际UTF-8总字节均受硬上限，仅保留currentTaskList，不再生成未消费的taskList历史数组');
 
     const oversizedProjection = emptyClientProjection('bundle-conversation');
     const nav = oversizedProjection.navigationSummary;
@@ -3892,7 +3885,7 @@ function emptyClientProjection(conversationId) {
       projectContexts: [], conversationProjectLinks: [], conversationReuseLinks: [],
       conversationBranchLinks: [], conversationOriginLinks: [], agentConversationLinks: [],
       commandReceipts: [], queuedTurnIntents: [], compressionBlocks: [], conversationContextStatuses: [],
-      taskList: [], currentTaskList: null
+      currentTaskList: null
     },
     activeTurnSummary: {
       turns: [], executionLeases: [], turnTerminations: [], turnExecutorLinks: [],

@@ -349,9 +349,12 @@ export async function readConversationChildTaskRuntimeStatus(
   database: RuntimeDatabase,
   contentStore: ContentAddressedStore,
   conversationId: string,
-  limit: number
+  limit: number,
+  includeSettledDetails = true
 ): Promise<ConversationChildTaskRuntimeStatus> {
-  const barrier = await database.conversationChildTaskSnapshot(requireText(conversationId, 'conversationId'), { kind: 'runtime', limit });
+  const barrier = await database.conversationChildTaskSnapshot(requireText(conversationId, 'conversationId'), {
+    kind: 'runtime', limit, includeSettledDetails
+  });
   return buildConversationChildTaskRuntimeStatus(barrier, new LogicalMessageContentReader(database, contentStore), limit);
 }
 
@@ -368,17 +371,28 @@ export async function buildConversationChildTaskRuntimeStatus(
 ): Promise<ConversationChildTaskRuntimeStatus> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PAGE_LIMIT) throw new Error('child_task_runtime_limit_invalid');
   const facts = barrier.snapshot;
+  const live = (status: string) => ['starting', 'active', 'interrupting'].includes(status);
+  const states = facts.taskStates?.filter(state => state.depth === 1);
+  if (states && facts.selectedChildIds?.length === 0) {
+    // The metadata-only runtime snapshot retains the entire own-child identity set for fork checks.
+    return {
+      totalChildCount: states.length, descendantCount: facts.taskStates!.length - states.length,
+      activeChildCount: states.filter(state => live(state.status)).length,
+      queuedInputCount: states.reduce((sum, state) => sum + state.queuedInputCount, 0),
+      awaitingHandlingCount: states.filter(state => state.awaitingHandling).length,
+      childHandleTargets: facts.taskStates!.map(state => ({ answerBridgeId: state.answerBridgeId })),
+      children: []
+    };
+  }
   const answerTurnByIntent = new Map(facts.turnIntents.filter(intent => intent.turn_id !== null)
     .map(intent => [String(intent.id), String(intent.turn_id)]));
   const contents = new SnapshotContentReader(facts.contentObjects, contentStore, false);
   const projection = await projectConversationChildTaskFacts(barrier, contents);
   const direct = projection.tasks.filter(task => task.depth === 1);
-  const live = (status: string) => ['starting', 'active', 'interrupting'].includes(status);
   const pendingHandling = (task: ConversationChildTaskRecord) => task.result.deliveries.some(delivery =>
     delivery.state !== 'failed' && delivery.wakeState !== 'dead_letter' && delivery.phase !== 'notify_only'
     && !delivery.handledAt && delivery.targetConversationId === facts.conversationId);
   const tasksById = new Map(direct.map(task => [task.childExecutionId, task]));
-  const states = facts.taskStates?.filter(state => state.depth === 1);
   const ranked = states ? [...states].sort(compareChildTaskCurrentPriority).map(state => tasksById.get(state.childExecutionId)!) : [...direct].sort((a, b) =>
     Number(live(b.status)) - Number(live(a.status))
     || Number(Boolean(b.pendingQuestion)) - Number(Boolean(a.pendingQuestion))

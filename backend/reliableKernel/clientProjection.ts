@@ -767,7 +767,6 @@ export function executeClientProjectionSnapshot(
       queuedTurnIntents: [],
       compressionBlocks: [],
       conversationContextStatuses: [],
-      taskList: [],
       currentTaskList: null,
       activeTurnWorkEnvironment: null,
       childConversationBoundary: null
@@ -1099,33 +1098,6 @@ export function executeClientProjectionSnapshot(
       'receipt_id',
       fileMutationReceipts.map((row) => String(row.id))
     );
-    const taskListCalls = queryPlainRows(database, `
-      SELECT call.*
-        FROM tool_call AS call
-        JOIN turn ON turn.id = call.turn_id
-       WHERE turn.conversation_id = @conversationId
-         AND call.tool_name = 'update_task_list'
-       ORDER BY turn.created_at DESC, call.call_seq DESC, call.id DESC
-       LIMIT @limit
-    `, params).reverse();
-    const taskListOutcomes = queryAllByIds(
-      database,
-      'tool_outcome',
-      'tool_call_id',
-      taskListCalls.map((row) => String(row.id))
-    );
-    const taskList = taskListCalls
-      .map((row) => {
-        const outcome = taskListOutcomes.find((candidate) => candidate.tool_call_id === row.id) ?? null;
-        return {
-          tool_call_id: row.id,
-          turn_id: row.turn_id,
-          call_seq: row.call_seq,
-          state: row.status,
-          outcome: outcome?.status ?? null,
-          ...taskListProjectionFromOutcome(database, outcome, row, content)
-        };
-      });
     const selectedInteractionToolCallLinks = mergeRowsById([
       ...pendingInteractionToolLinks,
       ...queryAllByIds(database, 'interaction_tool_call_link', 'tool_call_id', toolCallIds)
@@ -1265,7 +1237,6 @@ export function executeClientProjectionSnapshot(
         queuedTurnIntents,
         compressionBlocks,
         conversationContextStatuses,
-        taskList,
         currentTaskList,
         activeTurnWorkEnvironment,
         childConversationBoundary
@@ -1502,49 +1473,6 @@ function frozenWorkEnvironmentProjection(
       ? null
       : requireRuntimeId(fields.defaultWorkEnvironmentId),
     allowedWorkEnvironmentIds: fields.allowedWorkEnvironmentIds.map(requireRuntimeId)
-  };
-}
-
-function taskListProjectionFromOutcome(
-  database: Database.Database,
-  outcome: Record<string, unknown> | null,
-  call: Record<string, unknown>,
-  content: ClientProjectionContentAccess
-): { mode?: string; items: unknown[] | null; detail_on_demand: boolean } {
-  const toolCallId = String(call.id);
-  if (!outcome || outcome.content_object_id === null) return { items: null, detail_on_demand: false };
-  if (outcome.status !== 'succeeded') return { items: null, detail_on_demand: false };
-  const contentObjectId = requireRuntimeId(outcome.content_object_id);
-  const raw = prepareCached(database, 'SELECT * FROM content_object WHERE id = ?').get(contentObjectId);
-  if (!raw) throw new Error(`Task-list ToolOutcome ${toolCallId} references missing ContentObject ${contentObjectId}.`);
-  const metadata = DOMAIN_REPOSITORIES.codec('ContentObject').decode(raw as Record<string, unknown>);
-  if (
-    typeof metadata.byte_length !== 'bigint'
-    || metadata.byte_length > BigInt(CLIENT_WINDOW_RECORD_SUMMARY_MAX_BYTES * 16)
-  ) {
-    return { items: null, detail_on_demand: true };
-  }
-  const bytes = content.readVerifiedBytes(metadata);
-  let value: unknown;
-  try {
-    value = JSON.parse(bytes.toString('utf8'));
-  } catch (error) {
-    throw new Error(`Task-list ToolOutcome ${toolCallId} content is not JSON: ${String(error)}`);
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error(`Task-list ToolOutcome ${toolCallId} content is not an object.`);
-  }
-  let operation;
-  try {
-    operation = taskListOperationFromSettledArtifact(taskArtifactForCall(database, value, call), toolCallId);
-  } catch {
-    return { items: null, detail_on_demand: true };
-  }
-  if (!operation) return { items: null, detail_on_demand: false };
-  return {
-    mode: operation.mode,
-    items: operation.items,
-    detail_on_demand: false
   };
 }
 

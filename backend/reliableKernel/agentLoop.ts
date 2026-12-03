@@ -95,7 +95,12 @@ import {
   type TurnTaskCardReminderState
 } from './currentTurnTaskProjection';
 import { canonicalPlainJson, normalizePlainJson, type PlainJsonValue } from './plainJson';
-import { recipeCurrentTurnInputs, requestTurnReminderDelivery, type TurnReminderDeliveryMode } from './turnReminderProjection';
+import {
+  recipeCurrentTurnInputs,
+  requestTurnReminderDelivery,
+  shouldInjectRuntimeStatusCard,
+  type TurnReminderDeliveryMode
+} from './turnReminderProjection';
 import { DOMAIN_REPOSITORIES, type DomainRow, type RepositoryKeysetCursor } from './repositories';
 import { listAllDomainRows } from './repositoryPagination';
 import { readOrderedTurnInputMessages } from './turnInputMessages';
@@ -1240,7 +1245,15 @@ export class ReliableAgentLoop {
       readCurrentTurnTaskCard(this.database, input.turnId),
       this.readPreviousTaskCardReminderStateForRound(input.turnId, input.round)
     ]);
-    const runtimeStatusCard = runtimeStatus.statusCard;
+    const rawRuntimeStatusCard = runtimeStatus.statusCard;
+    const runtimeStatusCard = rawRuntimeStatusCard && shouldInjectRuntimeStatusCard({
+      activeChildCount: rawRuntimeStatusCard.activeChildCount,
+      runningProcessCount: rawRuntimeStatusCard.runningProcessCount,
+      awaitingHandlingCount: rawRuntimeStatusCard.awaitingHandlingCount,
+      queuedInputCount: rawRuntimeStatusCard.queuedInputCount,
+      hasPendingQuestion: rawRuntimeStatusCard.children.some(child => Boolean(child.pendingQuestion)),
+      hasInheritedChildRefs: (rawRuntimeStatusCard.inheritedChildTargets?.length ?? 0) > 0
+    }) ? rawRuntimeStatusCard : undefined;
     // One validated immutable root supplies both input membership and provider-visible bytes.
     // Wait for the independent metadata first so a slow historical read cannot retain this body.
     const { structure, content: materialized } = await this.context.materializeWithStructure(
@@ -1313,6 +1326,11 @@ export class ReliableAgentLoop {
       const established = establishedInputRefs.get(entry.ref);
       return !established || established.kind !== entry.kind || established.target !== entry.target;
     }) };
+    const inheritedChildRefs = runtimeStatusCard
+      ? (runtimeStatusCard.inheritedChildTargets ?? [])
+        .map(target => modelHandleRef(preparedModelHandles, 'child', target))
+        .filter((ref): ref is string => !!ref)
+      : [];
     if (runtimeStatusCard) {
       // Labels are runtime data. Behavioral guidance belongs to the run_agent tool definition.
       runtimeStatusCard.card += runtimeStatusCard.children.map(child => '\n' + JSON.stringify({
@@ -1333,9 +1351,6 @@ export class ReliableAgentLoop {
           }
         } : {})
       })).join('');
-      const inheritedChildRefs = (runtimeStatusCard.inheritedChildTargets ?? [])
-        .map(target => modelHandleRef(preparedModelHandles, 'child', target))
-        .filter((ref): ref is string => !!ref);
       if (inheritedChildRefs.length > 0) {
         runtimeStatusCard.card += '\n' + JSON.stringify({ inheritedChildRefs, operable: false });
       }
@@ -1706,24 +1721,37 @@ export class ReliableAgentLoop {
   }> {
     const turn = await this.requireExisting('Turn', turnId);
     const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
-    const [projection, processLinks, handleState, fork] = await Promise.all([
-      readConversationChildTaskRuntimeStatus(this.database, this.contentStore, conversationId, RUNTIME_STATUS_RECIPE_LIMIT),
-      listAllDomainRows(this.database, 'ProcessCompletionSourceLink', { source_turn_id: turnId }),
+    const [handleState, runtime] = await Promise.all([
       readCurrentConversationContextHandleState(this.database, this.contentStore, conversationId),
-      isForkConversation(this.database, conversationId)
+      (async () => {
+        const [fork, runningProcesses] = await Promise.all([
+          isForkConversation(this.database, conversationId),
+          (async () => {
+            const links = await listAllDomainRows(this.database, 'ProcessCompletionSourceLink', { source_turn_id: turnId });
+            const snapshot = links.length === 0 ? null : await this.database.snapshot(links.map(link =>
+              DOMAIN_REPOSITORIES.domain('Process').get(requireId(link.process_id, 'ProcessCompletionSourceLink.process_id'))));
+            return (snapshot?.snapshot ?? []).flatMap(row =>
+              row && !Array.isArray(row) && row.status === 'running'
+                ? [{ processId: requireId(row.id, 'Process.id'), status: 'running' as const }]
+                : []);
+          })()
+        ]);
+        // Process and fork cards keep their settled child details. Ordinary idle requests
+        // need only the child snapshot's existing state facts, before any detail/body reads.
+        const [projection, forkIdentity] = await Promise.all([
+          readConversationChildTaskRuntimeStatus(this.database, this.contentStore, conversationId,
+            RUNTIME_STATUS_RECIPE_LIMIT, fork || runningProcesses.length > 0),
+          fork ? this.readForkIdentityFacts(conversationId) : undefined
+        ]);
+        return { projection, fork, forkIdentity, runningProcesses };
+      })()
     ]);
+    const { projection, fork, forkIdentity, runningProcesses } = runtime;
     const contextHandleScope = { conversationId, rootId: handleState.row.context_root_id as string | null,
       provenanceRevision: String(handleState.row.provenance_revision), resetFence: String(handleState.row.requires_native_reset) };
     const inheritedChildTargets = fork
       ? forkInheritedChildTargets(handleState.catalog.entries, new Set(projection.childHandleTargets.map(task => task.answerBridgeId)))
       : [];
-    const forkIdentity = fork ? await this.readForkIdentityFacts(conversationId) : undefined;
-    const processSnapshot = processLinks.length === 0 ? null : await this.database.snapshot(processLinks.map(link =>
-      DOMAIN_REPOSITORIES.domain('Process').get(requireId(link.process_id, 'ProcessCompletionSourceLink.process_id'))));
-    const runningProcesses = (processSnapshot?.snapshot ?? []).flatMap(row =>
-      row && !Array.isArray(row) && row.status === 'running'
-        ? [{ processId: requireId(row.id, 'Process.id'), status: 'running' as const }]
-        : []);
     if (projection.totalChildCount === 0 && runningProcesses.length === 0 && inheritedChildTargets.length === 0) {
       return { contextHandles: handleState.catalog, contextHandleState: handleState, contextHandleBaseContentObjectId: handleState.row.content_object_id as string | null, requiresNativeReset: handleState.requiresNativeReset, contextHandleScope,
         ...(forkIdentity ? { forkIdentity } : {}) };

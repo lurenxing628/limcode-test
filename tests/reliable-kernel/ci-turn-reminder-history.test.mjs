@@ -7,7 +7,12 @@ const require = createRequire(import.meta.url);
 const compiled = path.resolve(process.env.LIMCODE_TEST_EXTENSION_ROOT ?? 'dist/extension');
 const load = file => require(path.join(compiled, file));
 const { ModelProviderControlPlane } = load('backend/reliableKernel/modelProviderControlPlane.js');
-const { projectTurnReminder, requestTurnReminderDelivery, recipeCurrentTurnInputs } = load('backend/reliableKernel/turnReminderProjection.js');
+const {
+  projectTurnReminder,
+  requestTurnReminderDelivery,
+  recipeCurrentTurnInputs,
+  shouldInjectRuntimeStatusCard
+} = load('backend/reliableKernel/turnReminderProjection.js');
 
 const responses = { model: { provider: 'openai-responses' } };
 const ordinary = { kind: 'reliable-agent-turn', turnReminderDelivery: 'user_history' };
@@ -149,4 +154,60 @@ test('有序输入集合按独立修订冻结和重放，缺项、乱序与混�
   const copied = await provider.materializeRequestAddenda(recipe, 'turn');
   assert.deepEqual(copied, materialized);
   await assert.rejects(provider.materializeRequestAddenda({ ...recipe, currentTurnInputs: [...inputs].reverse() }, 'turn'), /copied revision/);
+});
+
+test('已全部结束且无活动状态的 runtimeStatusCard 不再每轮注入，保留旧 recipe 原样重放', async () => {
+  const idle = {
+    activeChildCount: 0,
+    runningProcessCount: 0,
+    awaitingHandlingCount: 0,
+    queuedInputCount: 0,
+    hasPendingQuestion: false,
+    hasInheritedChildRefs: false
+  };
+  assert.equal(shouldInjectRuntimeStatusCard(idle), false);
+  for (const [key, value] of [
+    ['activeChildCount', 1],
+    ['runningProcessCount', 1],
+    ['awaitingHandlingCount', 1],
+    ['queuedInputCount', 1],
+    ['hasPendingQuestion', true],
+    ['hasInheritedChildRefs', true]
+  ]) {
+    assert.equal(shouldInjectRuntimeStatusCard({ ...idle, [key]: value }), true, `${key} must keep status card enabled`);
+  }
+
+  // Legacy frozen recipes with runtimeStatusCard keep byte-identical projection and history replay,
+  // while idle recipes that omit runtimeStatusCard emit no user-role status card or identitySplit.
+  const legacyIdle = { ...ordinary, runtimeStatusCard: { card: 'totalDirectChildren=3; activeChildren=0' } };
+  const activeRecipe = { ...ordinary, runtimeStatusCard: { card: 'totalDirectChildren=3; activeChildren=1' } };
+  const suppressedIdle = { ...ordinary };
+  const suppressedWithTask = {
+    ...ordinary,
+    turnTaskCard: { card: '[Current turn task list]', counts: { unfinished: 1 } },
+    turnTaskCardReminderEnabled: true
+  };
+  assert.equal(projectTurnReminder(suppressedIdle), undefined);
+  const taskOnly = projectTurnReminder(suppressedWithTask);
+  assert.match(taskOnly?.content ?? '', /\[Current turn task list\]$/);
+  assert.equal(taskOnly?.identitySplit, undefined);
+  assert.equal(taskOnly?.unfinishedTaskCount, 1);
+
+  const { plane } = fixture({
+    active: activeRecipe,
+    legacy: legacyIdle,
+    idle: suppressedIdle,
+    task: suppressedWithTask
+  });
+  const entries = await plane.materializeTurnReminderHistory(responses, ordinary, [
+    source('out-active', 'active'),
+    source('out-legacy', 'legacy'),
+    source('out-idle', 'idle'),
+    source('out-task', 'task')
+  ]);
+  assert.deepEqual(entries.map(entry => entry.segmentId), ['out-active', 'out-legacy', 'out-task']);
+  assert.match(entries[0].content, /activeChildren=1$/);
+  assert.match(entries[1].content, /activeChildren=0$/);
+  assert.match(entries[2].content, /\[Current turn task list\]$/);
+  assert.equal(entries[2].identitySplit, undefined);
 });

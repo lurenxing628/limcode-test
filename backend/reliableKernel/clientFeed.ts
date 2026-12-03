@@ -3710,8 +3710,6 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
     'toolModelResults',
     'toolResultArtifacts'
   ]) filterSnapshotReference(tools, key, 'tool_call_id', toolCallIds);
-  filterSnapshotReference(window, 'taskList', 'tool_call_id', toolCallIds);
-
   const retainedInteractionRequestIds = snapshotIds(tools, 'interactionRequests');
   const ownerLinks = snapshotArray(tools, 'interactionOwnerLinks')
     .filter((link) =>
