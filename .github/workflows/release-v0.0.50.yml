@@ -1,0 +1,66 @@
+name: Publish 0.0.50
+on:
+  push:
+    branches: ['release/v0.0.50']
+    paths: ['.github/workflows/release-v0.0.50.yml']
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 17c42163caea06a232575d982a72b26360150760
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.15.1
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Build all four release packages
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/release"
+          npm run package:all -- --out "$RUNNER_TEMP/release/limcode-test-{target}-0.0.50.vsix"
+      - name: Verify each package using the existing package surface check
+        shell: bash
+        run: |
+          for target in linux-x64 win32-x64 darwin-x64 darwin-arm64; do
+            npm run check:package:surface -- --artifact "$RUNNER_TEMP/release/limcode-test-${target}-0.0.50.vsix"
+          done
+      - name: Require successful CI for the exact release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run watch 46658619743 --repo lurenxing628/limcode-test --exit-status
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/release-notes.md" <<'EOF'
+          ## 长会话性能与多 Agent 协作
+
+          - 修复长会话全量快照风暴和投影扫描开销（#115）。
+          - 优化后台标签页恢复、Agent 异步唤醒和中断后删除（#107、#105）。
+          - 子任务提问后保留恢复唤醒；修复已确认投递被误判为损坏的情况（#119、#117）。
+          - 后台续跑使用当前渠道，只读取相关模型与压缩配置（#118）。
+
+          ## 模型兼容性与交互
+
+          - 修复空回复和 Gemini 历史工具签名；延长响应静默超时（#97、#108、#111）。
+          - 支持换渠道后重试未产出的请求，显示缓存命中率（#116、#98）。
+          - 改进思考按钮、等待提示、简洁模式及引导消息冲突提示（#99、#101、#113、#114）。
+          - 修复手机模型菜单，支持本机图片显示及读取错误收尾（#109、#120）。
+
+          ## 安装与验证
+
+          选择对应平台的 VSIX：Windows x64、Linux x64、macOS Intel、macOS Apple Silicon。
+          发布提交：`17c42163caea`。四个平台安装包均经过既有内容检查；[集成 CI](https://github.com/lurenxing628/limcode-test/actions/runs/46658619743)。
+          EOF
+          gh release create v0.0.50 "$RUNNER_TEMP"/release/*.vsix --repo lurenxing628/limcode-test --target 17c42163caea06a232575d982a72b26360150760 --title "Limcode Test 0.0.50" --notes-file "$RUNNER_TEMP/release-notes.md"
