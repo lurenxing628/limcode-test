@@ -244,7 +244,7 @@ export const RUNTIME_DATA_SET_CROSS_ROW_CHECKS: readonly RuntimeDataSetCrossRowC
     reads: ['TimelineImportProvenance'], handling: { kind: 'tolerates-missing' } },
   { source: 'commit-projection', name: 'CollaborationSendTimelineLink', triggeredBy: ['CollaborationSendTimelineLink', 'TimelineImportProvenance'],
     reads: ['TimelineImportProvenance'], handling: { kind: 'tolerates-missing' } },
-  // A consumed current/next-turn delivery must have its InputLink (deriveCommittedParentHandling).
+  // Commit projection validates the final delivery fields and InputLink before deriving parent handling.
   { source: 'commit-projection', name: 'RuntimeDelivery', triggeredBy: ['RuntimeDelivery', 'RuntimeDeliveryInputLink'], reads: ['RuntimeDeliveryInputLink'],
     handling: { kind: 'unit', anchor: 'RuntimeDelivery' } },
   // databaseWorker assertTouchedRuntimeAggregates
@@ -254,6 +254,7 @@ export const RUNTIME_DATA_SET_CROSS_ROW_CHECKS: readonly RuntimeDataSetCrossRowC
   // A terminated Turn checks the requests it has at that moment: none yet (ModelRequest comes later) or complete units.
   { source: 'worker-aggregate', name: 'Turn', triggeredBy: ['Turn'], reads: ['ModelRequest'], handling: { kind: 'tolerates-missing' } },
   { source: 'worker-aggregate', name: 'TurnTermination', triggeredBy: ['TurnTermination'], reads: ['ModelRequest'], handling: { kind: 'tolerates-missing' } },
+  // Maintenance commits have no client projection, so they retain the same delivery-unit checks.
   { source: 'worker-aggregate', name: 'RuntimeDelivery', triggeredBy: ['RuntimeDelivery'], reads: ['RuntimeDeliveryInputLink'], handling: { kind: 'unit', anchor: 'RuntimeDelivery' } },
   { source: 'worker-aggregate', name: 'RuntimeDeliveryInputLink', triggeredBy: ['RuntimeDeliveryInputLink'], reads: ['RuntimeDelivery', 'RuntimeDeliveryInputLink'], handling: { kind: 'unit', anchor: 'RuntimeDelivery' } },
   // databaseWorker executeMutation (insert)

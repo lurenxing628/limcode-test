@@ -43,7 +43,8 @@ import {
   assertClaimedOutboxInsert,
   assertRuntimeDeliveryAggregate,
   assertRuntimeDeliveryStateTransition,
-  reconcileCorruptedRuntimeDeliveriesOnOpen
+  reconcileCorruptedRuntimeDeliveriesOnOpen,
+  validateRuntimeDeliveryFields
 } from './runtimeDeliveryAggregate';
 import type { RuntimeAllocatedSequence, RuntimeChange, RuntimeCommitResult, SnapshotBarrier } from './contracts';
 import type { ContentObjectMetadata } from './contentAddressedStore';
@@ -1109,14 +1110,17 @@ function readTransactionChanges(database: Database.Database): RuntimeChange[] {
         record = projectTimelineLinkRecord(database, row.domain, record);
       }
       if (row.domain === 'RuntimeDelivery') {
-        const links = prepareCached(database, `
+        const link = prepareCached(database, `
           SELECT handled_at
             FROM runtime_delivery_input_link
            WHERE delivery_id = ?
-           LIMIT 2
-        `).all(row.id) as Array<{ handled_at: string | null }>;
-        if (links.length > 1) throw new Error(`RuntimeDelivery ${row.id} has multiple input links.`);
-        record.parent_handling_state = deriveCommittedParentHandling(record, links[0] ?? null);
+        `).get(row.id) as { handled_at: string | null } | undefined;
+        // This writer materialization runs before COMMIT, including changes captured from hidden
+        // InputLink writes. Reuse its final rows for the aggregate instead of reading them again.
+        validateRuntimeDeliveryFields(
+          row.id, record.state, record.phase, record.target_turn_id, record.failure_reason, link !== undefined
+        );
+        record.parent_handling_state = deriveCommittedParentHandling(record, link ?? null);
       }
       return { ...row, record };
     })
@@ -2471,9 +2475,8 @@ function resolveMessageRevisionSequenceReference(
 }
 
 /**
- * ModelRequest aggregates and Turns a transaction touched, resolved when its steps ran (an Operation
- * or Attempt to its ModelRequest). A maintenance transaction accumulates them over its appends in its
- * TEMP scratch table and asserts them once, at its commit (assertMaintenanceAggregates).
+ * A maintenance transaction's touched requests, Turns and deliveries. It accumulates them over its
+ * appends in a TEMP scratch table and asserts them once, at assertMaintenanceAggregates.
  */
 interface TouchedRuntimeAggregates {
   modelRequestIds: { add(id: string): unknown };
@@ -2482,9 +2485,9 @@ interface TouchedRuntimeAggregates {
 }
 
 /**
- * Checks every ModelRequest and RuntimeDelivery aggregate the executed `steps` touched. With
- * `accumulated` (a maintenance transaction) the touched ids are only added to it;
- * assertMaintenanceAggregates runs at the commit.
+ * Checks the ModelRequest aggregates the executed `steps` touched. Ordinary RuntimeDelivery
+ * aggregates reuse the final rows in readTransactionChanges. With `accumulated`, maintenance ids
+ * (including deliveries) are collected here and checked at commit without a client projection.
  */
 function assertTouchedRuntimeAggregates(
   database: Database.Database,
@@ -2493,8 +2496,9 @@ function assertTouchedRuntimeAggregates(
 ): void {
   const collected = accumulated
     ? undefined
-    : { modelRequestIds: new Set<string>(), turnIds: new Set<string>(), runtimeDeliveryIds: new Set<string>() };
-  const { modelRequestIds, turnIds, runtimeDeliveryIds } = accumulated ?? collected!;
+    : { modelRequestIds: new Set<string>(), turnIds: new Set<string>() };
+  const { modelRequestIds, turnIds } = accumulated ?? collected!;
+  const runtimeDeliveryIds = accumulated?.runtimeDeliveryIds;
   const visit = (step: RepositoryTransactionStep): void => {
     if (step.kind === 'savepoint') {
       step.steps.forEach(visit);
@@ -2544,18 +2548,13 @@ function assertTouchedRuntimeAggregates(
       if (typeof id === 'string') turnIds.add(id);
     } else if (step.domain === 'TurnTermination' && step.kind === 'insert') {
       if (typeof step.row.turn_id === 'string') turnIds.add(step.row.turn_id);
-    } else if (step.domain === 'RuntimeDelivery') {
+    } else if (runtimeDeliveryIds && step.domain === 'RuntimeDelivery') {
       const id = step.kind === 'insert' ? step.row.id : 'id' in step ? step.id : null;
       if (typeof id === 'string') runtimeDeliveryIds.add(id);
-    } else if (step.domain === 'RuntimeDeliveryInputLink') {
-      if (step.kind === 'insert' && typeof step.row.delivery_id === 'string') {
+    } else if (runtimeDeliveryIds && step.domain === 'RuntimeDeliveryInputLink' && step.kind === 'insert') {
+      // Updates only acknowledge handled_at; aggregate membership and delivery fields stay fixed.
+      if (typeof step.row.delivery_id === 'string') {
         runtimeDeliveryIds.add(step.row.delivery_id);
-      } else if ('id' in step && typeof step.id === 'string') {
-        const link = prepareCached(
-          database,
-          'SELECT delivery_id FROM runtime_delivery_input_link WHERE id = ?'
-        ).get(step.id) as { delivery_id?: unknown } | undefined;
-        if (typeof link?.delivery_id === 'string') runtimeDeliveryIds.add(link.delivery_id);
       }
     }
   };
@@ -2563,19 +2562,17 @@ function assertTouchedRuntimeAggregates(
   if (collected) assertCollectedRuntimeAggregates(database, collected);
 }
 
-/** The aggregate checks of assertTouchedRuntimeAggregates, on the transaction's state as it is now. */
+/** Ordinary request aggregates on the transaction's final state. Deliveries are checked by its projection. */
 function assertCollectedRuntimeAggregates(
   database: Database.Database,
   touched: {
     modelRequestIds: ReadonlySet<string>;
     turnIds: ReadonlySet<string>;
-    runtimeDeliveryIds: ReadonlySet<string>;
   }
 ): void {
   // Each changed request/operation/attempt is checked here. A Turn's terminal-set assertion is
   // part of its existing terminal writer; ending it does not mutate old request aggregates.
   for (const modelRequestId of touched.modelRequestIds) assertModelRequestAggregate(database, modelRequestId);
-  for (const deliveryId of touched.runtimeDeliveryIds) assertRuntimeDeliveryAggregate(database, deliveryId);
 }
 
 /** A maintenance transaction's touched ids, rows of its TEMP scratch table. */
@@ -2592,8 +2589,8 @@ function maintenanceTouchedAggregates(database: Database.Database): TouchedRunti
 }
 
 /**
- * assertCollectedRuntimeAggregates over a maintenance transaction's scratch table, on its state at the
- * commit: a touched Turn that is not active adds its ModelRequests, then every touched ModelRequest
+ * Final aggregates over a maintenance transaction's scratch table: a touched Turn that is not
+ * active adds its ModelRequests, then every touched ModelRequest
  * and RuntimeDelivery aggregate is asserted, a page of ids at a time.
  */
 function assertMaintenanceAggregates(database: Database.Database): void {

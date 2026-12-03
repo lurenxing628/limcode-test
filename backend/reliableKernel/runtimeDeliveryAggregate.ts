@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { DOMAIN_REPOSITORIES, type DomainRow } from './repositories';
+import type { DomainRow } from './repositories';
 import { RuntimeDataInvariantError } from './runtimeDataInvariant';
 import { requireRuntimeId } from './runtimeSqlRows';
 import { prepareCached } from './runtimeStatementCache';
@@ -19,13 +19,14 @@ function nonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
-function validateRuntimeDeliveryFields(
+/** Shared aggregate rules for records already read by the writer or an offline inspector. */
+export function validateRuntimeDeliveryFields(
   id: string,
   state: unknown,
   phase: unknown,
   targetTurnId: unknown,
   failureReason: unknown,
-  linkCount: number
+  hasInputLink: boolean
 ): void {
   if (!VALID_PHASES.has(String(phase))) {
     throw new RuntimeDataInvariantError('RuntimeDelivery', id, `RuntimeDelivery ${id} has invalid phase ${String(phase)}.`);
@@ -33,14 +34,11 @@ function validateRuntimeDeliveryFields(
   if (!VALID_STATES.has(String(state))) {
     throw new RuntimeDataInvariantError('RuntimeDelivery', id, `RuntimeDelivery ${id} has invalid state ${String(state)}.`);
   }
-  if (linkCount > 1) {
-    throw new RuntimeDataInvariantError('RuntimeDelivery', id, `RuntimeDelivery ${id} has multiple input links.`);
-  }
   if (state === 'pending') {
     if (failureReason !== null) {
       throw new RuntimeDataInvariantError('RuntimeDelivery', id, `Pending RuntimeDelivery ${id} cannot carry failure_reason.`);
     }
-    if (linkCount !== 0) {
+    if (hasInputLink) {
       throw new RuntimeDataInvariantError('RuntimeDelivery', id, `Pending RuntimeDelivery ${id} cannot have a RuntimeDeliveryInputLink.`);
     }
     if (phase === 'current_turn') {
@@ -56,7 +54,7 @@ function validateRuntimeDeliveryFields(
     if (!nonEmptyString(failureReason)) {
       throw new RuntimeDataInvariantError('RuntimeDelivery', id, `Failed RuntimeDelivery ${id} requires failure_reason.`);
     }
-    if (linkCount !== 0) {
+    if (hasInputLink) {
       throw new RuntimeDataInvariantError('RuntimeDelivery', id, `Failed RuntimeDelivery ${id} cannot have a RuntimeDeliveryInputLink.`);
     }
     return;
@@ -65,7 +63,7 @@ function validateRuntimeDeliveryFields(
     throw new RuntimeDataInvariantError('RuntimeDelivery', id, `Consumed RuntimeDelivery ${id} cannot carry failure_reason.`);
   }
   if (phase === 'notify_only') {
-    if (targetTurnId !== null || linkCount !== 0) {
+    if (targetTurnId !== null || hasInputLink) {
       throw new RuntimeDataInvariantError(
         'RuntimeDelivery',
         id,
@@ -74,7 +72,7 @@ function validateRuntimeDeliveryFields(
     }
     return;
   }
-  if (!nonEmptyString(targetTurnId) || linkCount !== 1) {
+  if (!nonEmptyString(targetTurnId) || !hasInputLink) {
     throw new RuntimeDataInvariantError(
       'RuntimeDelivery',
       id,
@@ -85,26 +83,29 @@ function validateRuntimeDeliveryFields(
 
 /**
  * Asserts the committed/copied aggregate of one RuntimeDelivery and its RuntimeDeliveryInputLink
- * unit. Used at the end of every ordinary or maintenance transaction touching either domain and
- * during offline history inspection.
+ * unit during maintenance commits and offline history inspection. Ordinary commits validate the
+ * same fields from their already-read commit projection instead of reading the aggregate again.
  */
 export function assertRuntimeDeliveryAggregate(database: Database.Database, deliveryIdInput: string): void {
   const id = requireRuntimeId(deliveryIdInput);
   const raw = prepareCached(
     database,
-    'SELECT state, phase, target_turn_id, failure_reason FROM runtime_delivery WHERE id = ?'
+    `SELECT d.state, d.phase, d.target_turn_id, d.failure_reason, l.id AS input_link_id
+       FROM runtime_delivery AS d
+       LEFT JOIN runtime_delivery_input_link AS l ON l.delivery_id = d.id
+      WHERE d.id = ?`
   ).get(id) as {
     state: unknown;
     phase: unknown;
     target_turn_id: unknown;
     failure_reason: unknown;
+    input_link_id: string | null;
   } | undefined;
   if (!raw) return;
-  const links = prepareCached(
-    database,
-    'SELECT pending_turn_input_id FROM runtime_delivery_input_link WHERE delivery_id = ? LIMIT 2'
-  ).all(id) as Array<{ pending_turn_input_id: string }>;
-  validateRuntimeDeliveryFields(id, raw.state, raw.phase, raw.target_turn_id, raw.failure_reason, links.length);
+  // delivery_id is unique. The retained link remains valid when its soft-referenced input is gone.
+  validateRuntimeDeliveryFields(
+    id, raw.state, raw.phase, raw.target_turn_id, raw.failure_reason, raw.input_link_id !== null
+  );
 }
 
 /**
@@ -118,14 +119,26 @@ export function assertRuntimeDeliveryStateTransition(
   id: string,
   patch: DomainRow
 ): { state: string; phase: unknown } {
-  const raw = prepareCached(
+  const current = prepareCached(
     database,
-    'SELECT * FROM runtime_delivery WHERE id = ?'
-  ).get(id) as Record<string, unknown> | undefined;
-  if (!raw) {
+    `SELECT d.state, d.phase, d.target_turn_id, d.failure_reason,
+            l.id AS input_link_id, p.turn_id AS input_turn_id, p.input_kind
+       FROM runtime_delivery AS d
+       LEFT JOIN runtime_delivery_input_link AS l ON l.delivery_id = d.id
+       LEFT JOIN pending_turn_input AS p ON p.id = l.pending_turn_input_id
+      WHERE d.id = ?`
+  ).get(id) as {
+    state: unknown;
+    phase: unknown;
+    target_turn_id: unknown;
+    failure_reason: unknown;
+    input_link_id: string | null;
+    input_turn_id: unknown;
+    input_kind: unknown;
+  } | undefined;
+  if (!current) {
     throw new Error(`RuntimeDeliveryRepository update expected one row: ${id}`);
   }
-  const current = DOMAIN_REPOSITORIES.codec('RuntimeDelivery').decode(raw);
   const currentState = String(current.state);
   const nextState = 'state' in patch ? String(patch.state) : currentState;
   const allowed: Record<string, readonly string[]> = {
@@ -139,19 +152,12 @@ export function assertRuntimeDeliveryStateTransition(
   const nextPhase = 'phase' in patch ? patch.phase : current.phase;
   const nextTargetTurnId = 'target_turn_id' in patch ? patch.target_turn_id : current.target_turn_id;
   const nextFailureReason = 'failure_reason' in patch ? patch.failure_reason : current.failure_reason;
-  const links = prepareCached(
-    database,
-    'SELECT pending_turn_input_id FROM runtime_delivery_input_link WHERE delivery_id = ? LIMIT 2'
-  ).all(id) as Array<{ pending_turn_input_id: string }>;
-
-  validateRuntimeDeliveryFields(id, nextState, nextPhase, nextTargetTurnId, nextFailureReason, links.length);
+  validateRuntimeDeliveryFields(
+    id, nextState, nextPhase, nextTargetTurnId, nextFailureReason, current.input_link_id !== null
+  );
 
   if (nextState === 'consumed' && nextPhase !== 'notify_only') {
-    const input = prepareCached(
-      database,
-      'SELECT turn_id, input_kind FROM pending_turn_input WHERE id = ?'
-    ).get(links[0]!.pending_turn_input_id) as { turn_id?: unknown; input_kind?: unknown } | undefined;
-    if (!input || input.input_kind !== 'runtime_delivery' || input.turn_id !== nextTargetTurnId) {
+    if (current.input_kind !== 'runtime_delivery' || current.input_turn_id !== nextTargetTurnId) {
       throw new RuntimeDataInvariantError(
         'RuntimeDelivery',
         id,
@@ -239,12 +245,14 @@ const CORRUPTED_DELIVERY_OR_WAKE_PROBE_SQL = `
   UNION ALL
   SELECT 1 AS corrupted
     FROM runtime_delivery_wake AS w
-    LEFT JOIN runtime_delivery AS d ON d.id = w.delivery_id
+   WHERE w.state IN ('pending', 'claimed')
+     AND EXISTS (
+       SELECT 1 FROM runtime_delivery AS d WHERE d.id = w.delivery_id AND d.state = 'failed'
+     )
+  UNION ALL
+  SELECT 1 AS corrupted
+    FROM runtime_delivery_wake AS w
    WHERE (
-     w.state IN ('pending', 'claimed')
-     AND d.state = 'failed'
-   )
-   OR (
      w.state = 'acknowledged'
      AND (
        w.acknowledged_at IS NULL
