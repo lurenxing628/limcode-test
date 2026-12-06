@@ -22,6 +22,7 @@ import { listAllDomainRows } from './repositoryPagination';
 import { RuntimeDatabase } from './runtimeDatabase';
 import { RuntimeDataInvariantError } from './runtimeDataInvariant';
 import { hasMatchingTerminalProcessReceipt } from './runtimeProcessHistory';
+import { ANTIGRAVITY_TOOL_NAME } from '../world/modules/tools/definitions/antigravity';
 
 export const PROCESS_COMPLETION_CONTENT_TYPE = 'application/vnd.limcode.process-completion+json';
 export const PROCESS_COMPLETION_MAX_PAYLOAD_BYTES = 12_000;
@@ -688,11 +689,14 @@ export class ProcessCompletionDeliveryControlPlane {
     } catch (error) {
       outputError = boundedError(error);
     }
+    const sourceToolCall = await this.maybeGet('ToolCall', input.toolCallId);
+    const sourceToolName = typeof sourceToolCall?.tool_name === 'string' ? sourceToolCall.tool_name : undefined;
     const bytes = encodeProcessCompletionPayload({
       process: input.process,
       receipt: input.receipt,
       processId: input.processId,
       toolCallId: input.toolCallId,
+      sourceToolName,
       sourceTurnId: input.sourceTurnId,
       conversationId: input.conversationId,
       output,
@@ -1455,6 +1459,7 @@ function processCompletionPayload(input: {
   receipt: DomainRow;
   processId: string;
   toolCallId: string;
+  sourceToolName?: string;
   sourceTurnId: string;
   conversationId: string;
   output?: ProcessOutputReadResult;
@@ -1486,10 +1491,15 @@ function processCompletionPayload(input: {
     } : {
       unavailable: input.outputError ?? 'Process output was unavailable during completion reconciliation.'
     },
-    outputHandle: {
-      tool: 'Bash',
-      arguments: { mode: 'output', processId: input.processId }
-    }
+    outputHandle: input.sourceToolName === ANTIGRAVITY_TOOL_NAME
+      ? {
+          tool: ANTIGRAVITY_TOOL_NAME,
+          arguments: { operation: 'read', processId: input.processId }
+        }
+      : {
+          tool: 'Bash',
+          arguments: { mode: 'output', processId: input.processId }
+        }
   };
 }
 

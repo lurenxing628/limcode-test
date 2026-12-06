@@ -2,6 +2,7 @@ import { ContentAddressedStore, type ContentObjectMetadata } from './contentAddr
 import { modelHandleRef, prepareModelHandleCatalog, type ReadonlyModelHandleCatalog } from './modelHandleCatalog';
 import { DOMAIN_REPOSITORIES, type DomainRow } from './repositories';
 import { RuntimeDatabase } from './runtimeDatabase';
+import { ANTIGRAVITY_TOOL_NAME } from '../world/modules/tools/definitions/antigravity';
 
 const CARD_PROCESS_LIMIT = 32;
 const COMMAND_METADATA_MAX_BYTES = 64 * 1024;
@@ -42,7 +43,8 @@ export async function historicalProcessHandleCard(
     const [process, turn, call] = facts.slice(index * 3, index * 3 + 3);
     if (!process || Array.isArray(process) || !turn || Array.isArray(turn)
       || turn.conversation_id !== conversationId || !call || Array.isArray(call)
-      || call.turn_id !== turn.id || (call.tool_name !== 'bash' && call.tool_name !== 'shell')) continue;
+      || call.turn_id !== turn.id
+      || (call.tool_name !== 'bash' && call.tool_name !== 'shell' && call.tool_name !== ANTIGRAVITY_TOOL_NAME)) continue;
     valid.push({ process, call });
   }
   // Command bodies are immutable CAS objects. Keep only their short display text; status is read above every round.
@@ -55,8 +57,13 @@ export async function historicalProcessHandleCard(
       if (row && !Array.isArray(row) && Number(row.byte_length) <= COMMAND_METADATA_MAX_BYTES) {
         const args: unknown = JSON.parse((await contentStore.read(row as unknown as ContentObjectMetadata)).toString('utf8'));
         if (args && typeof args === 'object' && !Array.isArray(args)) {
-          const text = (args as Record<string, unknown>).command;
-          if (typeof text === 'string') command = text.slice(0, 240);
+          const record = args as Record<string, unknown>;
+          if (typeof record.command === 'string') {
+            command = record.command.slice(0, 240);
+          } else if (typeof record.prompt === 'string' && record.prompt.trim()) {
+            const model = typeof record.model === 'string' && record.model.trim() ? record.model.trim() : '默认模型';
+            command = `Antigravity · ${model} · ${record.prompt.replace(/\s+/g, ' ').trim()}`.slice(0, 240);
+          }
         }
       }
       cache.set(uncached[index], command);
