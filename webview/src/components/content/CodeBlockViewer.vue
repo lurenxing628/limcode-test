@@ -3,12 +3,14 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { CodeLineHeights, codeLineWindow, codeLineAnchor, codeLineAnchorOffset, codeLineReadingAnchor, codeLineReadingAnchorOffset, syncCodeLineObservers, codeLineColumns } from '@webview/domain/codeLineWindow';
 import { IconCheck, IconCopy, IconTextWrap, IconTextWrapDisabled } from '@tabler/icons-vue';
 import AdvancedScrollbar from '@webview/components/navigation/AdvancedScrollbar.vue';
+import { useMermaidPreview } from './markdown/mermaidPreview';
 
 const props = withDefaults(
   defineProps<{
     code: string;
     language?: string;
     info?: string;
+    mermaid?: boolean;
   }>(),
   {
     language: '',
@@ -16,6 +18,9 @@ const props = withDefaults(
   }
 );
 
+const { image, visible: previewVisible, showSource, failed, fail } = useMermaidPreview(
+  () => props.mermaid ? props.code : undefined
+);
 const scroller = ref<HTMLElement | null>(null);
 const softWrap = ref(true);
 const copied = ref(false);
@@ -268,7 +273,12 @@ function writeClipboardFallback(text: string): boolean {
     <header class="lc-code-block-header">
       <span class="lc-code-block-language">{{ languageLabel }}</span>
       <div class="lc-code-block-actions">
+        <button v-if="image" type="button" class="lc-code-block-action lc-mermaid-toggle"
+          :aria-label="previewVisible ? '查看 Mermaid 源码' : '预览 Mermaid 图表'" @click="showSource = !showSource">
+          {{ previewVisible ? '源码' : '预览' }}
+        </button>
         <button
+          v-if="!previewVisible"
           type="button"
           class="lc-code-block-action"
           :aria-pressed="softWrap"
@@ -292,7 +302,11 @@ function writeClipboardFallback(text: string): boolean {
       </div>
     </header>
 
-    <div class="lc-code-block-body-shell">
+    <div v-if="image" v-show="previewVisible" class="lc-mermaid-preview">
+      <img :src="image" alt="Mermaid 图表" @error="fail" />
+    </div>
+    <div v-if="failed" class="lc-mermaid-error" role="status">无法预览此 Mermaid 图表，已显示源码。</div>
+    <div v-show="!previewVisible" class="lc-code-block-body-shell">
       <div
         ref="scroller"
         class="lc-code-block-scroll"
@@ -406,6 +420,25 @@ function writeClipboardFallback(text: string): boolean {
 
 .lc-code-block-action-icon {
   flex: 0 0 auto;
+}
+
+.lc-mermaid-preview {
+  display: grid;
+  place-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  padding: var(--space-3);
+  background: var(--vscode-editor-background);
+}
+
+.lc-mermaid-preview img {
+  max-width: 100%;
+  height: auto;
+}
+
+.lc-mermaid-error {
+  padding: var(--space-2);
+  color: var(--vscode-descriptionForeground);
+  font-size: var(--font-size-sm);
 }
 
 .lc-code-block-body-shell {

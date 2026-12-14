@@ -9,6 +9,7 @@ type MarkdownToken = {
   type: string;
   content: string;
   info: string;
+  map: [number, number] | null;
   attrIndex(name: string): number;
   attrPush(attrData: [string, string]): void;
 };
@@ -46,7 +47,7 @@ type MarkdownItConstructor = new (options?: MarkdownOptions) => MarkdownParser;
 
 export type MarkdownRenderedPart =
   | { kind: 'html'; html: string }
-  | { kind: 'code'; code: string; language: string; info: string };
+  | { kind: 'code'; code: string; language: string; info: string; mermaid?: true };
 
 export interface StreamingMarkdownRendererDiagnostics {
   stableChars: number;
@@ -282,10 +283,17 @@ function tokensToRenderedParts(parser: MarkdownParser, tokens: MarkdownToken[]):
   for (const token of tokens) {
     if (token.type === 'fence' || token.type === 'code_block') {
       flushHtml();
+      const language = languageFromInfo(token.info);
+      // markdown-it also emits a fence at EOF without a closing marker. Only a closed
+      // fence spans two more lines than its newline-terminated body (even inside lists).
+      const mermaid = token.type === 'fence' && /^(?:language-)?mermaid$/i.test(language)
+        && token.map && token.content.endsWith('\n')
+        && token.map[1] - token.map[0] === 2 + (token.content.match(/\n/g)?.length ?? 0);
       parts.push({
         kind: 'code',
         code: token.content,
-        language: languageFromInfo(token.info),
+        language,
+        ...(mermaid ? { mermaid: true } : {}),
         info: token.info?.trim() ?? ''
       });
       continue;
