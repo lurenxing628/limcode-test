@@ -494,6 +494,83 @@ test('real Feed keeps the terminal frontier while the browser reads an older car
 
 // The host supplies a body and an explicit full-read action; MessageItem, RichContentView,
 // text/Markdown rendering, ResizeObserver and the scroll viewport are production components.
+test('Mermaid previews render locally, preserve copy/source and recover after a malformed diagram', async (t) => {
+  const server = await createBrowserFixtureServer({
+    dependencies: ['vue', 'pinia', '@tabler/icons-vue', 'markdown-it', 'markdown-it-texmath', 'katex', 'mermaid'],
+    plugins: [{
+      name: 'mermaid-browser-fixture',
+      configureServer(vite) {
+        vite.middlewares.use('/mermaid-fixture', async (_request, response) => {
+          response.setHeader('Content-Type', 'text/html');
+          response.end(await vite.transformIndexHtml('/mermaid-fixture', `<!doctype html>
+            <body class="vscode-light"><div id="app"></div><script type="module">
+              import { createApp, h, ref } from 'vue';
+              import { createPinia } from 'pinia';
+              import TextPartView from '/src/components/content/parts/TextPartView.vue';
+              const text = ref('');
+              createApp({render: () => h(TextPartView, { text: text.value, markdown: true })})
+                .use(createPinia()).mount('#app');
+              window.showMarkdown = value => { text.value = value; };
+            </script></body>`));
+        });
+      }
+    }]
+  });
+  t.after(() => server.close());
+  await server.listen();
+  const browser = await chromium.launch({ headless: true,
+    ...(process.env.LIMCODE_TEST_BROWSER_PATH ? { executablePath: process.env.LIMCODE_TEST_BROWSER_PATH } : {}) });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 420, height: 800 } });
+  const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin === origin) return route.continue();
+    // The Vite client probes its disabled HMR listener on a different loopback port.
+    if (url.hostname === '127.0.0.1' && request.headers().accept === 'text/x-vite-ping') return route.abort();
+    errors.push(`Unexpected external request: ${url.origin} (${request.resourceType()})`);
+    return route.abort();
+  });
+  await page.addInitScript(() => {
+    window.acquireVsCodeApi = () => ({ postMessage() {}, getState() {}, setState() {} });
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } });
+  });
+  await page.goto(`${origin}/mermaid-fixture`);
+  await page.waitForFunction(() => window.showMarkdown !== undefined);
+  const flow = 'flowchart LR\nA[开始] --> B[结束]\n';
+  await page.evaluate(text => window.showMarkdown(text), [
+    '```mermaid\n' + flow + '```', '```mermaid\nnot-a-diagram\n```',
+    '```mermaid\nsequenceDiagram\nA->>B: Hello\n```', '```ts\nconst x = 42;\n```'
+  ].join('\n\n'));
+  const blocks = page.locator('.lc-code-block-viewer');
+  const first = blocks.first();
+  const image = first.locator('.lc-mermaid-preview img');
+  await blocks.nth(1).getByRole('status').waitFor();
+  assert.match(await blocks.nth(1).innerText(), /not-a-diagram/);
+  for (const i of [0, 2]) {
+    const preview = blocks.nth(i).locator('.lc-mermaid-preview img');
+    await preview.evaluate(el => el.decode());
+    assert.match(await preview.getAttribute('src'), /^data:image\/svg\+xml/);
+    assert.ok(await preview.evaluate(el => el.naturalWidth > 0 && el.width <= el.parentElement.clientWidth));
+  }
+  assert.match(await blocks.nth(3).innerText(), /const x = 42/);
+  await first.getByRole('button', { name: '复制代码' }).click();
+  assert.equal(await page.evaluate(() => window.copied), flow);
+  await first.getByRole('button', { name: '查看 Mermaid 源码' }).click();
+  await image.waitFor({ state: 'hidden' });
+  assert.match(await first.innerText(), /flowchart LR/);
+  await first.getByRole('button', { name: '预览 Mermaid 图表' }).click();
+  await image.waitFor();
+  const lightSrc = await image.getAttribute('src');
+  await page.evaluate(() => { document.body.className = 'vscode-dark'; });
+  await page.waitForFunction(src => document.querySelector('.lc-mermaid-preview img')?.src !== src, lightSrc);
+  await image.evaluate(el => el.decode());
+  assert.deepEqual(errors, []);
+});
+
 test('content blocks stay bounded, preserve a reading anchor, and copy the complete message', async () => {
   const server = await createBrowserFixtureServer({
     dependencies: ['vue', 'pinia', '@tabler/icons-vue', 'markdown-it', 'markdown-it-texmath', 'katex'],

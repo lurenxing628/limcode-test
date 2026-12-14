@@ -140,7 +140,8 @@ function handleMarkdownClick(event: MouseEvent): void {
     <template v-if="renderedParts.length">
       <template v-for="{ part, key } in keyedRenderedParts" :key="key">
         <div v-if="part.kind === 'html'" class="rc-markdown" v-html="part.html" @click="handleMarkdownClick"></div>
-        <CodeBlockViewer v-else class="rc-code-block" :code="part.code" :language="part.language" :info="part.info" />
+        <CodeBlockViewer v-else class="rc-code-block" :code="part.code" :language="part.language"
+          :info="part.info" :mermaid="part.mermaid" />
       </template>
     </template>
     <pre v-else class="rc-text">{{ displayedText }}</pre>
