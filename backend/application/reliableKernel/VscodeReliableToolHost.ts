@@ -17,7 +17,7 @@ import {
   type ToolResultOut,
   type ToolRuntimeEvent
 } from '../../world/modules/tools/registry';
-import { SKILLS_TOOL_NAME, type GlobalSettingsRecord, type SkillCatalogActionPayload, type RuleFileRecord, type RuleScope, type SkillDefinitionRecord, type SkillPolicyRecord, type ToolDefinitionRecord, type WorkEnvironmentRecord } from '../../../shared/protocol';
+import { canonicalLlmProviderKind, SKILLS_TOOL_NAME, type GlobalSettingsRecord, type SkillCatalogActionPayload, type RuleFileRecord, type RuleScope, type SkillDefinitionRecord, type SkillPolicyRecord, type ToolDefinitionRecord, type WorkEnvironmentRecord } from '../../../shared/protocol';
 import type {
   ReliableAgentToolDispatchInput,
   ReliableAgentToolPause,
@@ -239,9 +239,7 @@ export class VscodeReliableToolHost implements ReliableToolDispatcherHost {
       toolCallId: input.toolCallId,
       conversationId: authorityConversationId(authority.document),
       ...(authority.toolConfig?.config ? { config: plainClone(authority.toolConfig.config) } : {}),
-      settingsSnapshot: {
-        enableMultimodalTools: authorityMultimodalEnabled(authority.document)
-      },
+      settingsSnapshot: authorityMediaSettings(authority.document),
       ...(environments.active ? { workEnvironment: environments.active } : {}),
       workEnvironments: environments.allowed,
       accessibleWorkEnvironments: environments.allowed,
@@ -316,9 +314,7 @@ export class VscodeReliableToolHost implements ReliableToolDispatcherHost {
       toolCallId: input.toolCallId,
       conversationId: authorityConversationId(authority.document),
       ...(authority.toolConfig?.config ? { config: plainClone(authority.toolConfig.config) } : {}),
-      settingsSnapshot: {
-        enableMultimodalTools: authorityMultimodalEnabled(authority.document)
-      },
+      settingsSnapshot: authorityMediaSettings(authority.document),
       ...(environments.active ? { workEnvironment: environments.active } : {}),
       workEnvironments: environments.allowed,
       accessibleWorkEnvironments: environments.allowed,
@@ -537,10 +533,10 @@ function authorityConversationId(document: PlainJsonValue): string | undefined {
   return typeof authority.conversationId === 'string' ? authority.conversationId : undefined;
 }
 
-function authorityMultimodalEnabled(document: PlainJsonValue): boolean {
+function authorityMediaSettings(document: PlainJsonValue): ToolExecutionContext['settingsSnapshot'] {
   const authority = requireRecord(document, 'AuthoritySnapshot');
   const model = requireRecord(authority.model, 'AuthoritySnapshot.model');
-  return model.enableMultimodalTools !== false;
+  return { provider: canonicalLlmProviderKind(model.provider), enableMultimodalTools: model.enableMultimodalTools !== false };
 }
 
 function assertInsideRoot(root: string, target: string, label: string): void {

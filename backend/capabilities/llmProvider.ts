@@ -1,3 +1,4 @@
+import { isAudioInputMime, responsesAudioBlock } from '../../shared/audioInput';
 import { normalizeHistoryImageSettings } from '../../shared/historyImages';
 import { nativeSessionCapabilities } from '../../shared/nativeSessionCapabilities';
 import { discoverAnthropicModels } from './modelCapabilityDiscovery';
@@ -6275,6 +6276,11 @@ async function resolveNativeOutputBlocks(
     if (!resolved?.inlineData.data) {
       throw new Error(`Native tool output attachment ${mediaReferenceLabel(managed)} could not be resolved under the current fenced root.`);
     }
+    if (block.type === 'input_audio') {
+      const { mimeType, data } = resolved.inlineData;
+      if (!isAudioInputMime(mimeType) || mimeType !== block.mimeType) throw new TypeError('Audio reference changed format.');
+      return responsesAudioBlock(mimeType, data);
+    }
     const dataUrl = `data:${resolved.inlineData.mimeType || 'application/octet-stream'};base64,${resolved.inlineData.data}`;
     const name = typeof block.name === 'string' && block.name ? block.name : resolved.inlineData.name;
     return block.type === 'input_image'
@@ -6285,8 +6291,8 @@ async function resolveNativeOutputBlocks(
 
 /** 识别携带托管引用的媒体块；已含线级 data URL 或非媒体块返回 undefined。 */
 function nativeManagedBlockReference(block: Record<string, unknown>): InlineDataPart | undefined {
-  if (block.type !== 'input_image' && block.type !== 'input_file') return undefined;
-  if (typeof block.image_url === 'string' || typeof block.file_data === 'string') return undefined;
+  if (block.type !== 'input_image' && block.type !== 'input_file' && block.type !== 'input_audio') return undefined;
+  if (typeof block.image_url === 'string' || typeof block.file_data === 'string' || typeof block.audio_url === 'string') return undefined;
   const attachmentId = typeof block.attachmentId === 'string' && block.attachmentId.trim() ? block.attachmentId : undefined;
   const sourcePath = typeof block.sourcePath === 'string' && block.sourcePath.trim() ? block.sourcePath : undefined;
   const sha256 = typeof block.sha256 === 'string' && block.sha256.trim() ? block.sha256 : undefined;
