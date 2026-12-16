@@ -3,6 +3,7 @@
  * 包含 Gemini functionResponse 回合合并、openai-responses 模型消息分组、
  * thought signature 便携格式回填以及工具参数 schema 的 provider 兼容处理。
  */
+import { isAudioInputMime, responsesAudioBlock } from '../../shared/audioInput';
 import type { LlmStartRequest, ToolSchema } from '../world/modules/llm/contracts';
 import {
   isFileDataPart,
@@ -16,6 +17,7 @@ import {
 import type {
   ContentPart,
   FunctionCallPart,
+  InlineDataPart,
   LlmGenerationConfigRecord,
   LlmProviderKind,
   MessageContent
@@ -314,11 +316,51 @@ function mergeAdjacentGeminiFunctionResponseTurns(contents: readonly MessageCont
   return merged;
 }
 
+// The pinned provider maps user audio to input_file and drops audio in tool results.
+// Use its native item path only for messages containing audio; keep tool call IDs and media order.
+function audioMessageItems(content: MessageContent): UnifiedContent[] | undefined {
+  const hasAudio = (p: InlineDataPart) => p.inlineData.data && isAudioInputMime(p.inlineData.mimeType);
+  const hasAudioPart = content.parts.some(p => isInlineDataPart(p) ? hasAudio(p)
+    : isFunctionResponsePart(p) && p.functionResponse.parts?.some(hasAudio));
+  if (!hasAudioPart || content.parts.some(isProviderContextPart)) return undefined;
+
+  function media({ inlineData: { mimeType, data, name } }: InlineDataPart): Record<string, unknown>[] {
+    if (!data) return [];
+    if (isAudioInputMime(mimeType)) return [responsesAudioBlock(mimeType, data)];
+    const url = `data:${mimeType};base64,${data}`;
+    return mimeType.startsWith('image/') ? [{ type: 'input_image', image_url: url, detail: 'auto' }]
+      : [{ type: 'input_file', file_data: url, ...(name ? { filename: name } : {}) }];
+  }
+  function native(rawItem: Record<string, unknown>): UnifiedContent {
+    return { role: 'user', parts: [], providerContext: {
+      provider: 'openai', format: 'openai-responses', endpoint: 'responses', itemType: rawItem.type, rawItem
+    } } as UnifiedContent;
+  }
+  const results = content.parts.filter(isFunctionResponsePart);
+  if (results.length) return results.map(part => {
+    const { response, parts = [] } = part.functionResponse;
+    if (!parts.some(hasAudio)) return toUnifiedContent({ role: content.role, parts: [part] });
+    if (!part.id) throw new Error('Responses audio tool result is missing its call ID.');
+    return native({ type: 'function_call_output', call_id: part.id,
+      output: [{ type: 'input_text', text: JSON.stringify(asRecord(response)) }, ...parts.flatMap(media)] });
+  });
+  const blocks: unknown[] = [];
+  for (const part of content.parts) {
+    if (isVisibleTextPart(part)) blocks.push({ type: 'input_text', text: part.text });
+    if (isInlineDataPart(part)) blocks.push(...media(part));
+  }
+  return [native({ type: 'message', role: 'user', content: blocks })];
+}
+
 export function toUnifiedContents(
   content: MessageContent,
   providerKind?: LlmProviderKind,
   nativeAsync = false
 ): UnifiedContent[] {
+  if (providerKind === 'openai-responses' && content.role === 'user' && !('providerContext' in content)) {
+    const audio = audioMessageItems(content);
+    if (audio) return audio;
+  }
   if (providerKind !== 'openai-responses' || content.role !== 'model'
     || (content as MessageContent & { providerContext?: unknown }).providerContext) {
     return [toUnifiedContent(content, nativeAsync)];

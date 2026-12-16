@@ -35,6 +35,7 @@ Limcode Test 不是简单改名。它仍然是在 VS Code 中使用的对话助�
 - 数据路径统一由 `getPaths()` 和 RootAuthority 解析；Runtime 长连接持有完整、带 fencing 的 RootBinding，不能自行从 `globalStorageUri` 拼接业务路径。
 - 文件传输默认允许项目外路径；用户显式关闭 `allowOutsideProjectPaths` 时，源与目标必须真实位于各自工作环境根内，不能借符号链接绕过。
 - `read` 支持本地 20 MiB、远程 2 MiB 内文本的行范围读取，按 256 KiB 行切片预算返回；单行超出切片预算时仍返回该行。远程传输使用无损字节流，超限报错，不把截断内容当作完整文件。
+- 在支持音频的 OpenAI Responses 渠道（如 [GPT‑6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/#visual-and-audio-intelligence)）启用多模态工具后，可让 `read` 读取本地 MP3、WAV 或已有的托管音频。音频作为 `input_audio` 发送至当前模型，不先转写；仍受文件访问权限和附件大小限制。网关也需要支持该输入格式。此项不包含视频读取。
 - Windows 命令优先使用已验证版本的 PowerShell 7，缺失时使用 Windows PowerShell 5.1。长脚本通过 UTF-8 暂存文件传输，在进程身份确认后作为命令文本执行，保留 Unicode、真实退出码和错误诊断。
 - 渠道和模型可分别配置重试间隔：`0` 使用自动指数退避，`1–600` 为固定等待秒数；模型专属配置可以用 `0` 覆盖渠道的固定间隔。
 

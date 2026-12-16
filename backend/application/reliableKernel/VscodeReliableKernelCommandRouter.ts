@@ -2544,6 +2544,7 @@ function attachmentExtension(mimeType: string): string {
     case 'text/plain': return '.txt';
     case 'application/json': return '.json';
     case 'audio/mpeg': return '.mp3';
+    case 'audio/wav': return '.wav';
     case 'video/mp4': return '.mp4';
     default: return '';
   }

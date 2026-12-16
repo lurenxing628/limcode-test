@@ -369,7 +369,7 @@ export async function parseNativeChildProjection(database: RuntimeDatabase, cont
   if (!value || typeof value !== 'object' || Array.isArray(value) || value.kind !== NATIVE_CHILD_HANDLE_PROJECTION_EVENT
     || !(typeof value.output === 'string' || (Array.isArray(value.output) && value.output.every(block =>
       block !== null && typeof block === 'object' && !Array.isArray(block)
-      && ['input_text', 'input_image', 'input_file'].includes(String(block.type)))))) {
+      && ['input_text', 'input_image', 'input_audio', 'input_file'].includes(String(block.type)))))) {
     throw childHandleError('Native child projection has an invalid shape.');
   }
   for (const key of ['modelRequestId', 'toolCallId', 'toolModelResultId', 'toolName']) {

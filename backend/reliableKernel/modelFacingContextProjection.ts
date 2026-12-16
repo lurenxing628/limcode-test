@@ -4,6 +4,7 @@ import {
   renderAttachmentCatalogState,
   type AttachmentCatalogState
 } from './attachmentCatalog';
+import { isAudioInputMime, responsesAudioBlock } from '../../shared/audioInput';
 import { createHash } from 'node:crypto';
 import type { OpenAIResponsesToolOutput } from '../../shared/openAIResponsesNative';
 import {
@@ -63,6 +64,7 @@ export function isModelToolResponseMultimodalMimeType(value: string): boolean {
   return value === 'image/png'
     || value === 'image/jpeg'
     || value === 'image/webp'
+    || isAudioInputMime(value)
     || value === 'application/pdf'
     || value === 'text/plain';
 }
@@ -803,8 +805,10 @@ export function projectNativeToolResultOutput(
   return [
     { type: 'input_text', text },
     ...split.parts.map(({ inlineData }): Record<string, unknown> => {
-      const type = inlineData.mimeType.startsWith('image/') ? 'input_image' : 'input_file';
+      const type = isAudioInputMime(inlineData.mimeType) ? 'input_audio'
+        : inlineData.mimeType.startsWith('image/') ? 'input_image' : 'input_file';
       if (typeof inlineData.data === 'string') {
+        if (type === 'input_audio') return responsesAudioBlock(inlineData.mimeType, inlineData.data);
         const dataUrl = `data:${inlineData.mimeType};base64,${inlineData.data}`;
         return type === 'input_image'
           ? { type, image_url: dataUrl }
