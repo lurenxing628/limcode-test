@@ -1,5 +1,6 @@
 import { normalizeAskUserToolRequest } from '../../shared/askUser';
-import { validateCommandToolArguments } from '../../shared/commandToolArguments';
+import { commandEnvelope, UNWRAPPED_COMMAND_REASON, validateCommandToolArguments } from '../../shared/commandToolArguments';
+import { readTextEnvelope, UNWRAPPED_READ_REASON } from '../../shared/readToolEnvelope';
 import { validateEditToolArguments } from '../../shared/editToolArguments';
 import { validateDeleteToolArguments, validateWriteToolArguments } from '../../shared/fileToolArguments';
 import { normalizeSubmitPlanToolRequest } from '../../shared/planReview';
@@ -10,6 +11,21 @@ import { validateReadFileToolArguments } from '../world/modules/tools/definition
 import { validateSkillsToolArguments } from '../world/modules/tools/definitions/skills';
 import { validateReadAgentAnswerToolArguments, validateRunAgentToolArguments } from './childAgentCoordinator';
 import { validateWorkEnvironmentTransferArguments } from './workEnvironmentTransferEffects';
+
+/** Use the same interpretation for policy and dispatch. Keep the stored arguments intact. */
+export function projectBuiltinToolArguments(toolName: string, args: unknown): { value: unknown; correction?: string } {
+  const inner = toolName === 'read' ? readTextEnvelope(args) : commandEnvelope(toolName, args);
+  const validated = validateBuiltinToolArguments(toolName, inner ?? args);
+  if (!inner) return { value: validated };
+  if (toolName === 'read') {
+    const read = validated as ReturnType<typeof validateReadFileToolArguments>;
+    if (read.source === 'attachment' || read.mode !== 'text') {
+      throw new ToolArgumentError('Only local text reads can be unwrapped. Pass attachment parameters at the top level.');
+    }
+    return { value: inner, correction: UNWRAPPED_READ_REASON };
+  }
+  return { value: validated, correction: UNWRAPPED_COMMAND_REASON };
+}
 
 /** Execution/policy projection only. The original ToolCall arguments remain the durable evidence. */
 export function validateBuiltinToolArguments(toolName: string, args: unknown): unknown {

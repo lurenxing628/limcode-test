@@ -1,7 +1,7 @@
 import { resolveFrozenToolDefinitions } from './frozenToolDefinitions';
-import { validateBuiltinToolArguments } from './builtinToolArguments';
+import { projectBuiltinToolArguments } from './builtinToolArguments';
 import { ToolArgumentError } from '../../shared/toolArgumentUtils';
-import { COMMAND_EXAMPLE, commandEnvelope, UNWRAPPED_COMMAND_REASON, validateCommandToolArguments } from '../../shared/commandToolArguments';
+import { COMMAND_EXAMPLE, validateCommandToolArguments } from '../../shared/commandToolArguments';
 import { AGENT_COLLABORATION_TOOL_NAMES, isReadonlyAgentCollaborationTool } from '../world/modules/tools/definitions/agentCollaboration';
 import {
   CROSS_CONVERSATION_TOOL_NAMES,
@@ -886,15 +886,14 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     const yolo = policy.preset === 'yolo';
     const supportsChangeApply = FILE_TOOLS.has(input.toolName) || metadata?.supportsChangeApply === true;
     let analysisInput = input;
-    let unwrapped = false;
+    let correction = '';
     try {
       if (live?.declaration.source?.kind !== 'mcp' && plainOptionalRecord(input.definition.source)?.kind !== 'mcp') {
         // Policy must classify the selected command/agent action, using its normalized fields.
-        const inner = commandEnvelope(input.toolName, input.arguments);
-        unwrapped = !!inner;
-        const validated = validateBuiltinToolArguments(input.toolName, inner ?? input.arguments);
-        if (PROCESS_TOOLS.has(input.toolName) || input.toolName === 'run_agent' || input.toolName === 'read_agent_answer') {
-          analysisInput = { ...input, arguments: normalizePlainJson(validated, 'Tool policy arguments') };
+        const projected = projectBuiltinToolArguments(input.toolName, input.arguments);
+        correction = projected.correction ?? '';
+        if (correction || PROCESS_TOOLS.has(input.toolName) || input.toolName === 'run_agent' || input.toolName === 'read_agent_answer') {
+          analysisInput = { ...input, arguments: normalizePlainJson(projected.value, 'Tool policy arguments') };
         }
       }
     } catch (error) {
@@ -948,7 +947,7 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
       changeApplyDelaySeconds: delay,
       autoSubmitResult: sides.every((side) => side.autoSubmitResult),
       schedulingMode: scheduling.mode,
-      ...(scheduling.reason ? { schedulingReason: (unwrapped ? UNWRAPPED_COMMAND_REASON : '') + scheduling.reason } : {})
+      ...(scheduling.reason || correction ? { schedulingReason: correction + (scheduling.reason ?? '') } : {})
     };
   }
 
@@ -1486,16 +1485,16 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
       existingOperation = operations[0];
       if (operations.length === 0 && changeSets.length === 0) {
         try {
-          const inner = commandEnvelope(input.toolName, input.arguments);
-          const validated = validateBuiltinToolArguments(input.toolName, inner ?? input.arguments);
-          if (inner) {
+          const projected = projectBuiltinToolArguments(input.toolName, input.arguments);
+          if (projected.correction) {
             // Older invalid calls were frozen as automatic solely to settle a failure.
-            // Never reinterpret that decision as approval for the enclosed command.
+            // Never reinterpret that decision as approval for the enclosed action.
             envelopePolicy = options.frozenDecision ?? await this.readFrozenDecision(input, definition, authority);
-            if (!envelopePolicy.schedulingReason?.startsWith(UNWRAPPED_COMMAND_REASON)) {
-              throw new ToolArgumentError('Unconfirmed arguments wrapper. Resubmit command and explanation at the top level.');
+            if (!envelopePolicy.schedulingReason?.startsWith(projected.correction)) {
+              const fields = input.toolName === 'read' ? 'path or items' : 'command and explanation';
+              throw new ToolArgumentError(`Unconfirmed arguments wrapper. Resubmit ${fields} at the top level.`);
             }
-            input = { ...input, arguments: normalizePlainJson(validated, 'Command execution arguments') };
+            input = { ...input, arguments: normalizePlainJson(projected.value, 'Tool execution arguments') };
           }
         } catch (error) {
           if (!(error instanceof ToolArgumentError)) throw error;
@@ -1655,14 +1654,15 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
         return this.reject(input, `工具 ${input.toolName} 尚未连接到可靠专用控制面。`);
       });
     }
-    return this.dispatchNoEffect(definition, input, authority, options.deferNoEffectSettlement === true);
+    return this.dispatchNoEffect(definition, input, authority, options.deferNoEffectSettlement === true, !!envelopePolicy);
   }
 
   private async dispatchNoEffect(
     definition: ToolDefinition,
     input: ReliableAgentToolDispatchInput,
     authority: ReliableToolDispatchAuthority,
-    deferSettlement = false
+    deferSettlement = false,
+    unwrappedRead = false
   ): Promise<ToolTerminalResult | ReliableAgentToolSettled | DeferredNoEffectSettlement> {
     if (!this.dependencies.host.executeNoEffect) {
       return this.reject(input, `工具 ${input.toolName} 没有只读 capability adapter。`);
@@ -1698,6 +1698,9 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     }
     const status = result.ok ? 'succeeded' : 'failed';
     const detail = noEffectModelDetail(input.toolName, result);
+    if (unwrappedRead && result.ok && detail && typeof detail === 'object' && !Array.isArray(detail)) {
+      detail.argumentCorrection = 'Unwrapped arguments; pass path or items directly next time.';
+    }
     const source = { kind: 'internal' as const, key: `tool-dispatch:${input.toolCallId}:no-effect` };
     if (deferSettlement) {
       return { disposition: 'deferred_no_effect', source, toolCallId: input.toolCallId, status, detail };

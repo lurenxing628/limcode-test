@@ -13,7 +13,7 @@ export interface ValidatedDeleteToolArguments {
 export function validateWriteToolArguments(value: unknown): ValidatedWriteToolArguments {
   const args = toolArgumentRecord(value, 'write arguments');
   const path = requireFilePath(args.path, 'write.path');
-  if (typeof args.content !== 'string') throw new ToolArgumentError('write.content must be a string.');
+  if (typeof args.content !== 'string') throw new ToolArgumentError('write.content must be a string. Pass path and the complete file content at the top level. No file was changed.');
   requireSupportedBoolean(args, 'append', false, 'write replaces the complete file; use edit to insert content.');
   requireSupportedBoolean(args, 'dryRun', false, 'write does not support dryRun.');
   requireSupportedBoolean(args, 'overwrite', true, 'write does not support overwrite=false.');
@@ -33,7 +33,10 @@ export function validateDeleteToolArguments(value: unknown): ValidatedDeleteTool
 }
 
 function requireFilePath(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !value.trim()) throw new ToolArgumentError(`${label} must be a non-empty string.`);
+  if (typeof value !== 'string' || !value.trim()) {
+    const hint = label === 'write.path' ? ' Pass path and the complete file content at the top level. No file was changed.' : '';
+    throw new ToolArgumentError(`${label} must be a non-empty string.${hint}`);
+  }
   return value.trim();
 }
 

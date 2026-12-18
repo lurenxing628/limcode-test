@@ -41,6 +41,7 @@ export function readFileToolDescription(
   includeManagedPageRanges = includeManagedAttachments
 ): string {
   const parts = [
+    'Pass path or items directly at the top level, not inside arguments.',
     'Read UTF-8 text from one local file path or a batch of up to 8 local text files. For the common single-file case, pass only { path }; mode is inferred as "attachment" for local PNG, JPEG, WebP, or PDF paths and as "text" otherwise. Use an explicit mode only when the caller needs to require one path behavior. Target priority is path, then a managed attachment handle, then items. Only the selected target is read; unused target fields and controls are reported. For independent text files, prefer one items batch; results preserve input order and each item keeps its own line range.',
     includeManagedAttachments
       ? 'A LimCode managed attachment catalog is present. To read a past user-supplied attachment that has no usable local path, use an exact non-empty attachmentId from that catalog. Never use an invented attachmentId or a file name as the id. A supplied path takes priority; otherwise the attachment takes priority over items. Unused mode and line fields do not affect managed reads.'
@@ -142,7 +143,7 @@ export function validateReadFileToolArguments(value: unknown): ValidatedReadFile
     if (typeof items === 'string') throw new ToolArgumentError(items);
     return { source: 'items', items, mode: 'text', ...readUnusedMetadata('items', args, ['mode', 'pages', 'startLine', 'endLine']) };
   }
-  throw new ToolArgumentError('Provide a non-empty path, attachmentRef, or items.');
+  throw new ToolArgumentError('Provide a non-empty path, attachmentRef, or items at the top level. Do not wrap them in arguments.');
 }
 
 export function readFileToolResultMetadata(args: ValidatedReadFileToolArguments): ReadFileToolArgumentMetadata & { source: 'path' | 'attachmentRef' | 'items' } {

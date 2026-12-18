@@ -1,4 +1,4 @@
-import { isEmptyToolArgument, normalizeToolInteger, ToolArgumentError, toolArgumentRecord } from './toolArgumentUtils';
+import { decodeArgumentObject, isEmptyToolArgument, normalizeToolInteger, ToolArgumentError, toolArgumentRecord } from './toolArgumentUtils';
 
 export type CommandToolMode = 'execute' | 'output' | 'kill';
 export const UNWRAPPED_COMMAND_REASON = 'unwrapped_execute:';
@@ -13,15 +13,15 @@ export function commandEnvelope(toolName: string, value: unknown): Record<string
   if (!Object.prototype.hasOwnProperty.call(outer, 'arguments')) return undefined;
   const invalid = () => new ToolArgumentError(
     'Unexpected or ambiguous arguments wrapper. Pass command and explanation at the top level without function or arguments.');
-  if (Object.keys(outer).some(key => key !== 'arguments' && key !== 'function')
-    || ('function' in outer && outer.function !== toolName)) throw invalid();
-  const encoded = outer.arguments;
-  let inner: unknown = encoded;
-  if (typeof encoded === 'string') {
-    try { inner = JSON.parse(encoded); } catch { throw invalid(); }
+  if ('callId' in outer) {
+    throw new ToolArgumentError('Unexpected callId in tool arguments. Omit callId and pass command and explanation at the top level.');
   }
-  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) throw invalid();
-  const fields = inner as Record<string, unknown>;
+  const extras = Object.keys(outer).filter(key => key !== 'arguments');
+  if (extras.length && !(extras.length === 1 && (
+    (extras[0] === 'function' && (outer.function === null || outer.function === toolName))
+    || (extras[0] === 'name' && outer.name === toolName)
+  ))) throw invalid();
+  const fields = decodeArgumentObject(outer.arguments, invalid);
   const keys = Object.keys(fields);
   if (keys.some(key => !EXECUTE_FIELDS.has(key))
     || (fields.mode !== undefined && fields.mode !== 'execute')
@@ -30,10 +30,6 @@ export function commandEnvelope(toolName: string, value: unknown): Record<string
     || (fields.readonly !== undefined && typeof fields.readonly !== 'boolean'
       && fields.readonly !== 'true' && fields.readonly !== 'false')
     || keys.some(key => !['string', 'number', 'boolean'].includes(typeof fields[key]))) throw invalid();
-  // A flat JSON object has one colon per field outside string literals. JSON.parse alone
-  // silently keeps the last duplicate (including escaped spellings of the same key).
-  if (typeof encoded === 'string'
-    && encoded.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length !== keys.length + 1) throw invalid();
   return fields;
 }
 

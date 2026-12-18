@@ -166,6 +166,7 @@ test('shell wrappers: policy, approval and execution see the same flat command, 
   for (const definition of f.definitions) {
     const toolName = definition.declaration.name;
     for (const raw of [{ arguments: args }, { arguments: JSON.stringify(args) },
+      { name: toolName, arguments: args }, { function: null, arguments: JSON.stringify(args) },
       { arguments: JSON.stringify({ ...args, readonly: true }) },
       { function: toolName, arguments: JSON.stringify(args) }]) {
       const original = structuredClone(raw);
@@ -196,6 +197,8 @@ test('shell wrappers: malformed, ambiguous and process-control calls stay inert;
     { arguments: args, command: 'echo outer', explanation: 'outer' },
     { arguments: args, cwd: 'outer' },
     { function: 'bash', arguments: JSON.stringify(args) },
+    { name: 'bash', arguments: args }, { name: 'shell', function: null, arguments: args },
+    { callId: 'different', arguments: args }, { name: null, arguments: args },
     { arguments: { arguments: args } }, { arguments: JSON.stringify(JSON.stringify(args)) },
     { arguments: '{"command":"first","command":"second","explanation":"why"}' },
     { arguments: 'not json' }, { arguments: [] }, { arguments: null },
@@ -270,6 +273,75 @@ test('MCP tools named shell keep their own arguments envelope', async t => {
   const outcome = await f.dispatcher.dispatchInternal(input, { assumeFresh: true, skipProviderDefinitionCheck: true,
     toolCall: { call_seq: 1n }, frozenDecision: policy });
   assert.equal(outcome.status, 'succeeded');
+});
+
+test('wrapped read: single and batch text reads use the selected paths, ranges and normal approval', async t => {
+  const f = dispatcherFixture(t, ['read']);
+  const definition = f.definitions[0];
+  definition.summary = readFileTool.summary;
+  definition.scheduling = readFileTool.scheduling;
+  const file = { path: 'notes:1.txt', startLine: 2, endLine: 4 };
+  const batch = { items: [file, { path: 'other.txt' }] };
+  const read = readFixture();
+  const prompts = [];
+  f.dependencies.interactions.pauseForExecutionApproval = async ({ prompt }) => {
+    prompts.push(prompt.arguments);
+    return { requestId: 'approval' };
+  };
+  f.dependencies.host.executeNoEffect = async (_, input) => {
+    assert.deepEqual(input.arguments, prompts.at(-1));
+    return readFileTool.execute(input.arguments, read.dependencies);
+  };
+  for (const inner of [file, batch, JSON.stringify(batch)]) {
+    const raw = { arguments: inner }, original = structuredClone(raw);
+    const input = { turnId: 'turn', modelRequestId: 'request', toolCallId: 'read-' + prompts.length,
+      toolName: 'read', arguments: raw, definition: definition.declaration };
+    const policy = f.dispatcher.freezeDecision(input, definition, f.authority);
+    assert.equal(policy.executionGate, 'approval_required');
+    assert.equal(policy.schedulingMode, 'parallel');
+    assert.match(policy.summary, /notes:1.txt|2 text files/);
+    const options = { assumeFresh: true, skipProviderDefinitionCheck: true, toolCall: { call_seq: 1n }, frozenDecision: policy };
+    f.dispatcher.executionApprovalState = async () => undefined;
+    assert.equal((await f.dispatcher.dispatchInternal(input, options)).reason, 'awaiting_approval');
+    assert.deepEqual(prompts.at(-1), inner === file ? file : batch);
+    f.dispatcher.executionApprovalState = async () => 'approved';
+    assert.equal((await f.dispatcher.dispatchInternal(input, options)).status, 'succeeded');
+    assert.match(f.settlements.at(-1).detail.argumentCorrection, /path or items/);
+    assert.deepEqual(raw, original);
+  }
+  assert.deepEqual(read.calls.map(c => [c.file, c.startLine, c.endLine]), [
+    ['notes:1.txt', 2, 4], ['notes:1.txt', 2, 4], ['other.txt', undefined, undefined],
+    ['notes:1.txt', 2, 4], ['other.txt', undefined, undefined]
+  ]);
+});
+
+test('wrapped read rejects ambiguous paths, attachments, duplicate JSON keys and old automatic decisions', async t => {
+  const f = dispatcherFixture(t, ['read']);
+  const definition = f.definitions[0];
+  const file = { path: 'notes.txt' };
+  const input = { turnId: 'turn', modelRequestId: 'request', toolCallId: 'bad-read',
+    toolName: 'read', definition: definition.declaration };
+  for (const inner of [{ attachmentId: 'opaque' }, { attachmentRef: 'A1' }, { path: 'photo.png' },
+    { ...file, items: [file] }, { ...file, arguments: file }, { ...file, mode: 'attachment' },
+    { items: [file, { path: 'image.png' }] }, { items: [{ ...file, attachmentId: 'opaque' }] },
+    { ...file, startLine: 8, endLine: 2 }, '{"items":[{"path":"a","path":"b"}]}', '{', [file]]) {
+    const policy = f.dispatcher.freezeDecision({ ...input, arguments: { arguments: inner } }, definition, f.authority);
+    assert.equal(policy.schedulingReason, 'invalid_tool_arguments');
+  }
+  const result = await f.dispatcher.dispatchInternal({ ...input, arguments: { arguments: file } }, {
+    assumeFresh: true, skipProviderDefinitionCheck: true, toolCall: { call_seq: 1n },
+    frozenDecision: { executionGate: 'automatic', autoSubmitResult: true, schedulingReason: 'invalid_tool_arguments' }
+  });
+  assert.equal(result.status, 'failed');
+  assert.match(f.settlements[0].detail.error, /top level.*path|path.*top level/);
+});
+
+test('write and edit explain missing fields without guessing a mutation', () => {
+  const { validateWriteToolArguments } = require('../../dist/extension/shared/fileToolArguments.js');
+  assert.throws(() => validateWriteToolArguments({ arguments: { path: 'x', content: 'y' } }), /write.path.*top level.*No file/);
+  assert.throws(() => validateWriteToolArguments({ path: 'x' }), /write.content.*complete file.*No file/);
+  assert.throws(() => validateEditToolArguments({ hunks: [] }), /edit.path.*top level.*No file/);
+  assert.throws(() => validateEditToolArguments({ mode: 'hunk', path: 'x' }), /edit.hunks.*oldContent.*newContent.*No file/);
 });
 
 test('TA03 selected path wins over meaningful invalid attachment and batch arguments', async () => {
