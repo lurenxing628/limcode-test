@@ -1,5 +1,5 @@
 ﻿<script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue';
 import { IconInfoCircle, IconFolder, IconHistory, IconListDetails, IconPaperclip, IconPencilExclamation, IconPlayerStop, IconRobot, IconSend2, IconSettings, IconTrash, IconWorld } from '@tabler/icons-vue';
 import { workEnvironmentDisplayPath, workEnvironmentSortKey as buildWorkEnvironmentSortKey } from '@shared/workEnvironmentCatalog';
 import { toStructuredClonePlainData } from '@shared/plainData';
@@ -66,9 +66,27 @@ const globalSettings = useGlobalSettingsStore();
 const workflowStore = useWorkflowStore();
 const agentStore = useAgentStore();
 const modelProfileStore = useModelProfileStore();
+const committedAgentId = computed(() => agentStore.committedAgentIdForConversation(clientState.currentConversationId));
+const refreshingAgentModel = ref(false);
 watch(() => clientState.currentConversationId, (conversationId, _previous, onCleanup) => {
+  refreshingAgentModel.value = false;
   if (conversationId) onCleanup(modelProfileStore.activateScope('conversation', conversationId));
 }, { immediate: true });
+// The host resolves inherited models from the committed link, not the optimistic dropdown selection.
+watch([() => clientState.currentConversationId, committedAgentId], ([id, agentId], [previousId]) => {
+  if (!id || id !== previousId || !agentId) return;
+  refreshingAgentModel.value = true;
+  modelProfileStore.refreshScope('conversation', id);
+});
+watchEffect(() => {
+  const id = clientState.currentConversationId;
+  if (refreshingAgentModel.value && !modelProfileStore.readingFor('conversation', id)
+    && !modelProfileStore.errorFor('conversation', id)) refreshingAgentModel.value = false;
+});
+const agentModelPending = computed(() => refreshingAgentModel.value
+  || !!agentStore.pendingSelections[clientState.currentConversationId]);
+const agentModelStatus = computed(() => modelProfileStore.errorFor('conversation', clientState.currentConversationId)
+  ? 'Agent 模型未确认' : '正在确认 Agent 模型…');
 const confirmedEffectiveModel = computed(() => clientState.currentConversationId
   ? modelProfileStore.effectiveFor('conversation', clientState.currentConversationId)
   : undefined);
@@ -138,6 +156,7 @@ const sendTitle = computed(() => {
     && currentSubmissionDraft?.conversationId === clientState.currentConversationId
     && currentSubmissionDraft.generation === ui.chatDraftGeneration) return '正在确认消息已保存';
   if (currentSteeringSubmitting.value) return '正在提交介入消息';
+  if (agentModelPending.value) return agentModelStatus.value;
   if (ui.isEditing) return '提交编辑';
   if (nativeSteeringAvailable.value) return '立即介入当前回复';
   return currentExecution.value ? '加入消息队列（不会解除当前审批或等待）' : '发送';
@@ -601,7 +620,7 @@ function onWindowResize(): void {
 
 async function submit(): Promise<void> {
   const text = draft.value.trim();
-  if (session.runtimeError || (!text && selectedAttachments.value.length === 0) || conversationInputDisabled.value) return;
+  if (session.runtimeError || (!text && selectedAttachments.value.length === 0) || conversationInputDisabled.value || agentModelPending.value) return;
   const draftRevision = submissionDraftRevision;
   const content = buildMessageContent(text, selectedAttachments.value);
   if (ui.isEditing) {
@@ -629,7 +648,7 @@ async function submit(): Promise<void> {
       delete savingSessionSelections.value[conversationId];
     }
     if (session.runtimeError || submissionDraftRevision !== draftRevision || clientState.currentConversationId !== conversationId
-      || draft.value.trim() !== text || conversationInputDisabled.value) return;
+      || draft.value.trim() !== text || conversationInputDisabled.value || agentModelPending.value) return;
   }
   const submission = sendMessage(text, content, currentTurnAuthoritySelection());
   if (!submission) return;
@@ -1187,7 +1206,8 @@ function agentSourceDescription(agent: AgentRecord): string {
             @open="onModeDropdownOpen"
           />
         </template>
-        <template v-if="channelOptions.length">
+        <span v-if="agentModelPending" role="status">{{ agentModelStatus }}</span>
+        <template v-else-if="channelOptions.length">
           <SettingsDropdown
             panel-sizing="content"
             placement="top"
@@ -1232,8 +1252,8 @@ function agentSourceDescription(agent: AgentRecord): string {
         <SessionThinkingControl
           v-if="clientState.currentConversationId"
           :conversation-id="clientState.currentConversationId"
-          :config="confirmedChannelConfig"
-          :model="confirmedEffectiveModel?.model"
+          :config="agentModelPending ? undefined : confirmedChannelConfig"
+          :model="agentModelPending ? undefined : confirmedEffectiveModel?.model"
         />
         <template v-if="workEnvironmentOptions.length || workEnvironmentSelection.error || workEnvironmentPolicyScope">
           <span class="composer-work-environment-trigger">
@@ -1332,7 +1352,7 @@ function agentSourceDescription(agent: AgentRecord): string {
         <button
           type="button"
           class="composer-send"
-          :disabled="!!session.runtimeError || conversationInputDisabled || !hasDraftContent"
+          :disabled="!!session.runtimeError || conversationInputDisabled || agentModelPending || !hasDraftContent"
           :aria-label="sendTitle"
           :title="sendTitle"
           @click="submit"

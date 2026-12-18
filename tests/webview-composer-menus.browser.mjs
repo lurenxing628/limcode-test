@@ -12,6 +12,7 @@ import MessageList from '/src/components/conversation/ReliableMessageList.vue';
 import WorkEnvironmentPolicyEditor from '/src/components/settings/workEnvironment/WorkEnvironmentPolicyEditor.vue';
 import { useClientStateStore } from '/src/stores/useClientStateStore';
 import { useGlobalSettingsStore } from '/src/stores/useGlobalSettingsStore';
+import { useModelProfileStore } from '/src/stores/useModelProfileStore';
 import { useSessionStore } from '/src/stores/useSessionStore';
 import { useWorkEnvironmentStore } from '/src/stores/useWorkEnvironmentStore';
 import { useReliableKernelClientFeedStore } from '/src/stores/useReliableKernelClientFeedStore';
@@ -45,12 +46,13 @@ environments.allowedEnvironmentsForConversation = () => allowed;
 environments.environmentSelectionForConversation = () => ({ allowed, error: '工作环境未获当前策略允许：旧工作目录，请重新选择。' });
 environments.workEnvironmentEnabledForConversation = () => true;
 feed.projections = { activeConversationWindow: { conversationId: 'self' } };
+feed.records.AgentConversationLink = { active: { id: 'active', conversation_id: 'self', agent_id: 'main', role: 'default' } };
 feed.sessionId = 'feed'; feed.synchronizeCollaborationHistoryScope('self', true);
 feed.collaborationHistoryNextBeforeCursor = { kind: 'message' };
 feed.collaborationHistoryHasMoreBefore = true;
 feed.collaborationHistoryLoadedPages = 1;
 const posted = [];
-window.fixture = { client, settings, feed, mode, environmentScope, environments, posted, hold: false, pages: 0, errors: false,
+window.fixture = { client, settings, feed, mode, environmentScope, environments, posted, profiles: useModelProfileStore(pinia), hold: false, pages: 0, errors: false,
   restoreEnvironmentSelection() { Object.assign(environments, realEnvironmentSelection); },
   resetHistory() { feed.synchronizeCollaborationHistoryScope('self', true); feed.collaborationHistoryNextBeforeCursor = { kind: 'message' }; feed.collaborationHistoryHasMoreBefore = true; feed.collaborationHistoryLoadedPages = 1; this.pages = 0; },
   messagePage(records, sequence, scannedRows = 4096) {
@@ -288,6 +290,66 @@ test('子Agent继承父目录不受自身旧名单阻挡，冻结范围不被自
   assert.match(await dropdown.locator('.composer-directory-warning').innerText(), /继承派出这个子 Agent 的对话/);
   assert.equal(await dropdown.getByRole('button', { name: '打开 Agent 工作环境设置', exact: true }).count(), 0);
   assert.equal(await p.evaluate(() => window.fixture.posted.filter(message => message.type === 'workEnvironmentPolicy.scope.set').length), 0);
+});
+
+async function agentModelPage(t) {
+  const p = await pageFor(t, 1000);
+  await p.evaluate(() => {
+    const f = window.fixture;
+    f.client.agents.push({ id: 'card', name: '新助手', source: 'user', kind: 'custom' });
+    f.settings.llmProviderConfigs.configs.push({ ...f.settings.llmProviderConfigs.configs[0], id: 'other', name: '另一渠道' });
+    f.reads = () => f.posted.filter(m => m.type === 'modelProfile.scope.read');
+    f.reply = (providerConfigId, model) => f.profiles.applyScopeSnapshot({
+      scopeKind: 'conversation', scopeId: 'self', profileState: 'absent', outcome: 'observed',
+      authorityId: 'root', sessionId: 'session', revision: 'rev', sequence: f.reads().length,
+      effectiveModel: { providerConfigId, provider: 'openai-compatible', model }
+    }, f.reads().at(-1).id);
+    f.reply('provider', 'long-model-name-with-a-readable-description');
+  });
+  return p;
+}
+
+test('切换 Agent 后等默认绑定确认再刷新继承模型，读取期间不能按旧显示发送', async t => {
+  const p = await agentModelPage(t);
+  const before = await p.evaluate(() => window.fixture.reads().length);
+  const channel = p.locator('.composer-channel-dropdown > button');
+  assert.match(await channel.innerText(), /long-model-name/);
+  const input = p.locator('textarea.rich-editor-control');
+  await input.fill('测试切换');
+  await p.locator('.composer-agent-dropdown > button').click();
+  await p.locator('.composer-agent-dropdown .settings-dropdown-panel').getByText('新助手', { exact: true }).click();
+  assert.equal(await p.evaluate(() => window.fixture.reads().length), before);
+  assert.equal(await p.locator('.composer-send').isDisabled(), true);
+  await p.evaluate(() => { window.fixture.feed.records.AgentConversationLink.active.agent_id = 'card'; });
+  assert.equal(await p.evaluate(() => window.fixture.reads().length), before + 1);
+  await input.press('Enter');
+  assert.equal(await p.evaluate(() => window.fixture.posted.some(m => ['turn.start', 'turn.enqueue'].includes(m.type))), false);
+  await p.evaluate(() => window.fixture.reply('other', 'model'));
+  assert.match(await channel.innerText(), /另一渠道 · model/);
+  await input.press('Enter');
+  await p.waitForFunction(() => window.fixture.posted.some(m => ['turn.start', 'turn.enqueue'].includes(m.type)));
+  const sent = await p.evaluate(() => window.fixture.posted.find(m => ['turn.start', 'turn.enqueue'].includes(m.type)));
+  assert.equal(sent.payload.agentId, 'card');
+  assert.equal(sent.payload.model, undefined);
+});
+
+test('连续切换时旧结果不能解除发送限制，读取失败后可重新确认模型', async t => {
+  const p = await agentModelPage(t);
+  const send = p.locator('.composer-send');
+  await p.locator('textarea.rich-editor-control').fill('测试连续切换');
+  await p.evaluate(() => { window.fixture.feed.records.AgentConversationLink.active.agent_id = 'card'; });
+  await p.evaluate(() => { window.fixture.feed.records.AgentConversationLink.active.agent_id = 'main'; });
+  await p.evaluate(() => window.fixture.reply('other', 'model'));
+  assert.equal(await send.isDisabled(), true);
+  await p.evaluate(() => {
+    const f = window.fixture;
+    f.profiles.rejectRequest(f.reads().at(-1).id, '模型读取失败');
+  });
+  assert.equal(await send.isDisabled(), true);
+  await p.locator('.session-thinking-error button').click();
+  await p.evaluate(() => window.fixture.reply('provider', 'long-model-name-with-a-readable-description'));
+  assert.match(await p.locator('.composer-channel-dropdown > button').innerText(), /long-model-name/);
+  assert.equal(await send.isEnabled(), true);
 });
 
 test('模型菜单宽窗并排、窄窗返回渠道，不再固定170px', async t => {

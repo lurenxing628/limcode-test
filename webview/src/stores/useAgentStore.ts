@@ -35,14 +35,17 @@ export const useAgentStore = defineStore('agent', {
     }
   },
   actions: {
-    activeAgentForConversation(conversationId: string): AgentRecord | undefined {
-      const clientState = useClientStateStore();
+    committedAgentIdForConversation(conversationId: string): string | undefined {
       const feed = useReliableKernelClientFeedStore();
       const links = Object.values(feed.records.AgentConversationLink ?? {});
       const link = links.find((candidate) =>
         text(candidate.conversation_id) === conversationId && text(candidate.role) === 'default'
       ) ?? links.find((candidate) => text(candidate.conversation_id) === conversationId);
-      const durableAgentId = text(link?.agent_id);
+      return text(link?.agent_id);
+    },
+    activeAgentForConversation(conversationId: string): AgentRecord | undefined {
+      const clientState = useClientStateStore();
+      const durableAgentId = this.committedAgentIdForConversation(conversationId);
       const pending = this.pendingSelections[conversationId];
       if (pending && durableAgentId === pending.agentId) {
         delete this.pendingSelections[conversationId];
