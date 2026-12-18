@@ -1,5 +1,5 @@
-import type { ToolCallEventRecord } from '@shared/protocol';
-import { commandToolArgumentMetadata } from '@shared/commandToolArguments';
+import type { ToolCallEventRecord, ToolCallRecord } from '@shared/protocol';
+import { commandEnvelope, commandToolArgumentMetadata, UNWRAPPED_COMMAND_REASON, validateCommandToolArguments } from '@shared/commandToolArguments';
 import type { ToolDisplayContext, ToolDisplaySection } from './types';
 
 export interface ShellArgs {
@@ -50,10 +50,18 @@ export function parseShellArgs(value: unknown): ShellArgs {
   };
 }
 
-export function parseShellCallArgs(argsJson: string): ShellArgs {
+export function displayedCommandArguments(value: unknown, call?: ToolCallRecord): unknown {
+  if (!call?.schedulingReason?.startsWith(UNWRAPPED_COMMAND_REASON)) return value;
+  try {
+    const inner = commandEnvelope(call.name, value);
+    return inner ? validateCommandToolArguments(inner) : value;
+  } catch { return value; }
+}
+
+export function parseShellCallArgs(argsJson: string, call?: ToolCallRecord): ShellArgs {
   if (!argsJson.trim()) return {};
   try {
-    return parseShellArgs(JSON.parse(argsJson));
+    return parseShellArgs(displayedCommandArguments(JSON.parse(argsJson), call));
   } catch {
     return {};
   }
@@ -79,6 +87,9 @@ export function shellInputSections(args: ShellArgs, context: ToolDisplayContext)
   const sections: ToolDisplaySection[] = [];
   const metadata = commandArgumentMetadata(context.args);
   const rows = shellPresentationRows(metadata);
+  if (context.toolCall?.schedulingReason?.startsWith(UNWRAPPED_COMMAND_REASON)) {
+    rows.push({ label: '参数修正', value: '已自动移除多余的 arguments 包装' });
+  }
   if (rows.length > 0) sections.push({ kind: 'input', title: '操作', rows });
   const explanation = args.explanation?.trim();
   if (explanation) sections.push({ kind: 'input', title: '说明', text: explanation });

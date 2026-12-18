@@ -49,7 +49,7 @@ import PlanProposalContent from '@webview/components/plan/PlanProposalContent.vu
 import TaskListDisplay from '@webview/components/taskList/TaskListDisplay.vue';
 import { resolveToolDisplay } from '../toolDisplay/registry';
 import { isRunAgentSpawnArguments } from '../toolDisplay/runAgentToolDisplay';
-import { parseShellArgs, parseShellResultOutput } from '../toolDisplay/shellToolModel';
+import { displayedCommandArguments, parseShellArgs, parseShellResultOutput } from '../toolDisplay/shellToolModel';
 import ContentBlockSection from '../ContentBlockSection.vue';
 import CollapsibleContentBlock from '../CollapsibleContentBlock.vue';
 import ToolDiffView from '../toolDisplay/ToolDiffView.vue';
@@ -202,9 +202,10 @@ const displayProgress = computed(() => {
   if (isInternalApprovalProgress(progress) || isFinalizingProgress(progress)) return undefined;
   return progress;
 });
+const displayArgs = computed(() => displayedCommandArguments(props.part.functionCall.args, toolCall.value));
 const toolDisplay = computed(() => resolveToolDisplay({
   toolName: props.part.functionCall.name,
-  args: props.part.functionCall.args,
+  args: displayArgs.value,
   result: toolResult.value,
   progress: displayProgress.value,
   events: toolEvents.value,
@@ -445,7 +446,7 @@ const durationLabel = computed(() => {
   if (duration === undefined) return undefined;
   return duration < 1000 ? `${Math.round(duration)} 毫秒` : `${(duration / 1000).toFixed(duration < 10_000 ? 1 : 0)} 秒`;
 });
-const summaryLabel = computed(() => toolCall.value?.summary?.trim() || fallbackToolSummary(props.part.functionCall.name, props.part.functionCall.args));
+const summaryLabel = computed(() => toolCall.value?.summary?.trim() || fallbackToolSummary(props.part.functionCall.name, displayArgs.value));
 const inlineProgressLabel = computed(() => toolCall.value?.error ? undefined : boundedInlineValue(displayProgress.value));
 const inlineErrorLabel = computed(() => boundedInlineValue(toolCall.value?.error));
 const summaryDisplay = computed(() => {
@@ -459,12 +460,12 @@ const summaryDisplay = computed(() => {
 });
 const commandAccessLabel = computed(() => {
   if (!isCommandTool(props.part.functionCall.name)) return undefined;
-  const args = parseShellArgs(props.part.functionCall.args);
+  const args = parseShellArgs(displayArgs.value);
   return args.readonly?.trim().toLowerCase() === 'true' ? '只读' : '读写';
 });
 const commandForegroundWaitLabel = computed(() => {
   if (!isCommandTool(props.part.functionCall.name)) return undefined;
-  const args = parseShellArgs(props.part.functionCall.args);
+  const args = parseShellArgs(displayArgs.value);
   return formatShellForegroundWaitLabel(args.foregroundWaitMs);
 });
 const commandSummaryPrefix = computed(() => {

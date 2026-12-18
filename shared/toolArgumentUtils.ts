@@ -13,6 +13,23 @@ export function toolArgumentRecord(value: unknown, label: string): Record<string
   return value as Record<string, unknown>;
 }
 
+/** Decode only one object. Count members outside string literals as JSON.parse silently drops duplicate keys. */
+export function decodeArgumentObject(encoded: unknown, invalid: () => ToolArgumentError): Record<string, unknown> {
+  let value = encoded;
+  if (typeof encoded === 'string') {
+    let members = 0;
+    try {
+      value = JSON.parse(encoded, function (_key, child) {
+        if (child && typeof child === 'object' && !Array.isArray(child)) members += Object.keys(child).length;
+        return child;
+      });
+    } catch { throw invalid(); }
+    if (encoded.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length !== members + 1) throw invalid();
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid();
+  return value as Record<string, unknown>;
+}
+
 /** Only information-free placeholders; zero and false retain their meaning. */
 export function isEmptyToolArgument(value: unknown): boolean {
   return value === undefined || value === null || value === ''

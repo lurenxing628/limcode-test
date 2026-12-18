@@ -1,6 +1,38 @@
-import { isEmptyToolArgument, normalizeToolInteger, ToolArgumentError, toolArgumentRecord } from './toolArgumentUtils';
+import { decodeArgumentObject, isEmptyToolArgument, normalizeToolInteger, ToolArgumentError, toolArgumentRecord } from './toolArgumentUtils';
 
 export type CommandToolMode = 'execute' | 'output' | 'kill';
+export const UNWRAPPED_COMMAND_REASON = 'unwrapped_execute:';
+export const COMMAND_EXAMPLE = '{"command":"git status","explanation":"Check working tree changes"}';
+const EXECUTE_FIELDS = new Set(['command', 'explanation', 'mode', 'cwd', 'foregroundWaitMs',
+  'executionTimeoutMs', 'maxOutputBytes', 'readonly', 'wait', 'scheduling']);
+
+/** Only the redundant outer call envelope. Never merge fields, unwrap twice or admit process handles. */
+export function commandEnvelope(toolName: string, value: unknown): Record<string, unknown> | undefined {
+  if (toolName !== 'shell' && toolName !== 'bash') return undefined;
+  const outer = toolArgumentRecord(value, 'command arguments');
+  if (!Object.prototype.hasOwnProperty.call(outer, 'arguments')) return undefined;
+  const invalid = () => new ToolArgumentError(
+    'Unexpected or ambiguous arguments wrapper. Pass command and explanation at the top level without function or arguments.');
+  if ('callId' in outer) {
+    throw new ToolArgumentError('Unexpected callId in tool arguments. Omit callId and pass command and explanation at the top level.');
+  }
+  const extras = Object.keys(outer).filter(key => key !== 'arguments');
+  if (extras.length && !(extras.length === 1 && (
+    (extras[0] === 'function' && (outer.function === null || outer.function === toolName))
+    || (extras[0] === 'name' && outer.name === toolName)
+  ))) throw invalid();
+  const fields = decodeArgumentObject(outer.arguments, invalid);
+  const keys = Object.keys(fields);
+  if (keys.some(key => !EXECUTE_FIELDS.has(key))
+    || (fields.mode !== undefined && fields.mode !== 'execute')
+    || (fields.scheduling !== undefined && fields.scheduling !== 'parallel' && fields.scheduling !== 'serial')
+    || (fields.wait !== undefined && fields.wait !== 'true' && fields.wait !== 'false')
+    || (fields.readonly !== undefined && typeof fields.readonly !== 'boolean'
+      && fields.readonly !== 'true' && fields.readonly !== 'false')
+    || keys.some(key => !['string', 'number', 'boolean'].includes(typeof fields[key]))) throw invalid();
+  return fields;
+}
+
 export interface CommandToolArguments extends Record<string, unknown> {
   mode: CommandToolMode;
   command?: string;
@@ -86,7 +118,11 @@ export function commandToolArgumentMetadata(value: unknown): Record<string, unkn
 }
 
 function requiredText(value: unknown, name: string): string {
-  if (typeof value !== 'string' || !value.trim()) throw new ToolArgumentError(`${name} must be a non-empty string.`);
+  if (typeof value !== 'string' || !value.trim()) {
+    const hint = name === 'command' || name === 'explanation'
+      ? ' Pass command and explanation at the top level without function or arguments.' : '';
+    throw new ToolArgumentError(`${name} must be a non-empty string.${hint}`);
+  }
   return value;
 }
 

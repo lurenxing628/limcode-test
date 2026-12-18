@@ -5,7 +5,7 @@ import type { ToolConfigRecord } from '../../../../../../shared/protocol';
 import type { ToolDefinition } from '../../registry';
 import { normalizeSchedulingHint } from '../../schedulingContract';
 import { defineToolDefinitionModule } from '../types';
-import { commandToolMode, validateCommandToolArguments } from '../../../../../../shared/commandToolArguments';
+import { COMMAND_EXAMPLE, commandToolMode, validateCommandToolArguments } from '../../../../../../shared/commandToolArguments';
 
 export const commandToolModule = defineToolDefinitionModule({
   id: 'command',
@@ -18,7 +18,7 @@ export function createCommandTool(command: CommandCapability): ToolDefinition {
   return {
     declaration: {
       name: command.toolName,
-      description: command.description,
+      description: `${command.description} For execute (default), pass command and explanation directly, e.g. ${COMMAND_EXAMPLE}. Do not nest under function or arguments.`,
       parameters: {
         type: 'object',
         properties: {

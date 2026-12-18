@@ -270,9 +270,9 @@ function buildCommandEntries(): CommandEntry[] {
         reliableKernelDetailKey('tool-arguments-content', toolCallId)
       ];
       const detailArgs = argumentDetail?.status === 'ready'
-        ? parseShellCallArgs(argumentDetail.text)
+        ? parseShellCallArgs(argumentDetail.text, call)
         : {} as ShellArgs;
-      const fallbackArgs = call ? parseShellCallArgs(call.args) : {} as ShellArgs;
+      const fallbackArgs = call ? parseShellCallArgs(call.args, call) : {} as ShellArgs;
       const args = argumentDetail?.status === 'ready' ? detailArgs : fallbackArgs;
       const command = args.command?.trim() || text(process.command_preview)?.trim();
       const commandState: CommandEntry['commandState'] = argumentDetail?.status === 'ready'

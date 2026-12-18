@@ -2,6 +2,7 @@ import { IconFileDescription } from '@tabler/icons-vue';
 import type { ToolDisplayContext, ToolDisplayResolver, ToolDisplaySection } from './types';
 import { normalizeDisplayPath } from '@shared/displayPath';
 import { isEmptyToolArgument } from '@shared/toolArgumentUtils';
+import { readTextEnvelope, UNWRAPPED_READ_REASON } from '@shared/readToolEnvelope';
 
 type ReadFileMode = 'text' | 'attachment';
 
@@ -51,8 +52,14 @@ interface ReadFileOutputRecord {
 }
 
 export const readFileToolDisplay: ToolDisplayResolver = (context) => {
-  const args = readFileArgs(context.args);
+  const corrected = context.toolCall?.schedulingReason?.startsWith(UNWRAPPED_READ_REASON);
+  let value = context.args;
+  if (corrected) {
+    try { value = readTextEnvelope(value) ?? value; } catch { /* Partial details can arrive before the full argument body. */ }
+  }
+  const args = readFileArgs(value);
   const inputSections = readFileInputSections(args);
+  if (corrected) inputSections.push({ kind: 'input', title: '参数修正', text: '已自动移除多余的 arguments 包装' });
   const inputMetadata = readMetadataSection('input', args, '读取说明');
   if (inputMetadata) inputSections.push(inputMetadata, {
     kind: 'input', title: '原始参数', text: context.stringifyValue(context.args)

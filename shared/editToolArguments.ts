@@ -52,7 +52,7 @@ export type ValidatedEditToolArguments =
  */
 export function validateEditToolArguments(value: unknown): ValidatedEditToolArguments {
   const args = requireRecord(value, 'edit arguments');
-  const path = requireNonEmptyString(args.path, 'edit.path');
+  const path = requireEditPath(args.path);
   const analysis = inspectEditToolArguments(args);
   if (!isMissingEditMode(args.mode) && analysis.explicitMode === undefined) {
     throw new ToolArgumentError('edit.mode must be one of "hunk", "insert", or "delete". No file was changed.');
@@ -127,7 +127,7 @@ function isMissingEditMode(value: unknown): boolean {
 
 function validateHunks(value: unknown): ValidatedEditHunk[] {
   if (!Array.isArray(value) || value.length === 0) {
-    throw new ToolArgumentError('edit.hunks must be complete: provide a non-empty array with oldContent and newContent for each hunk.');
+    throw new ToolArgumentError('edit.hunks must be complete: provide a non-empty array with oldContent and newContent for each hunk. Use {"path":"…","mode":"hunk","hunks":[{"oldContent":"…","newContent":"…"}]}. No file was changed.');
   }
   return value.map((entry, index) => {
     const hunk = requireCompleteRecord(entry, ['oldContent', 'newContent'], `edit.hunks[${index}]`);
@@ -205,10 +205,11 @@ function requireString(value: unknown, label: string): string {
   return value;
 }
 
-function requireNonEmptyString(value: unknown, label: string): string {
-  const text = requireString(value, label).trim();
-  if (!text) throw new ToolArgumentError(`${label} must be non-empty.`);
-  return text;
+function requireEditPath(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new ToolArgumentError('edit.path must be a non-empty string. Pass path at the top level alongside hunks, insert or delete. No file was changed.');
+  }
+  return value.trim();
 }
 
 function requirePositiveInteger(value: unknown, label: string): number {
