@@ -1,4 +1,5 @@
 import { singleResponseMeasurementReader } from './singleResponseMeasurement';
+import { commandEnvelope, validateCommandToolArguments } from '../../shared/commandToolArguments';
 import { AGENT_MESSAGE_MAX_TEXT_BYTES } from './collaborationOutputBudget';
 import { canonicalAnswerPresentations } from './answerPresentation';
 import { readTimelineWindow, canonicalDeliveryTimelineLinks, type TimelineWindow } from './clientTimelineHistory';
@@ -500,8 +501,8 @@ function childToolArgumentPreview(
     ) return undefined;
     const parsed = JSON.parse(content.readVerifiedBytes(metadata).toString('utf8')) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    const args = parsed as Record<string, unknown>;
     const toolName = String(tool.tool_name);
+    const args = commandEnvelope(toolName, parsed) ?? parsed as Record<string, unknown>;
     if ((toolName === 'bash' || toolName === 'shell') && typeof args.command === 'string') {
       return compactChildActivitySummary(args.command);
     }
@@ -547,7 +548,7 @@ export function projectProcessRecord(
   if (!raw) throw new Error(`Process ${processId} does not exist.`);
   const record = DOMAIN_REPOSITORIES.codec('Process').decode(raw as Record<string, unknown>);
   const source = prepareCached(database, `
-    SELECT arguments.*
+    SELECT arguments.*, call.tool_name AS command_tool_name
       FROM process_origin_link AS origin
       JOIN tool_call AS call ON call.id = origin.tool_call_id
       JOIN content_object AS arguments ON arguments.id = call.arguments_object_id
@@ -560,11 +561,13 @@ export function projectProcessRecord(
   let argumentsProjectionState: 'ready' | 'missing' | 'error' = source.length === 1 ? 'ready' : 'missing';
   if (source.length === 1) {
     try {
-      const metadata = DOMAIN_REPOSITORIES.codec('ContentObject').decode(source[0]);
+      const { command_tool_name, ...contentRow } = source[0];
+      const metadata = DOMAIN_REPOSITORIES.codec('ContentObject').decode(contentRow);
       const parsed = JSON.parse(content.readVerifiedBytes(metadata).toString('utf8')) as unknown;
-      const argumentsRecord = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? parsed as Record<string, unknown>
-        : undefined;
+      const rawArgs = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown> : undefined;
+      const inner = rawArgs && commandEnvelope(String(command_tool_name), rawArgs);
+      const argumentsRecord = inner ? validateCommandToolArguments(inner) : rawArgs;
       requestedBackground = argumentsRecord?.foregroundWaitMs === 0;
       if (typeof argumentsRecord?.command === 'string' && argumentsRecord.command.length > 0) {
         commandPreview = argumentsRecord.command.length <= 240

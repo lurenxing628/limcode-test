@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createConfigurationRoot, kernelFile, NOW, removeConfigurationRoot, repo, withRuntime
+import { createConfigurationRoot, Database, kernelFile, NOW, removeConfigurationRoot, repo, withRuntime
 } from './fixtures/runtime-merge-fixture.mjs';
 
 const { historicalProcessHandleCard } = kernelFile('historicalProcessHandleCard.js');
+const { projectProcessRecord } = kernelFile('clientProjection.js');
 const { CURRENT_MODEL_HANDLE_IDENTITY_CONTRACT_REVISION: contract } = kernelFile('modelHandleCatalog.js');
 
-test('historical process repair cards read only recent sources and reuse commands while refreshing status', async () => {
+for (const wrapped of [false, true]) test(`process cards project background waits and reuse recent commands (${wrapped ? 'wrapped' : 'flat'})`, async () => {
   const configuration = await createConfigurationRoot();
   try {
     await withRuntime(configuration.current, async (database, store) => {
       const conversationId = 'process-card-conversation', turnId = 'process-card-turn';
-      const args = await store.ingest(database, JSON.stringify({ command: 'echo process card' }), 'application/json');
+      const command = { command: 'echo process card', explanation: 'background', foregroundWaitMs: wrapped ? '0' : 0 };
+      const body = JSON.stringify(wrapped ? { arguments: JSON.stringify(command) } : command);
+      const args = await store.ingest(database, body, 'application/json');
       await database.transaction([
         repo('Conversation').insert({ id: conversationId, title: 'process card', status: 'active', created_at: NOW, updated_at: NOW }),
         repo('Turn').insert({ id: turnId, conversation_id: conversationId, status: 'terminated', created_at: NOW, updated_at: NOW, terminal_at: NOW }),
@@ -25,11 +28,21 @@ test('historical process repair cards read only recent sources and reuse command
               child_pid: null, process_group_id: null, start_fingerprint: id, command_digest: id, spool_locator: id,
               retained_bytes: 0n, retained_chunks: 0n, dropped_bytes: 0n, truncated: 0n,
               started_at: createdAt, updated_at: createdAt, completed_at: null }),
+            repo('ProcessOriginLink').insert({ id: id + '-origin', process_id: id, tool_call_id: id + '-call', created_at: createdAt }),
             repo('ProcessCompletionSourceLink').insert({ id: id + '-source', process_id: id,
               conversation_id: conversationId, source_turn_id: turnId, source_tool_call_id: id + '-call', created_at: createdAt })
           ];
         }).flat()
       ]);
+      const reader = new Database(configuration.current.binding.paths.databasePath, { readonly: true });
+      try {
+        reader.defaultSafeIntegers(true);
+        const projected = projectProcessRecord(reader, 'process-card-40', {
+          readVerifiedBytes(metadata) { assert.equal(metadata.id, args.id); return Buffer.from(body); }
+        });
+        assert.equal(projected.background_kind, 'requested');
+        assert.equal(projected.command_preview, 'echo process card');
+      } finally { reader.close(); }
       const catalog = { identityContractRevision: contract, entries: Array.from({ length: 40 }, (_, index) => ({
         kind: 'process', ref: `P${index + 1}`, target: `process-card-${index + 1}` })), retiredRefs: ['P99'] };
       let bodies = 0;

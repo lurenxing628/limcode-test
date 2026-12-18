@@ -1,6 +1,42 @@
 import { isEmptyToolArgument, normalizeToolInteger, ToolArgumentError, toolArgumentRecord } from './toolArgumentUtils';
 
 export type CommandToolMode = 'execute' | 'output' | 'kill';
+export const UNWRAPPED_COMMAND_REASON = 'unwrapped_execute:';
+export const COMMAND_EXAMPLE = '{"command":"git status","explanation":"Check working tree changes"}';
+const EXECUTE_FIELDS = new Set(['command', 'explanation', 'mode', 'cwd', 'foregroundWaitMs',
+  'executionTimeoutMs', 'maxOutputBytes', 'readonly', 'wait', 'scheduling']);
+
+/** Only the redundant outer call envelope. Never merge fields, unwrap twice or admit process handles. */
+export function commandEnvelope(toolName: string, value: unknown): Record<string, unknown> | undefined {
+  if (toolName !== 'shell' && toolName !== 'bash') return undefined;
+  const outer = toolArgumentRecord(value, 'command arguments');
+  if (!Object.prototype.hasOwnProperty.call(outer, 'arguments')) return undefined;
+  const invalid = () => new ToolArgumentError(
+    'Unexpected or ambiguous arguments wrapper. Pass command and explanation at the top level without function or arguments.');
+  if (Object.keys(outer).some(key => key !== 'arguments' && key !== 'function')
+    || ('function' in outer && outer.function !== toolName)) throw invalid();
+  const encoded = outer.arguments;
+  let inner: unknown = encoded;
+  if (typeof encoded === 'string') {
+    try { inner = JSON.parse(encoded); } catch { throw invalid(); }
+  }
+  if (!inner || typeof inner !== 'object' || Array.isArray(inner)) throw invalid();
+  const fields = inner as Record<string, unknown>;
+  const keys = Object.keys(fields);
+  if (keys.some(key => !EXECUTE_FIELDS.has(key))
+    || (fields.mode !== undefined && fields.mode !== 'execute')
+    || (fields.scheduling !== undefined && fields.scheduling !== 'parallel' && fields.scheduling !== 'serial')
+    || (fields.wait !== undefined && fields.wait !== 'true' && fields.wait !== 'false')
+    || (fields.readonly !== undefined && typeof fields.readonly !== 'boolean'
+      && fields.readonly !== 'true' && fields.readonly !== 'false')
+    || keys.some(key => !['string', 'number', 'boolean'].includes(typeof fields[key]))) throw invalid();
+  // A flat JSON object has one colon per field outside string literals. JSON.parse alone
+  // silently keeps the last duplicate (including escaped spellings of the same key).
+  if (typeof encoded === 'string'
+    && encoded.replace(/"(?:[^"\\]|\\.)*"/g, '').split(':').length !== keys.length + 1) throw invalid();
+  return fields;
+}
+
 export interface CommandToolArguments extends Record<string, unknown> {
   mode: CommandToolMode;
   command?: string;
@@ -86,7 +122,11 @@ export function commandToolArgumentMetadata(value: unknown): Record<string, unkn
 }
 
 function requiredText(value: unknown, name: string): string {
-  if (typeof value !== 'string' || !value.trim()) throw new ToolArgumentError(`${name} must be a non-empty string.`);
+  if (typeof value !== 'string' || !value.trim()) {
+    const hint = name === 'command' || name === 'explanation'
+      ? ' Pass command and explanation at the top level without function or arguments.' : '';
+    throw new ToolArgumentError(`${name} must be a non-empty string.${hint}`);
+  }
   return value;
 }
 

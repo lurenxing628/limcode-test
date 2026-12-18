@@ -146,6 +146,132 @@ test('TA02 execute defaults and clamped budgets reach the process request withou
   assert.deepEqual(raw, original);
 });
 
+test('shell wrappers: policy, approval and execution see the same flat command, original evidence stays wrapped', async t => {
+  const f = dispatcherFixture(t, ['shell', 'bash']);
+  const args = { command: 'echo sample', explanation: 'inspect output', cwd: 'work', maxOutputBytes: 512 };
+  const prompts = [], starts = [];
+  f.dependencies.interactions.pauseForExecutionApproval = async ({ prompt }) => {
+    prompts.push(prompt.arguments);
+    return { requestId: 'approval' };
+  };
+  f.dependencies.host.resolveProcessCwd = async input => {
+    assert.deepEqual(input.arguments, prompts.at(-1));
+    return '/fixture';
+  };
+  f.dependencies.processes.prepareStart = async request => {
+    starts.push(request);
+    return { effect: { effectIntentId: 'intent' } };
+  };
+  f.dependencies.processes.dispatchStart = async () => ({ terminal: { status: 'succeeded' } });
+  for (const definition of f.definitions) {
+    const toolName = definition.declaration.name;
+    for (const raw of [{ arguments: args }, { arguments: JSON.stringify(args) },
+      { arguments: JSON.stringify({ ...args, readonly: true }) },
+      { function: toolName, arguments: JSON.stringify(args) }]) {
+      const original = structuredClone(raw);
+      const input = { turnId: 'turn', modelRequestId: 'request', toolCallId: 'test-' + prompts.length,
+        toolName, arguments: raw, definition: definition.declaration };
+      const policy = f.dispatcher.freezeDecision(input, definition, f.authority);
+      assert.equal(policy.executionGate, 'approval_required');
+      assert.equal(policy.schedulingMode, 'serial');
+      const options = { assumeFresh: true, skipProviderDefinitionCheck: true, toolCall: { call_seq: 1n }, frozenDecision: policy };
+      f.dispatcher.executionApprovalState = async () => undefined;
+      assert.equal((await f.dispatcher.dispatchInternal(input, options)).reason, 'awaiting_approval');
+      const expected = typeof raw.arguments === 'string' ? JSON.parse(raw.arguments) : raw.arguments;
+      assert.deepEqual(prompts.at(-1), { ...expected, mode: 'execute', maxOutputBytes: 1024 });
+      assert.equal(starts.length, prompts.length - 1);
+      f.dispatcher.executionApprovalState = async () => 'approved';
+      assert.equal((await f.dispatcher.dispatchInternal(input, options)).status, 'succeeded');
+      assert.equal(starts.at(-1).command, args.command);
+      assert.equal(starts.length, prompts.length);
+      assert.deepEqual(raw, original);
+    }
+  }
+});
+
+test('shell wrappers: malformed, ambiguous and process-control calls stay inert; consecutive errors give a concrete example', async t => {
+  const f = dispatcherFixture(t, ['shell']);
+  const args = { command: 'echo sample', explanation: 'inspect output' };
+  const wrapped = [
+    { arguments: args, command: 'echo outer', explanation: 'outer' },
+    { arguments: args, cwd: 'outer' },
+    { function: 'bash', arguments: JSON.stringify(args) },
+    { arguments: { arguments: args } }, { arguments: JSON.stringify(JSON.stringify(args)) },
+    { arguments: '{"command":"first","command":"second","explanation":"why"}' },
+    { arguments: 'not json' }, { arguments: [] }, { arguments: null },
+    { arguments: { ...args, mode: 'kill', processId: 'p' } },
+    { arguments: { ...args, mode: 'output', processRef: 'P1' } },
+    { arguments: { ...args, cursor: 'O1' } }, { arguments: { ...args, typo: true } },
+    { arguments: { ...args, readonly: 43 } }, { arguments: { ...args, scheduling: 'bogus' } },
+    { arguments: { ...args, wait: 'maybe' } },
+    { arguments: { ...args, command: '  ' } }, { arguments: { command: 'echo sample' } }
+  ];
+  const inputs = wrapped.map((raw, i) => ({ turnId: 'turn', modelRequestId: 'request', toolCallId: 'bad-' + i,
+    toolName: 'shell', arguments: raw }));
+  const definition = f.definitions[0];
+  for (const input of inputs) {
+    const policy = f.dispatcher.freezeDecision({ ...input, definition: definition.declaration }, definition, f.authority);
+    assert.equal(policy.schedulingReason, 'invalid_tool_arguments', input.toolCallId);
+  }
+  prepareFreshBatch(f, inputs, { executionGate: 'automatic', autoSubmitResult: true, schedulingMode: 'serial' });
+  await f.dispatcher.dispatchBatch(inputs);
+  assert.equal(f.settlements.length, inputs.length);
+  for (const { detail } of f.settlements) {
+    assert.equal(detail.code, 'invalid_tool_arguments');
+    assert.match(detail.error, /top.level/i);
+    assert.doesNotMatch(detail.error, /echo sample|echo outer/);
+  }
+  assert.match(f.settlements[1].detail.error, /"command":/);
+});
+
+test('shell wrappers: old automatic failures cannot launch, current policy still enforces inherited command rules', async t => {
+  const f = dispatcherFixture(t, ['shell']);
+  const definition = f.definitions[0];
+  const args = { command: 'git status', explanation: 'check status', readonly: 'true' };
+  const input = { turnId: 'turn', modelRequestId: 'request', toolCallId: 'wrapped',
+    toolName: 'shell', arguments: { arguments: args }, definition: definition.declaration };
+  const options = { assumeFresh: true, skipProviderDefinitionCheck: true, toolCall: { call_seq: 1n } };
+  const old = { executionGate: 'automatic', schedulingMode: 'serial', schedulingReason: 'invalid_tool_arguments',
+    autoSubmitResult: true };
+  assert.equal((await f.dispatcher.dispatchInternal(input, { ...options, frozenDecision: old })).status, 'failed');
+  assert.match(f.settlements[0].detail.error, /Unconfirmed/);
+  const authority = { ...f.authority, inheritedToolConfigs: [
+    { preset: 'custom', toolConfig: { config: { denyCommands: ['git status'] } } }
+  ] };
+  const policy = f.dispatcher.freezeDecision(input, definition, authority);
+  assert.equal(policy.executionGate, 'automatic');
+  assert.equal(policy.schedulingMode, 'parallel');
+  assert.match(policy.schedulingReason, /^unwrapped_execute:/);
+  const blocked = await f.dispatcher.dispatchInternal({ ...input, toolCallId: 'new' },
+    { ...options, authority, frozenDecision: policy });
+  assert.equal(blocked.status, 'rejected');
+  assert.match(f.settlements[1].detail.reason, /上级.*黑名单/);
+  const flat = f.dispatcher.freezeDecision({ ...input, arguments: args }, definition, authority);
+  assert.doesNotMatch(flat.schedulingReason, /unwrapped/);
+  assert.equal(flat.executionGate, policy.executionGate);
+  assert.equal(flat.schedulingMode, policy.schedulingMode);
+});
+
+test('MCP tools named shell keep their own arguments envelope', async t => {
+  const f = dispatcherFixture(t, ['shell']);
+  const definition = f.definitions[0];
+  definition.declaration.source = { kind: 'mcp', sourceId: 'server', originalToolName: 'shell' };
+  f.authority.document.toolPolicy.sourceConfigs.server = { enabled: true };
+  const raw = { arguments: { command: 'git status', explanation: 'status' } };
+  const input = { turnId: 'turn', modelRequestId: 'request', toolCallId: 'external',
+    toolName: 'shell', arguments: raw, definition: definition.declaration };
+  const policy = f.dispatcher.freezeDecision(input, definition, f.authority);
+  assert.doesNotMatch(policy.schedulingReason, /unwrapped/);
+  f.dispatcher.executionApprovalState = async () => 'approved';
+  f.dispatcher.dispatchMcp = async (_definition, call) => {
+    assert.deepEqual(call.arguments, raw);
+    return { disposition: 'settled', toolCallId: call.toolCallId, status: 'succeeded' };
+  };
+  const outcome = await f.dispatcher.dispatchInternal(input, { assumeFresh: true, skipProviderDefinitionCheck: true,
+    toolCall: { call_seq: 1n }, frozenDecision: policy });
+  assert.equal(outcome.status, 'succeeded');
+});
+
 test('TA03 selected path wins over meaningful invalid attachment and batch arguments', async () => {
   const f = readFixture();
   const raw = { path: 'selected.txt', mode: 'text', startLine: 120, endLine: 180,
