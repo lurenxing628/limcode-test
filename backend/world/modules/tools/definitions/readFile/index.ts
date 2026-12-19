@@ -1,3 +1,4 @@
+import { AUDIO_INPUT_MIME, isAudioInputMime } from '../../../../../../shared/audioInput';
 import { TextDecoder } from 'node:util';
 import { READ_TOOL_NAME, type InlineDataPart } from '../../../../../../shared/protocol';
 import type { ToolDefinition, ToolDeps, ToolExecutionContext, ToolResultOut } from '../../registry';
@@ -32,9 +33,9 @@ const READ_BATCH_MAX_ITEMS = 8;
 const READ_BATCH_MAX_CONTENT_CHARS = 256 * 1024;
 
 const READ_PDF_MIME_TYPE = 'application/pdf';
-const READ_ATTACHMENT_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', READ_PDF_MIME_TYPE]);
 const READ_MANAGED_TEXT_MIME_TYPES = new Set(['text/plain']);
-const EXTENSION_MIME_MAP: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.pdf': 'application/pdf' };
+const EXTENSION_MIME_MAP: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.pdf': READ_PDF_MIME_TYPE, ...AUDIO_INPUT_MIME };
+const READ_ATTACHMENT_MIME_TYPES = new Set(Object.values(EXTENSION_MIME_MAP));
 
 export function readFileToolDescription(
   includeManagedAttachments: boolean,
@@ -42,12 +43,12 @@ export function readFileToolDescription(
 ): string {
   const parts = [
     'Pass path or items directly at the top level, not inside arguments.',
-    'Read UTF-8 text from one local file path or a batch of up to 8 local text files. For the common single-file case, pass only { path }; mode is inferred as "attachment" for local PNG, JPEG, WebP, or PDF paths and as "text" otherwise. Use an explicit mode only when the caller needs to require one path behavior. Target priority is path, then a managed attachment handle, then items. Only the selected target is read; unused target fields and controls are reported. For independent text files, prefer one items batch; results preserve input order and each item keeps its own line range.',
+    'Read UTF-8 text from one local file path or a batch of up to 8 local text files. For the common single-file case, pass only { path }; mode is inferred as "attachment" for local PNG, JPEG, WebP, PDF, MP3, or WAV paths (audio requires an audio-capable Responses channel) and as "text" otherwise. Use an explicit mode only when the caller needs to require one path behavior. Target priority is path, then a managed attachment handle, then items. Only the selected target is read; unused target fields and controls are reported. For independent text files, prefer one items batch; results preserve input order and each item keeps its own line range.',
     includeManagedAttachments
       ? 'A LimCode managed attachment catalog is present. To read a past user-supplied attachment that has no usable local path, use an exact non-empty attachmentId from that catalog. Never use an invented attachmentId or a file name as the id. A supplied path takes priority; otherwise the attachment takes priority over items. Unused mode and line fields do not affect managed reads.'
       : '',
     includeManagedPageRanges
-      ? 'For managed TXT and PDF attachments, optional pages accepts "N" or "N-M", defaults to "1", and allows at most 4 consecutive pages. TXT uses stable text pages; PDF uses real PDF pages. Copy nextPages from the result to continue. Omit pages for images.'
+      ? 'For managed TXT and PDF attachments, optional pages accepts "N" or "N-M", defaults to "1", and allows at most 4 consecutive pages. TXT uses stable text pages; PDF uses real PDF pages. Copy nextPages from the result to continue. Omit pages for images and audio.'
       : '',
     filePathPolicyDescription(true)
   ];
@@ -63,7 +64,7 @@ export function readFileToolParameters(
 } {
   const properties: Record<string, unknown> = {
     path: { type: 'string', description: 'The usual input, with priority over attachmentId and items: a local file path. Relative paths are resolved from the current work environment root; absolute paths are supported when allowed by tool policy or when they are inside an explicitly allowed local work environment root.' },
-    mode: { type: 'string', enum: ['text', 'attachment'], description: 'Optional for path reads only. When omitted, recognized local PNG, JPEG, WebP, and PDF paths use "attachment"; all other paths use "text". Explicit "attachment" is supported only for those media paths.' },
+    mode: { type: 'string', enum: ['text', 'attachment'], description: 'Optional for path reads only. When omitted, recognized local PNG, JPEG, WebP, PDF, MP3, and WAV paths use "attachment"; all other paths use "text". Explicit "attachment" is supported only for those media paths.' },
     startLine: { type: 'integer', minimum: 1, description: 'Text path reads only. Optional 1-based start line (inclusive); omit it when not needed. A read longer than the per-read budget returns a leading slice instead of failing; compare the returned endLine with totalLines and continue from endLine + 1.' },
     endLine: { type: 'integer', minimum: 1, description: 'Text path reads only. Optional 1-based end line (inclusive); omit it when not needed.' },
     items: {
@@ -91,7 +92,7 @@ export function readFileToolParameters(
   if (includeManagedPageRanges) {
     properties.pages = {
       type: 'string',
-      description: 'Managed TXT/PDF only. Optional "N" or "N-M" page range such as "1-4"; defaults to "1" and allows at most 4 consecutive pages. Omit for images and local path reads.'
+      description: 'Managed TXT/PDF only. Optional "N" or "N-M" page range such as "1-4"; defaults to "1" and allows at most 4 consecutive pages. Omit for images, audio and local path reads.'
     };
   }
   return { type: 'object', properties };
@@ -229,9 +230,8 @@ async function executeReadFileArguments(
     if (!READ_ATTACHMENT_MIME_TYPES.has(part.inlineData.mimeType)) {
       return { ok: false, output: `Managed attachment MIME type is not supported by read: ${part.inlineData.mimeType}` };
     }
-    if (ctx?.settingsSnapshot?.enableMultimodalTools === false) {
-      return { ok: true, status: 'warning', output: '当前渠道未启用多模态工具，无法读取托管图片或 PDF。' };
-    }
+    const warning = mediaWarning(part.inlineData.mimeType, ctx);
+    if (warning) return warning;
     if (part.inlineData.mimeType === READ_PDF_MIME_TYPE) {
       if (!deps.attachments.resolve) {
         return { ok: false, output: 'Managed PDF content resolver is unavailable.' };
@@ -240,7 +240,7 @@ async function executeReadFileArguments(
       return managedPdfAttachmentResult(attachmentId, resolved, validated.pages);
     }
     if (validated.pages !== undefined) {
-      return { ok: false, output: 'pages is not supported for image attachments.' };
+      return { ok: false, output: 'pages is not supported for image or audio attachments.' };
     }
     return {
       ok: true,
@@ -256,9 +256,8 @@ async function executeReadFileArguments(
   const path = validated.path;
   if (validated.mode === 'attachment') {
     const mimeType = inferMimeType(path)!;
-    if (ctx?.settingsSnapshot?.enableMultimodalTools === false) {
-      return { ok: true, status: 'warning', output: multimodalDisabledMessage(mimeType) };
-    }
+    const warning = mediaWarning(mimeType, ctx);
+    if (warning) return warning;
     const file = await deps.fs.readBinaryFile(path, mimeType, {
       signal: ctx?.signal,
       workEnvironment: ctx?.workEnvironment,
@@ -267,6 +266,9 @@ async function executeReadFileArguments(
       ...(ctx?.skillDirectories ? { localReadOnlyRoots: ctx.skillDirectories } : {}),
       ...(ctx?.attachmentMaxBytes ? { maxBytes: ctx.attachmentMaxBytes } : {})
     });
+    if (isAudioInputMime(mimeType) && !matchesAudioHeader(mimeType, file.data)) {
+      return { ok: false, output: `Invalid ${mimeType} file header; audio was not attached.` };
+    }
     const part: InlineDataPart = {
       inlineData: {
         mimeType,
@@ -553,12 +555,33 @@ function normalizeReadMode(value: unknown): ReadFileMode | undefined {
   return value === 'text' || value === 'attachment' ? value : undefined;
 }
 
+// Check the container signature without decoding the full clip into a second buffer.
+function matchesAudioHeader(mime: string, data: string): boolean {
+  const header = Buffer.from(data.slice(0, 16), 'base64');
+  if (header.length < 12) return false;
+  if (mime === AUDIO_INPUT_MIME['.wav']) {
+    return header.toString('latin1', 0, 4) === 'RIFF' && header.toString('latin1', 8, 12) === 'WAVE';
+  }
+  // ID3v2 tag or an MPEG Layer III frame sync.
+  return header.toString('latin1', 0, 3) === 'ID3' || (header[0] === 0xff && (header[1] & 0xe6) === 0xe2);
+}
+
+function mediaWarning(mimeType: string, ctx?: ToolExecutionContext): ToolResultOut | undefined {
+  const settings = ctx?.settingsSnapshot;
+  if (settings?.enableMultimodalTools === false) {
+    return { ok: true, status: 'warning', output: multimodalDisabledMessage(mimeType) };
+  }
+  if (isAudioInputMime(mimeType) && settings?.provider !== 'openai-responses') {
+    return { ok: true, status: 'warning', output: '读取音频需要支持音频输入的 OpenAI Responses 渠道。' };
+  }
+}
+
 function multimodalDisabledMessage(mimeType: string): string {
-  return `当前渠道未启用多模态工具，模型不具备读取 ${mimeType} 附件内容的能力。read 现在只能读取文本文件；如需查看图片、PDF 等附件，请在渠道配置中启用多模态工具。`;
+  return `当前渠道未启用多模态工具，模型不具备读取 ${mimeType} 附件内容的能力。read 现在只能读取文本文件；如需查看图片、音频、PDF 等附件，请在渠道配置中启用多模态工具。`;
 }
 
 function unsupportedAttachmentMessage(filePath: string): string {
-  return `mode="attachment" only supports .png, .jpg, .jpeg, .webp, and .pdf files. Unsupported path: ${filePath}`;
+  return `mode="attachment" only supports .png, .jpg, .jpeg, .webp, .pdf, .mp3, and .wav files. Unsupported path: ${filePath}`;
 }
 
 function inferMimeType(filePath: string): string | undefined {

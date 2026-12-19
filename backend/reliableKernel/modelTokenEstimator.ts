@@ -202,23 +202,19 @@ function estimateContentPartMediaTokens(part: ContentPart): number {
   if ('providerContext' in part) {
     const context = asRecord(part.providerContext);
     const raw = asRecord(context?.rawItem);
-    if (raw?.type !== 'message' || !Array.isArray(raw.content)) return 0;
-    return raw.content.reduce((total, value) => {
-      const block = asRecord(value);
-      if (block?.type === 'input_image' && typeof block.image_url === 'string') {
-        return total + estimateInlineDataTokens({ inlineData: {
-          mimeType: 'image/unknown', data: dataUrlBase64(block.image_url)
-        } });
-      }
-      if (block?.type === 'input_file' && typeof block.file_data === 'string') {
-        return total + estimateInlineDataTokens({ inlineData: {
-          mimeType: 'application/octet-stream', data: dataUrlBase64(block.file_data)
-        } });
-      }
-      return total;
-    }, 0);
+    const blocks = raw?.type === 'message' ? raw.content : raw?.type === 'function_call_output' ? raw.output : undefined;
+    if (Array.isArray(blocks)) return blocks.reduce((sum, block) => sum + responsesMediaTokens(block), 0);
   }
   return 0;
+}
+
+function responsesMediaTokens(value: unknown): number {
+  const block = asRecord(value);
+  if (!block) return 0;
+  const [mimeType, url] = block.type === 'input_audio' ? ['audio/encoded', block.audio_url] as const
+    : block.type === 'input_image' ? ['image/unknown', block.image_url] as const
+    : ['application/octet-stream', block.type === 'input_file' ? block.file_data : undefined] as const;
+  return typeof url === 'string' ? estimateInlineDataTokens({ inlineData: { mimeType, data: dataUrlBase64(url) } }) : 0;
 }
 
 function estimateProviderContextTokens(value: unknown): number {
@@ -229,20 +225,8 @@ function estimateProviderContextTokens(value: unknown): number {
   case 'message': {
     const blocks = Array.isArray(raw.content) ? raw.content : [];
     return MESSAGE_OVERHEAD_TOKENS + blocks.reduce((total, value) => {
-      const block = asRecord(value);
-      if (!block) return total;
-      if (typeof block.text === 'string') return total + estimateTextTokens(block.text);
-      if (block.type === 'input_image' && typeof block.image_url === 'string') {
-        return total + estimateInlineDataTokens({ inlineData: {
-          mimeType: 'image/unknown', data: dataUrlBase64(block.image_url)
-        } });
-      }
-      if (block.type === 'input_file' && typeof block.file_data === 'string') {
-        return total + estimateInlineDataTokens({ inlineData: {
-          mimeType: 'application/octet-stream', data: dataUrlBase64(block.file_data)
-        } });
-      }
-      return total;
+      const text = asRecord(value)?.text;
+      return total + (typeof text === 'string' ? estimateTextTokens(text) : responsesMediaTokens(value));
     }, 0);
   }
   case 'function_call':
@@ -252,6 +236,10 @@ function estimateProviderContextTokens(value: unknown): number {
         ? raw.arguments
         : safeJsonString(raw.arguments ?? {}));
   case 'function_call_output':
+    if (Array.isArray(raw.output)) {
+      return FUNCTION_OVERHEAD_TOKENS + raw.output.reduce((sum, block) =>
+        sum + (responsesMediaTokens(block) || estimateJsonTokens(block)), 0);
+    }
     return FUNCTION_OVERHEAD_TOKENS + estimateTextTokens(typeof raw.output === 'string'
       ? raw.output
       : safeJsonString(raw.output ?? {}));

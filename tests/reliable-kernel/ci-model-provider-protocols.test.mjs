@@ -16,6 +16,86 @@ const BINDING_ERROR = { status: 400, rawBody: { error: { message:
   + 'Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to "drop_block".' } } };
 afterEach(() => adaptation.resetProviderRequestAdaptations());
 
+test('Responses MP3/WAV: local and managed read results survive native delivery and full replay', async () => {
+  const { readFileTool } = load('backend/world/modules/tools/definitions/readFile/index.js');
+  const { projectNativeToolResultOutput } = load('backend/reliableKernel/modelFacingContextProjection.js');
+  const { estimateMessageContentsMediaTokens, estimateMessageContentsTokens } = load('backend/reliableKernel/modelTokenEstimator.js');
+  const config = settings('openai-responses', { model: 'gpt-6.3-astra' });
+  const ctx = { settingsSnapshot: config, attachmentMaxBytes: 8192, config: { allowOutsideProjectPaths: false } };
+  const media = [];
+  for (const [path, mimeType, header] of [['clip.MP3', 'audio/mpeg', 'ID3'], ['clip.wav', 'audio/wav', 'RIFF0000WAVE']]) {
+    const data = Buffer.concat([Buffer.from(header), Buffer.alloc(4000)]).toString('base64');
+    const expected = { type: 'input_audio', audio_url: `data:${mimeType};base64,${data}` };
+    const read = await readFileTool.execute({ path }, { fs: { async readBinaryFile(file, mime, options) {
+      assert.equal(mime, mimeType);
+      assert.equal(options.maxBytes, ctx.attachmentMaxBytes);
+      assert.equal(options.allowOutsideProjectPaths, false);
+      return { data, name: file, path, sizeBytes: Buffer.byteLength(data, 'base64') };
+    } } }, ctx);
+    assert.equal(read.ok, true);
+    media.push(read.parts[0]);
+    const project = parts => projectNativeToolResultOutput('read', { detail: { parts } }, { entries: [] });
+    const inline = project(read.parts);
+    assert.deepEqual(inline[1], expected);
+    assert.ok(inline[0].text.length < 100);
+    const ref = { inlineData: { mimeType, attachmentId: 'media-id', name: path } };
+    const managed = await readFileTool.execute({ attachmentId: 'media-id' }, { attachments: { reference: () => ref } }, ctx);
+    const outputs = [{ type: 'function_call_output', callId: 'clip', output: project(managed.parts) }];
+    const [resolved] = await llm.resolveOpenAIResponsesNativeToolOutputs(outputs, { resolveAttachment: async () => read.parts[0] });
+    assert.deepEqual(resolved.output, inline);
+    await assert.rejects(llm.resolveOpenAIResponsesNativeToolOutputs(outputs, {
+      resolveAttachment: async () => ({ inlineData: { mimeType: 'image/png', data } })
+    }), /changed format/);
+    const audio = result('clip');
+    audio.functionResponse.parts = read.parts;
+    const { body } = await wire(config, [user('listen'), model([call('first'), call('clip')]),
+      { role: 'user', parts: [result('first'), audio] }]);
+    const items = body.input.filter(i => i.type === 'function_call_output');
+    assert.deepEqual(items.map(i => i.call_id), ['first', 'clip']);
+    assert.deepEqual(items[1].output[1], expected);
+    const raw = [{ role: 'user', parts: [{ providerContext: { rawItem: items[1] } }] }];
+    assert.equal(estimateMessageContentsMediaTokens(raw), 32);
+    assert.ok(estimateMessageContentsTokens(raw) < 100);
+  }
+  const { body } = await wire(config, [{ role: 'user', parts: [{ text: 'A/B' }, media[0],
+    { inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' } }, media[1],
+    { inlineData: { mimeType: 'application/pdf', data: 'Qg==', name: 'file.pdf' } }] }]);
+  assert.deepEqual(body.input.at(-1).content.map(b => b.type),
+    ['input_text', 'input_audio', 'input_image', 'input_audio', 'input_file']);
+});
+
+test('Switching away from Responses explains omitted tool audio without reading the attachment', async () => {
+  for (const provider of ['openai-compatible', 'claude', 'gemini']) {
+    const audio = result('clip', 'read', { mimeType: 'audio/mpeg', sizeBytes: 12 });
+    audio.functionResponse.parts = [{ inlineData: { mimeType: 'audio/mpeg', name: 'clip.mp3', attachmentId: 'audio-ref' } }];
+    const request = startRequest([user('listen'), model([call('clip')]), { role: 'user', parts: [audio] }]);
+    let reads = 0;
+    const { body } = await llm.dryRunLlmProvider(request, {
+      settings: async () => settings(provider),
+      resolveAttachment: async () => { reads++; return { inlineData: { mimeType: 'audio/mpeg', data: 'SUQzAAAAAAAAAAAA' } }; }
+    });
+    assert.equal(reads, 0, provider);
+    assert.match(JSON.stringify(body.messages ?? body.contents), /本次未发送音频/, provider);
+  }
+});
+
+test('Responses audio read respects disabled channels, text-only batches and invalid headers', async () => {
+  const { readFileTool } = load('backend/world/modules/tools/definitions/readFile/index.js');
+  const config = settings('openai-responses');
+  for (const settingsSnapshot of [{ ...config, enableMultimodalTools: false }, settings('claude')]) {
+    const disabled = await readFileTool.execute({ path: 'x.mp3' }, {}, { settingsSnapshot });
+    assert.equal(disabled.status, 'warning');
+    assert.equal(disabled.parts, undefined);
+  }
+  for (const input of [{ items: [{ path: 'x.wav' }] }, { path: 'x.mp3', mode: 'text' },
+    { path: 'x.mp4', mode: 'attachment' }, { path: 'x.mp3' }, { path: 'x.wav' }]) {
+    const invalid = await readFileTool.execute(input, { fs: { readBinaryFile: () => ({ data: 'YWJjZA==' }) } },
+      { settingsSnapshot: config });
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.parts, undefined);
+  }
+});
+
 test('压缩预算复用实际历史快照计数，按最后存活输出计费并排除 Claude 已清除系统内容', () => {
   for (const provider of ['openai-responses', 'claude']) {
     const config = settings(provider);

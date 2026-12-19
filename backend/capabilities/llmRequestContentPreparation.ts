@@ -4,6 +4,7 @@
  */
 import { isModelToolResponseMultimodalMimeType } from '../reliableKernel/modelFacingContextProjection';
 import type { LlmStartRequest } from '../world/modules/llm/contracts';
+import { isAudioInputMime } from '../../shared/audioInput';
 import {
   isFunctionCallPart,
   isFunctionResponsePart,
@@ -15,6 +16,7 @@ import type {
   FunctionCallPart,
   FunctionResponsePart,
   InlineDataPart,
+  LlmProviderKind,
   MessageContent
 } from '../../shared/protocol';
 import { decodeCanonicalBase64 } from './canonicalBase64';
@@ -47,9 +49,10 @@ export async function prepareLlmStartRequestMultimodal(
   request: LlmStartRequest,
   options: LlmMultimodalPreparationOptions,
   nativeCapabilities?: OpenAIResponsesNativeCapabilities,
-  imageSettings?: HistoryImageSettings
+  imageSettings?: HistoryImageSettings,
+  provider?: LlmProviderKind
 ): Promise<LlmStartRequest> {
-  const preparation = createMultimodalPreparationContext();
+  const preparation = createMultimodalPreparationContext(provider ?? request.settingsSnapshot?.provider);
   const images = createHistoryImagePreparation(request.settingsSnapshot?.historyImages ?? imageSettings,
     request.currentTurnImageAttachmentIds);
   const [contents, systemInstruction] = await Promise.all([
@@ -273,12 +276,13 @@ interface AttachmentResolutionCacheEntry {
 }
 
 export interface MultimodalPreparationContext {
+  provider?: LlmProviderKind;
   attachmentResolutions: Map<string, AttachmentResolutionCacheEntry>;
   canonicalMediaSizes: Map<string, number>;
 }
 
-export function createMultimodalPreparationContext(): MultimodalPreparationContext {
-  return { attachmentResolutions: new Map<string, AttachmentResolutionCacheEntry>(), canonicalMediaSizes: new Map() };
+export function createMultimodalPreparationContext(provider?: LlmProviderKind): MultimodalPreparationContext {
+  return { provider, attachmentResolutions: new Map<string, AttachmentResolutionCacheEntry>(), canonicalMediaSizes: new Map() };
 }
 
 async function prepareLlmContentMultimodal(
@@ -333,6 +337,10 @@ export async function prepareInlineDataForLlm(
   mode: MultimodalPreparationMode,
   preparation: MultimodalPreparationContext
 ): Promise<ContentPart> {
+  if (mode === 'ordinary' && toolResponse && isAudioInputMime(part.inlineData.mimeType)
+    && preparation.provider !== 'openai-responses') {
+    return attachmentPlaceholderPart(part, '当前渠道未接通工具音频输入，本次未发送音频');
+  }
   if (mode === 'ordinary' && toolResponse && !isSupportedToolResponseInlineData(part)) {
     return attachmentPlaceholderPart(part, '附件类型不在工具响应白名单中');
   }
