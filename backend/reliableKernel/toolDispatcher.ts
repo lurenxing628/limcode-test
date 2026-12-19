@@ -1,7 +1,7 @@
 import { resolveFrozenToolDefinitions } from './frozenToolDefinitions';
-import { validateBuiltinToolArguments } from './builtinToolArguments';
+import { projectBuiltinToolArguments } from './builtinToolArguments';
 import { ToolArgumentError } from '../../shared/toolArgumentUtils';
-import { validateCommandToolArguments } from '../../shared/commandToolArguments';
+import { COMMAND_EXAMPLE, validateCommandToolArguments } from '../../shared/commandToolArguments';
 import { AGENT_COLLABORATION_TOOL_NAMES, isReadonlyAgentCollaborationTool } from '../world/modules/tools/definitions/agentCollaboration';
 import {
   CROSS_CONVERSATION_TOOL_NAMES,
@@ -486,6 +486,8 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
   private readonly toolSettlementListeners = new Map<string, Set<(event: { toolCallId: string }) => void>>();
   private readonly effectsSettlementUnsubscribe: () => void;
   private readonly nativeTurnSchedulers = new Map<string, NativeTurnToolScheduler>();
+  // Diagnostic only: remember no command text, and never affect admission or retry budgets.
+  private readonly lastCommandError = new Map<string, { seq: bigint; message: string }>();
   private handoff: ExecutionHandoffError | undefined;
 
   public constructor(private readonly dependencies: ReliableToolDispatcherDependencies) {
@@ -504,6 +506,7 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     this.toolSettlementListeners.clear();
     this.activeHostExecutions.clear();
     this.authorityCache.clear();
+    this.lastCommandError.clear();
     this.pendingPreparedProviderBatches.clear();
     await this.dependencies.host.dispose?.();
   }
@@ -883,12 +886,14 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     const yolo = policy.preset === 'yolo';
     const supportsChangeApply = FILE_TOOLS.has(input.toolName) || metadata?.supportsChangeApply === true;
     let analysisInput = input;
+    let correction = '';
     try {
-      if (live?.declaration.source?.kind !== 'mcp') {
+      if (live?.declaration.source?.kind !== 'mcp' && plainOptionalRecord(input.definition.source)?.kind !== 'mcp') {
         // Policy must classify the selected command/agent action, using its normalized fields.
-        const validated = validateBuiltinToolArguments(input.toolName, input.arguments);
-        if (PROCESS_TOOLS.has(input.toolName) || input.toolName === 'run_agent' || input.toolName === 'read_agent_answer') {
-          analysisInput = { ...input, arguments: normalizePlainJson(validated, 'Tool policy arguments') };
+        const projected = projectBuiltinToolArguments(input.toolName, input.arguments);
+        correction = projected.correction ?? '';
+        if (correction || PROCESS_TOOLS.has(input.toolName) || input.toolName === 'run_agent' || input.toolName === 'read_agent_answer') {
+          analysisInput = { ...input, arguments: normalizePlainJson(projected.value, 'Tool policy arguments') };
         }
       }
     } catch (error) {
@@ -942,7 +947,7 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
       changeApplyDelaySeconds: delay,
       autoSubmitResult: sides.every((side) => side.autoSubmitResult),
       schedulingMode: scheduling.mode,
-      ...(scheduling.reason ? { schedulingReason: scheduling.reason } : {})
+      ...(scheduling.reason || correction ? { schedulingReason: correction + (scheduling.reason ?? '') } : {})
     };
   }
 
@@ -1409,6 +1414,15 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     }));
   }
 
+  private commandFailureHint(input: ReliableAgentToolDispatchInput, seq: unknown, message: string): string {
+    if (!PROCESS_TOOLS.has(input.toolName) || typeof seq !== 'bigint') return message;
+    const previous = this.lastCommandError.get(input.turnId);
+    this.lastCommandError.set(input.turnId, { seq, message });
+    if (this.lastCommandError.size > 64) this.lastCommandError.delete(this.lastCommandError.keys().next().value!);
+    return previous && previous.seq + 1n === seq && previous.message === message
+      ? `${message} Repeated format error. For a new command use this shape: ${COMMAND_EXAMPLE}.` : message;
+  }
+
   private async dispatchInternal(
     input: ReliableAgentToolDispatchInput,
     options: {
@@ -1460,6 +1474,7 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     if (definitionMismatch) return this.reject(input, definitionMismatch);
     const authority = options.authority ?? await this.readAuthority(input.turnId, definition.declaration);
     let existingOperation: DomainRow | undefined;
+    let envelopePolicy: FrozenToolCallPolicyDecision | undefined;
     if (definition.declaration.source?.kind !== 'mcp') {
       // A proposal or Operation is already a frozen execution fact. Re-entry uses that fact;
       // merely approving execution does not exempt a call from validation before new work.
@@ -1470,14 +1485,24 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
       existingOperation = operations[0];
       if (operations.length === 0 && changeSets.length === 0) {
         try {
-          validateBuiltinToolArguments(input.toolName, input.arguments);
+          const projected = projectBuiltinToolArguments(input.toolName, input.arguments);
+          if (projected.correction) {
+            // Older invalid calls were frozen as automatic solely to settle a failure.
+            // Never reinterpret that decision as approval for the enclosed action.
+            envelopePolicy = options.frozenDecision ?? await this.readFrozenDecision(input, definition, authority);
+            if (!envelopePolicy.schedulingReason?.startsWith(projected.correction)) {
+              const fields = input.toolName === 'read' ? 'path or items' : 'command and explanation';
+              throw new ToolArgumentError(`Unconfirmed arguments wrapper. Resubmit ${fields} at the top level.`);
+            }
+            input = { ...input, arguments: normalizePlainJson(projected.value, 'Tool execution arguments') };
+          }
         } catch (error) {
           if (!(error instanceof ToolArgumentError)) throw error;
           const settled = await this.dependencies.effects.settleWithoutEffect({
             source: { kind: 'internal', key: `tool-dispatch:${input.toolCallId}:invalid-arguments` },
             toolCallId: input.toolCallId,
             status: 'failed',
-            detail: { code: 'invalid_tool_arguments', error: error.message }
+            detail: { code: 'invalid_tool_arguments', error: this.commandFailureHint(input, options.toolCall?.call_seq, error.message) }
           });
           return this.settledResult(input.toolCallId, settled.status, settled.terminal);
         }
@@ -1495,7 +1520,7 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     if (!definitionAllowedByAuthority(policy, definition)) {
       return this.reject(input, `冻结 ToolPolicy 不允许工具 ${input.toolName}。`);
     }
-    if (input.toolName !== 'submit_plan' && definition.declaration.source?.kind !== 'mcp') {
+    if (!existingOperation && input.toolName !== 'submit_plan' && definition.declaration.source?.kind !== 'mcp') {
       const calls = options.toolCall
         ? [options.toolCall]
         : await this.list('ToolCall', { id: input.toolCallId }, 2);
@@ -1515,7 +1540,7 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     if (WORK_ENVIRONMENT_TOOLS.has(input.toolName) && !authorityWorkEnvironmentPolicy(authority.document).enabled) {
       return this.reject(input, `冻结 WorkEnvironmentPolicy 已关闭，当前 Turn 不允许工具 ${input.toolName}。`);
     }
-    const frozenDecision = options.frozenDecision
+    const frozenDecision = envelopePolicy ?? options.frozenDecision
       ?? await this.readFrozenDecision(input, definition, authority);
     if (!frozenDecision.autoSubmitResult) {
       return this.reject(
@@ -1629,14 +1654,15 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
         return this.reject(input, `工具 ${input.toolName} 尚未连接到可靠专用控制面。`);
       });
     }
-    return this.dispatchNoEffect(definition, input, authority, options.deferNoEffectSettlement === true);
+    return this.dispatchNoEffect(definition, input, authority, options.deferNoEffectSettlement === true, !!envelopePolicy);
   }
 
   private async dispatchNoEffect(
     definition: ToolDefinition,
     input: ReliableAgentToolDispatchInput,
     authority: ReliableToolDispatchAuthority,
-    deferSettlement = false
+    deferSettlement = false,
+    unwrappedRead = false
   ): Promise<ToolTerminalResult | ReliableAgentToolSettled | DeferredNoEffectSettlement> {
     if (!this.dependencies.host.executeNoEffect) {
       return this.reject(input, `工具 ${input.toolName} 没有只读 capability adapter。`);
@@ -1672,6 +1698,9 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     }
     const status = result.ok ? 'succeeded' : 'failed';
     const detail = noEffectModelDetail(input.toolName, result);
+    if (unwrappedRead && result.ok && detail && typeof detail === 'object' && !Array.isArray(detail)) {
+      detail.argumentCorrection = 'Unwrapped arguments; pass path or items directly next time.';
+    }
     const source = { kind: 'internal' as const, key: `tool-dispatch:${input.toolCallId}:no-effect` };
     if (deferSettlement) {
       return { disposition: 'deferred_no_effect', source, toolCallId: input.toolCallId, status, detail };

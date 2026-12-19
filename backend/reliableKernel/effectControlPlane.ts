@@ -1,7 +1,7 @@
 import type { NativePendingToolCall } from './nativeWorkTypes';
 import type { InlineDataPart, ModelOutputItemReference } from '../../shared/protocol';
 import { editToolResultMetadata, validateEditToolArguments } from '../../shared/editToolArguments';
-import { commandToolArgumentMetadata } from '../../shared/commandToolArguments';
+import { commandEnvelope, commandToolArgumentMetadata } from '../../shared/commandToolArguments';
 import { validateReadFileToolArguments, readFileToolResultMetadata } from '../world/modules/tools/definitions/readFile';
 import { agentToolArgumentMetadata } from './childAgentCoordinator';
 import { taskListToolArgumentMetadata } from '../../shared/taskListProjection';
@@ -2882,7 +2882,10 @@ export class EffectControlPlane {
     const rawArguments: unknown = JSON.parse((await this.contentStore.read(metadata)).toString('utf8'));
     try {
       if (toolCall.tool_name === 'bash' || toolCall.tool_name === 'shell') {
-        return { ...record, ...commandToolArgumentMetadata(rawArguments) };
+        // Only a real process result can confirm that the wrapper was accepted.
+        const inner = record.processId ? commandEnvelope(toolCall.tool_name, rawArguments) : undefined;
+        return { ...record, ...commandToolArgumentMetadata(inner ?? rawArguments),
+          ...(inner ? { argumentCorrection: 'Unwrapped arguments; pass command and explanation directly next time.' } : {}) };
       }
       if (toolCall.tool_name === 'read') {
         const selected = readFileToolResultMetadata(validateReadFileToolArguments(rawArguments));

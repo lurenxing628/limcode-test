@@ -2,6 +2,7 @@ import { ContentAddressedStore, type ContentObjectMetadata } from './contentAddr
 import { modelHandleRef, prepareModelHandleCatalog, type ReadonlyModelHandleCatalog } from './modelHandleCatalog';
 import { DOMAIN_REPOSITORIES, type DomainRow } from './repositories';
 import { RuntimeDatabase } from './runtimeDatabase';
+import { commandEnvelope } from '../../shared/commandToolArguments';
 
 const CARD_PROCESS_LIMIT = 32;
 const COMMAND_METADATA_MAX_BYTES = 64 * 1024;
@@ -55,7 +56,12 @@ export async function historicalProcessHandleCard(
       if (row && !Array.isArray(row) && Number(row.byte_length) <= COMMAND_METADATA_MAX_BYTES) {
         const args: unknown = JSON.parse((await contentStore.read(row as unknown as ContentObjectMetadata)).toString('utf8'));
         if (args && typeof args === 'object' && !Array.isArray(args)) {
-          const text = (args as Record<string, unknown>).command;
+          const raw = args as Record<string, unknown>;
+          const name = valid.find(({ call }) => call.arguments_object_id === uncached[index])?.call.tool_name;
+          let text = raw.command;
+          if (text === undefined) {
+            try { text = commandEnvelope(String(name), raw)?.command; } catch { /* Omit malformed historical previews. */ }
+          }
           if (typeof text === 'string') command = text.slice(0, 240);
         }
       }
