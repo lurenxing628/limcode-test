@@ -67,7 +67,7 @@ interface FeedDataPost {
   messageSeq: string;
   postedAt: number;
   emptyChanges: boolean;
-  ackTimer: NodeJS.Timeout;
+  ackTimer?: NodeJS.Timeout;
   plain: unknown;
   resendCount: number;
   diagnostic: ReliableDataDiagnostic;
@@ -102,6 +102,7 @@ interface FeedClient {
   visible: boolean;
   closed: boolean;
   connection?: Promise<ClientFeedConnection>;
+  activeConnection?: ClientFeedConnection;
   detailRequests: Set<string>;
   historyRequests: Set<string>;
   recoveryAttempt: number;
@@ -351,14 +352,19 @@ export class ReliableKernelWebviewFeedBridge {
     if (activeConversationId !== undefined) {
       client.meta = plainMeta({ ...client.meta, conversationId: activeConversationId ?? undefined });
     }
-    if (!client.visible) return;
+    if (!client.visible) {
+      this.disconnectClient(client);
+      return;
+    }
     this.reconnectClient(client, activeConversationId, true);
   }
 
   /**
-   * A retained but hidden Webview may be browser-frozen and cannot ACK. Disconnecting it prevents
-   * the 30-second watchdog from creating an unbounded snapshot/reconnect loop. Revealing the panel
-   * establishes one fresh generation whose snapshot is the sole rendering authority.
+   * A retained but hidden Webview may be browser-frozen and cannot ACK. Pausing its live Feed
+   * session keeps the existing sessionId/ACK baseline and bounded queue (1 inflight, 8 batches,
+   * 4 MiB) without running ACK watchdogs or SQLite snapshot reads while hidden. Revealing the
+   * panel resumes the paused session (flushing queued deltas or one bounded snapshot on overflow)
+   * and replays the in-memory transient streaming overlay.
    */
   public setVisible(clientId: BridgeClientId, visible: boolean): void {
     const client = this.clients.get(clientId);
@@ -368,7 +374,11 @@ export class ReliableKernelWebviewFeedBridge {
       this.pauseClient(client);
       return;
     }
-    if (client.ready) this.reconnectClient(client, client.meta.conversationId ?? null, true);
+    if (client.ready) this.resumeClient(client);
+  }
+
+  private canPauseFeed(): boolean {
+    return typeof this.feed.pause === 'function' && typeof this.feed.resume === 'function';
   }
 
   private reconnectClient(
@@ -378,6 +388,7 @@ export class ReliableKernelWebviewFeedBridge {
   ): void {
     if (client.closed || !client.ready || !client.visible) return;
     const previous = client.connection;
+    client.activeConnection = undefined;
     this.cancelRecoveryTimer(client);
     if (resetRecoveryBackoff) client.recoveryAttempt = 0;
     if (activeConversationId !== undefined) {
@@ -412,7 +423,39 @@ export class ReliableKernelWebviewFeedBridge {
   }
 
   private pauseClient(client: FeedClient): void {
+    if (!this.canPauseFeed() || !client.activeConnection) {
+      this.disconnectClient(client);
+      return;
+    }
+    this.cancelRecoveryTimer(client);
+    if (client.lastDataPost?.ackTimer) {
+      clearTimeout(client.lastDataPost.ackTimer);
+      client.lastDataPost.ackTimer = undefined;
+    }
+    this.clearTransientQueue(client);
+    this.clearTransientDeliveries(client);
+    this.feed.pause(client.activeConnection.sessionId);
+  }
+
+  private resumeClient(client: FeedClient): void {
+    if (client.closed || !client.ready || !client.visible) return;
+    const active = client.activeConnection;
+    if (
+      this.canPauseFeed()
+      && active
+      && client.lastDataPost === undefined
+      && this.feed.resume(active.sessionId)
+    ) {
+      client.recoveryAttempt = 0;
+      this.replayTransientConversation(client, active, 'resume');
+      return;
+    }
+    this.reconnectClient(client, client.meta.conversationId ?? null, true);
+  }
+
+  private disconnectClient(client: FeedClient): void {
     const previous = client.connection;
+    client.activeConnection = undefined;
     this.cancelRecoveryTimer(client);
     this.clearLastDataPost(client);
     this.clearTransientQueue(client);
@@ -422,6 +465,19 @@ export class ReliableKernelWebviewFeedBridge {
     client.navigationGeneration += 1;
     client.connection = undefined;
     void previous?.then((connection) => this.feed.disconnect(connection.sessionId), () => undefined);
+  }
+
+  private retirePausedConnection(client: FeedClient, navigationGeneration: number): void {
+    if (client.closed || client.navigationGeneration !== navigationGeneration) return;
+    const previous = client.activeConnection;
+    client.activeConnection = undefined;
+    client.connection = undefined;
+    this.cancelRecoveryTimer(client);
+    this.clearLastDataPost(client);
+    this.clearTransientQueue(client);
+    this.clearTransientDeliveries(client);
+    client.navigationGeneration += 1;
+    if (previous) this.feed.disconnect(previous.sessionId);
   }
 
   private helloPayload(meta: WebviewClientMeta): { meta: WebviewClientMeta; runtime?: RuntimeBuildInfoRecord } {
@@ -435,6 +491,7 @@ export class ReliableKernelWebviewFeedBridge {
     const client = this.clients.get(clientId);
     if (!client) return;
     client.closed = true;
+    client.activeConnection = undefined;
     this.cancelRecoveryTimer(client);
     this.clearLastDataPost(client);
     this.clearTransientQueue(client);
@@ -456,7 +513,23 @@ export class ReliableKernelWebviewFeedBridge {
     if (!isRecord(message) || !isReliableKernelControlMessage(message)) return false;
     const client = this.clients.get(clientId);
     const connectionPromise = client?.connection;
-    if (!client || client.closed || !client.ready || !client.visible || !connectionPromise) return true;
+    if (!client || client.closed || !client.ready || !connectionPromise) return true;
+    // Allow an in-flight durable ACK that arrived right as the panel hid to settle the paused
+    // session's inflight frame without delivering new frames while hidden.
+    if (!client.visible) {
+      if (message.type !== RELIABLE_KERNEL_ACK_MESSAGE || !client.activeConnection) return true;
+      try {
+        const connection = client.activeConnection;
+        const ack = normalizeAck(message);
+        if (ack.sessionId !== connection.sessionId || ack.hostBootId !== connection.hostBootId) return true;
+        const posted = client.lastDataPost;
+        this.feed.acknowledge(ack);
+        this.observeAck(client, ack, posted);
+      } catch (error) {
+        this.onError(error, { clientId, operation: 'control' });
+      }
+      return true;
+    }
     try {
       const connection = await connectionPromise;
       if (
@@ -1037,7 +1110,7 @@ export class ReliableKernelWebviewFeedBridge {
   private replayTransientConversation(
     client: FeedClient,
     connection: ClientFeedConnection,
-    reason: 'connection'
+    reason: 'connection' | 'resume'
   ): void {
     const conversationId = client.meta.conversationId;
     if (!conversationId) return;
@@ -1144,6 +1217,10 @@ export class ReliableKernelWebviewFeedBridge {
           onFailure: (error) => {
             if (client.closed || client.navigationGeneration !== navigationGeneration) return;
             this.onError(error, { clientId: client.clientId, operation: 'connect' });
+            if (!client.visible) {
+              this.retirePausedConnection(client, navigationGeneration);
+              return;
+            }
             this.scheduleRecovery(client);
           }
         });
@@ -1156,6 +1233,7 @@ export class ReliableKernelWebviewFeedBridge {
           this.feed.disconnect(connection.sessionId);
           throw new FeedConnectionSupersededError();
         }
+        client.activeConnection = connection;
         return connection;
       } catch (error) {
         if (error instanceof FeedConnectionSupersededError) throw error;
@@ -1241,10 +1319,10 @@ export class ReliableKernelWebviewFeedBridge {
     if (client.lastDataPost !== pending || client.closed || !client.ready || !client.visible) return;
     if (pending.resendCount >= this.maxFrameResends) {
       client.ready = false;
-      this.pauseClient(client);
+      this.disconnectClient(client);
       return;
     }
-    clearTimeout(pending.ackTimer);
+    if (pending.ackTimer) clearTimeout(pending.ackTimer);
     pending.resendCount += 1;
     pending.postedAt = Date.now();
     pending.ackTimer = this.armDataPostAckTimer(client, pending.sessionId, pending.messageSeq);
@@ -1393,7 +1471,7 @@ export class ReliableKernelWebviewFeedBridge {
     // acknowledge() may synchronously flush the next durable frame and replace lastDataPost. Clear
     // only the acknowledged timer so diagnostics never erase the newly posted frame's ACK watchdog.
     if (client.lastDataPost === posted) this.clearLastDataPost(client);
-    else clearTimeout(posted.ackTimer);
+    else if (posted.ackTimer) clearTimeout(posted.ackTimer);
     this.cancelRecoveryTimer(client);
     client.recoveryAttempt = 0;
     if (posted.emptyChanges) return;
@@ -1412,7 +1490,7 @@ export class ReliableKernelWebviewFeedBridge {
   }
 
   private clearLastDataPost(client: FeedClient): void {
-    if (client.lastDataPost) clearTimeout(client.lastDataPost.ackTimer);
+    if (client.lastDataPost?.ackTimer) clearTimeout(client.lastDataPost.ackTimer);
     client.lastDataPost = undefined;
   }
 

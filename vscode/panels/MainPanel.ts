@@ -57,6 +57,7 @@ export class MainPanel {
   private readonly panelId: string;
   private clientId?: BridgeClientId;
   private mounted = false;
+  private lastReportedVisible?: boolean;
   private disposed = false;
   private readonly kind: MainPanelKind;
   private readonly conversationId?: string;
@@ -439,8 +440,20 @@ export class MainPanel {
   }
 
   private reveal(column?: vscode.ViewColumn): void {
+    const wasMounted = this.mounted;
     this.panel.reveal(column);
     this.mountIfVisible();
+    if (
+      wasMounted
+      && !this.disposed
+      && this.mounted
+      && this.clientId !== undefined
+      && this.panel.visible
+      && this.lastReportedVisible !== true
+    ) {
+      this.lastReportedVisible = true;
+      this.backendApp.setWebviewVisible(this.clientId, true);
+    }
   }
 
   private mountIfVisible(): void {
@@ -454,7 +467,8 @@ export class MainPanel {
       if (this.panel.visible) {
         this.mountWebview({ rethrowOnError: false });
       }
-    } else if (this.clientId !== undefined) {
+    } else if (this.clientId !== undefined && this.lastReportedVisible !== this.panel.visible) {
+      this.lastReportedVisible = this.panel.visible;
       this.backendApp.setWebviewVisible(this.clientId, this.panel.visible);
     }
     MainPanel.notifyConversationPanelStateChanged();
@@ -468,6 +482,7 @@ export class MainPanel {
       clientId = this.backendApp.attachWebview(this.panel.webview, this.panelWebviewMeta());
       this.clientId = clientId;
       this.mounted = true;
+      this.lastReportedVisible = this.panel.visible;
       this.backendApp.setWebviewVisible(clientId, this.panel.visible);
       this.panel.webview.html = getWebviewHtml(this.panel.webview, this.extensionUri, {
         enableLocalFileResources: supportsLocalFileResources(this.kind)
@@ -475,6 +490,7 @@ export class MainPanel {
       this.bindMessageListener(clientId);
     } catch (error) {
       this.mounted = false;
+      this.lastReportedVisible = undefined;
       this.clientId = undefined;
       if (clientId !== undefined) {
         this.backendApp.detachWebview(clientId);
@@ -543,6 +559,7 @@ export class MainPanel {
     const clientId = this.clientId;
     this.clientId = undefined;
     this.mounted = false;
+    this.lastReportedVisible = undefined;
     if (clientId !== undefined) {
       cancelDataRootPrompts(clientId);
     }

@@ -92,6 +92,13 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   private historyRefreshDirty = false;
   private historyRefreshInFlight = false;
   private historyRequestSeq = 0;
+  private sidebarInvalidationVersion = 0;
+  private inFlightSidebarState: {
+    webview: vscode.Webview;
+    key: string;
+    version: number;
+    promise: Promise<void>;
+  } | undefined;
   private lastStateMessage: SidebarStateMessage | undefined;
   private backendApp: ApplicationFacade | undefined;
   private historySubscription: vscode.Disposable | undefined;
@@ -138,6 +145,8 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     this.disposed = true;
     this.historyRefreshDirty = false;
     this.historyRequestSeq += 1;
+    this.sidebarInvalidationVersion += 1;
+    this.inFlightSidebarState = undefined;
     if (this.historyRefreshTimer !== undefined) clearTimeout(this.historyRefreshTimer);
     this.historyRefreshTimer = undefined;
     this.historySubscription?.dispose();
@@ -179,6 +188,8 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       this.activeWebview = undefined;
       this.webviewVisible = false;
       this.historyRequestSeq += 1;
+      this.sidebarInvalidationVersion += 1;
+      this.inFlightSidebarState = undefined;
       this.historyRefreshDirty = false;
       if (this.historyRefreshTimer !== undefined) clearTimeout(this.historyRefreshTimer);
       this.historyRefreshTimer = undefined;
@@ -269,6 +280,7 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   }
 
   public refreshConversationHistory(): void {
+    this.sidebarInvalidationVersion += 1;
     this.scheduleConversationHistoryRefresh();
   }
 
@@ -295,6 +307,8 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     this.lastCursor = undefined;
     // Discard an in-flight page read so it cannot restore the previous page's cursor.
     this.historyRequestSeq += 1;
+    this.sidebarInvalidationVersion += 1;
+    this.inFlightSidebarState = undefined;
     this.scheduleConversationHistoryRefresh();
   }
 
@@ -321,18 +335,43 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       this.lastProjectFolderUri = undefined;
     }
     this.historyRequestSeq += 1;
+    this.sidebarInvalidationVersion += 1;
+    this.inFlightSidebarState = undefined;
     this.scheduleConversationHistoryRefresh();
   }
 
   private postSidebarStateWhenReady(webview: vscode.Webview, scopeKind: SidebarHistoryScopeKind = 'currentProject', cursor?: string, limit?: number, projectFolderUri?: string): Promise<void> {
     if (this.disposed || this.activeWebview !== webview) return Promise.resolve();
+    const requestKey = sidebarStateRequestKey(scopeKind, projectFolderUri, cursor, limit, this.backendApp);
+    const version = this.sidebarInvalidationVersion;
+    const inFlight = this.inFlightSidebarState;
+    if (
+      inFlight
+      && inFlight.webview === webview
+      && inFlight.key === requestKey
+      && inFlight.version === version
+    ) {
+      return inFlight.promise;
+    }
+    if (this.historyRefreshTimer !== undefined) {
+      clearTimeout(this.historyRefreshTimer);
+      this.historyRefreshTimer = undefined;
+    }
+    this.historyRefreshDirty = false;
     const requestSeq = ++this.historyRequestSeq;
-    return this.postSidebarState(webview, scopeKind, cursor, limit, projectFolderUri, requestSeq)
+    const promise = this.postSidebarState(webview, scopeKind, cursor, limit, projectFolderUri, requestSeq)
       .catch((error) => {
         if (this.disposed || this.activeWebview !== webview || requestSeq !== this.historyRequestSeq) return;
         console.warn('[LimCode] Failed to read sidebar state.', error);
         this.renderUnavailable(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (this.inFlightSidebarState?.promise === promise) {
+          this.inFlightSidebarState = undefined;
+        }
       });
+    this.inFlightSidebarState = { webview, key: requestKey, version, promise };
+    return promise;
   }
 
   private scheduleConversationHistoryRefresh(): void {
@@ -386,6 +425,7 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       .then((backendApp) => backendApp.createConversation({ projectFolderUri }).then((conversationId) => ({ backendApp, conversationId })))
       .then(({ backendApp, conversationId }) => {
         void MainPanel.createOrShow(this.extensionUri, backendApp, { conversationId });
+        this.sidebarInvalidationVersion += 1;
         this.postSidebarStateWhenReady(webview, this.lastScopeKind, this.lastCursor, undefined, this.lastProjectFolderUri);
       })
       .catch((error) => console.warn('[LimCode] Failed to create sidebar conversation.', error));
@@ -401,6 +441,7 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
         const renamed = await backendApp.renameConversationTitle(conversationId, nextTitle);
         if (!renamed) console.warn(`[LimCode] Sidebar rename target not found: ${conversationId}`);
         else MainPanel.refreshConversationTitle(conversationId);
+        this.sidebarInvalidationVersion += 1;
         this.postSidebarStateWhenReady(webview, this.lastScopeKind, this.lastCursor, undefined, this.lastProjectFolderUri);
       })
       .catch((error) => console.warn('[LimCode] Failed to rename sidebar conversation.', error));
@@ -416,11 +457,13 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
         for (const deletedConversationId of deletedConversationIds) {
           MainPanel.closePanelsByConversationId(deletedConversationId);
         }
+        this.sidebarInvalidationVersion += 1;
         await this.postSidebarStateWhenReady(webview, this.lastScopeKind, this.lastCursor, undefined, this.lastProjectFolderUri);
         await this.postConversationOperationResult(webview, 'delete', conversationId, true, undefined, { deletedConversationIds });
       } catch (error) {
         const message = error instanceof Error ? error.message : '删除对话失败。';
         console.warn('[LimCode] Failed to delete sidebar conversation.', error);
+        this.sidebarInvalidationVersion += 1;
         await this.postSidebarStateWhenReady(webview, this.lastScopeKind, this.lastCursor, undefined, this.lastProjectFolderUri);
         // Work that did not stop in time is not a refusal: the stop requests stay, deleting again completes.
         const incomplete = isConversationDeleteIncompleteError(error);
@@ -446,6 +489,7 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
           turnId,
           leaseGeneration
         });
+        this.sidebarInvalidationVersion += 1;
         await this.postSidebarStateWhenReady(webview, this.lastScopeKind, this.lastCursor, undefined, this.lastProjectFolderUri);
         const ok = outcome.status !== 'stale';
         const message = outcome.status === 'already_satisfied'
@@ -463,6 +507,7 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       } catch (error) {
         const message = error instanceof Error ? error.message : '终止后台任务失败。';
         console.warn('[LimCode] Failed to abort sidebar conversation.', error);
+        this.sidebarInvalidationVersion += 1;
         await this.postSidebarStateWhenReady(webview, this.lastScopeKind, this.lastCursor, undefined, this.lastProjectFolderUri);
         await this.postConversationOperationResult(webview, 'abort', conversationId, false, message, { requestId });
         void vscode.window.showErrorMessage(`${EXTENSION_BRAND}: ${message}`);
@@ -533,6 +578,23 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       openConversations: MainPanel.getOpenConversationPanelStates()
     };
   }
+}
+
+function sidebarStateRequestKey(
+  scopeKind: SidebarHistoryScopeKind,
+  projectFolderUri: string | undefined,
+  cursor: string | undefined,
+  limit: number | undefined,
+  backendApp: ApplicationFacade | undefined
+): string {
+  let resolvedScope = `${scopeKind}:${projectFolderUri ?? ''}`;
+  if (scopeKind === 'currentProject' && backendApp) {
+    const current = backendApp.getCurrentProjectHistoryScope();
+    resolvedScope = current.kind === 'project' ? `project:${current.folderUri}` : current.kind;
+  } else if (scopeKind === 'all' || scopeKind === 'unbound') {
+    resolvedScope = scopeKind;
+  }
+  return `${resolvedScope}\0${cursor ?? ''}\0${limit ?? ''}`;
 }
 
 function sameHistoryScope(left: ConversationHistoryScope, right: ConversationHistoryScope): boolean {

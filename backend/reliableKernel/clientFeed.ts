@@ -82,6 +82,7 @@ export interface ClientFeedSessionView {
   inflightMessageSeq: string | null;
   lastAckedCommitSeq: string | null;
   snapshotRequired: boolean;
+  paused: boolean;
   queuedBatches: number;
   queuedBytes: number;
   activeRecordKeyCount: number;
@@ -159,6 +160,7 @@ interface ClientFeedSession {
   primaryTurnIds: Set<string>;
   visibleMessageIds: Set<string>;
   projectedToolCallIds: Set<string>;
+  paused: boolean;
   closed: boolean;
 }
 
@@ -234,6 +236,7 @@ export class BoundedClientFeed {
       primaryTurnIds: new Set<string>(),
       visibleMessageIds: new Set<string>(),
       projectedToolCallIds: new Set<string>(),
+      paused: false,
       closed: false
     };
     this.sessions.set(session.sessionId, session);
@@ -276,11 +279,34 @@ export class BoundedClientFeed {
     }
     session.lastAckedCommitSeq = session.inflight.commitSeq;
     session.inflight = null;
+    if (session.paused) return;
     if (session.snapshotRequired) {
       void this.refreshSnapshot(session).catch((error) => this.closeFailedSession(session, error));
       return;
     }
     this.flushNext(session);
+  }
+
+  public pause(sessionIdInput: string): void {
+    const sessionId = requirePhaseFId(sessionIdInput, 'sessionId');
+    const session = this.sessions.get(sessionId);
+    if (!session || session.closed) return;
+    session.paused = true;
+  }
+
+  public resume(sessionIdInput: string): boolean {
+    const sessionId = requirePhaseFId(sessionIdInput, 'sessionId');
+    const session = this.sessions.get(sessionId);
+    if (!session || session.closed) return false;
+    if (!session.paused) return true;
+    session.paused = false;
+    if (session.inflight || session.refreshing || session.initializing) return true;
+    if (session.snapshotRequired) {
+      void this.refreshSnapshot(session).catch((error) => this.closeFailedSession(session, error));
+      return true;
+    }
+    this.flushNext(session);
+    return true;
   }
 
   public requestSnapshot(sessionIdInput: string, activeConversationId?: string | null): void {
@@ -313,6 +339,7 @@ export class BoundedClientFeed {
       inflightMessageSeq: session.inflight?.message.messageSeq ?? null,
       lastAckedCommitSeq: session.lastAckedCommitSeq,
       snapshotRequired: session.snapshotRequired,
+      paused: session.paused,
       queuedBatches: session.queue.length,
       queuedBytes: session.queuedBytes,
       activeRecordKeyCount: session.activeRecordKeys.size,
@@ -374,7 +401,7 @@ export class BoundedClientFeed {
       this.enterSnapshotRequired(session, 'change_batch_limit');
       return;
     }
-    if (!session.inflight && session.queue.length === 0 && !session.refreshing) {
+    if (!session.paused && !session.inflight && session.queue.length === 0 && !session.refreshing) {
       this.sendPendingNow(session, pending);
       return;
     }
@@ -398,13 +425,13 @@ export class BoundedClientFeed {
     session.queuedBytes = 0;
     session.snapshotRequired = true;
     session.snapshotRequestGeneration += 1;
-    if (!session.inflight && !session.refreshing && !session.initializing) {
+    if (!session.paused && !session.inflight && !session.refreshing && !session.initializing) {
       void this.refreshSnapshot(session).catch((error) => this.closeFailedSession(session, error));
     }
   }
 
   private async refreshSnapshot(session: ClientFeedSession): Promise<void> {
-    if (session.closed || session.refreshing || session.inflight) return;
+    if (session.closed || session.paused || session.refreshing || session.inflight) return;
     session.refreshing = true;
     session.collectingRefresh = true;
     session.handoffCommits = [];
@@ -414,6 +441,14 @@ export class BoundedClientFeed {
     const readStartedAt = this.database.performanceMetrics ? performance.now() : undefined;
     try {
       const barrier = await this.sharedProjectionSnapshot(session.activeConversationId);
+      if (session.closed) return;
+      if (session.paused) {
+        session.handoffCommits = [];
+        session.collectingRefresh = false;
+        session.snapshotRequired = true;
+        session.snapshotReason ??= reason;
+        return;
+      }
       const visible = BigInt(barrier.snapshotCommitSeq);
       const buffered = session.handoffCommits.filter((commit) => BigInt(commit.commitSeq) > visible);
       session.handoffCommits = [];
@@ -437,7 +472,7 @@ export class BoundedClientFeed {
   }
 
   private flushNext(session: ClientFeedSession): void {
-    if (session.closed || session.inflight || session.snapshotRequired || session.refreshing) return;
+    if (session.closed || session.paused || session.inflight || session.snapshotRequired || session.refreshing) return;
     const next = session.queue.shift();
     if (!next) return;
     session.queuedBytes -= next.bytes;
@@ -3566,30 +3601,81 @@ function boundProjectionRecords(projections: Record<string, PlainData>): Record<
   return visit(projections) as Record<string, PlainData>;
 }
 
+type SnapshotArrayPrunedObserver = (
+  key: string,
+  beforeLength: number,
+  afterLength: number,
+  removed: readonly PlainData[]
+) => void;
+
 function enforceSnapshotBounds(message: ReliableKernelSnapshotMessage): number {
-  let bytes = wireBytes(message);
-  if (bytes <= CLIENT_SNAPSHOT_MAX_BYTES) return bytes;
+  let exactBytes = wireBytes(message);
+  if (exactBytes <= CLIENT_SNAPSHOT_MAX_BYTES) return exactBytes;
   const activeWindow = requireSnapshotSection(message.projections, 'activeConversationWindow');
   const activeConversationId = typeof activeWindow.conversationId === 'string'
     ? activeWindow.conversationId
     : undefined;
-  while (bytes > CLIENT_SNAPSHOT_MAX_BYTES) {
-    const candidates = snapshotRetentionCandidates(message.projections, activeConversationId);
-    const target = candidates.sort((left, right) =>
-      right.weight - left.weight || right.eligibleCount - left.eligibleCount || left.key.localeCompare(right.key)
-    )[0];
-    if (!target) throw new Error('Client snapshot fixed envelope exceeds maxBytes.');
-    const averageRecordBytes = Math.max(1, Math.ceil(target.weight / target.values.length));
-    const desired = Math.max(1, Math.ceil((bytes - CLIENT_SNAPSHOT_MAX_BYTES) / averageRecordBytes));
-    const dropCount = Math.min(
-      target.eligibleCount,
-      Math.max(1, Math.min(Math.ceil(target.eligibleCount / 4), desired))
-    );
-    dropOldestSnapshotRecords(target, dropCount);
-    reconcileSnapshotCausalBundles(message.projections);
-    bytes = wireBytes(message);
+  const objectBytes = new WeakMap<object, number>();
+  const recordBytes = (entry: PlainData): number => {
+    if (entry !== null && typeof entry === 'object') {
+      const cached = objectBytes.get(entry);
+      if (cached !== undefined) return cached;
+      const measured = wireBytes(entry);
+      objectBytes.set(entry, measured);
+      return measured;
+    }
+    return wireBytes(entry);
+  };
+  const arrayWireBytes = (values: readonly PlainData[]): number => {
+    if (values.length === 0) return 2;
+    let total = 2 + (values.length - 1);
+    for (let index = 0; index < values.length; index += 1) {
+      total += recordBytes(values[index]!);
+    }
+    return total;
+  };
+  const candidateWeights = new Map<string, number>();
+  let estimatedBytes = exactBytes;
+  const onArrayPruned: SnapshotArrayPrunedObserver = (key, beforeLength, afterLength, removed) => {
+    if (removed.length === 0) return;
+    let delta = (beforeLength > 0 ? beforeLength - 1 : 0) - (afterLength > 0 ? afterLength - 1 : 0);
+    for (let index = 0; index < removed.length; index += 1) {
+      delta += recordBytes(removed[index]!);
+    }
+    estimatedBytes -= delta;
+    const previousWeight = candidateWeights.get(key);
+    if (previousWeight !== undefined) {
+      candidateWeights.set(key, Math.max(2, previousWeight - delta));
+    }
+  };
+
+  while (exactBytes > CLIENT_SNAPSHOT_MAX_BYTES) {
+    estimatedBytes = exactBytes;
+    while (estimatedBytes > CLIENT_SNAPSHOT_MAX_BYTES) {
+      const candidates = snapshotRetentionCandidates(
+        message.projections,
+        activeConversationId,
+        candidateWeights,
+        arrayWireBytes
+      );
+      const target = candidates.sort((left, right) =>
+        right.weight - left.weight || right.eligibleCount - left.eligibleCount || left.key.localeCompare(right.key)
+      )[0];
+      if (!target) throw new Error('Client snapshot fixed envelope exceeds maxBytes.');
+      const averageRecordBytes = Math.max(1, Math.ceil(target.weight / target.values.length));
+      const desired = Math.max(1, Math.ceil((estimatedBytes - CLIENT_SNAPSHOT_MAX_BYTES) / averageRecordBytes));
+      const dropCount = Math.min(
+        target.eligibleCount,
+        Math.max(1, Math.min(Math.ceil(target.eligibleCount / 4), desired))
+      );
+      const beforeLength = target.values.length;
+      const removed = dropOldestSnapshotRecords(target, dropCount);
+      onArrayPruned(target.key, beforeLength, target.values.length, removed);
+      reconcileSnapshotCausalBundles(message.projections, onArrayPruned);
+    }
+    exactBytes = wireBytes(message);
   }
-  return bytes;
+  return exactBytes;
 }
 
 interface SnapshotRetentionCandidate {
@@ -3609,7 +3695,9 @@ interface SnapshotRetentionCandidate {
  */
 function snapshotRetentionCandidates(
   projections: Record<string, PlainData>,
-  activeConversationId?: string
+  activeConversationId?: string,
+  candidateWeights?: Map<string, number>,
+  measureArrayBytes: (values: readonly PlainData[]) => number = wireBytes
 ): SnapshotRetentionCandidate[] {
   const navigation = requireSnapshotSection(projections, 'navigationSummary');
   const window = requireSnapshotSection(projections, 'activeConversationWindow');
@@ -3629,13 +3717,18 @@ function snapshotRetentionCandidates(
       ? values.filter((value) => !protectedIds.has(snapshotRecordId(value) ?? '')).length
       : values.length;
     if (eligibleCount === 0) return;
+    let weight = candidateWeights?.get(key);
+    if (weight === undefined) {
+      weight = measureArrayBytes(values);
+      candidateWeights?.set(key, weight);
+    }
     candidates.push({
       key,
       values,
       direction,
       ...(protectedIds ? { protectedIds } : {}),
       eligibleCount,
-      weight: wireBytes(values)
+      weight
     });
   };
 
@@ -3655,23 +3748,38 @@ function snapshotRetentionCandidates(
   return candidates;
 }
 
-function dropOldestSnapshotRecords(target: SnapshotRetentionCandidate, count: number): void {
-  let remaining = count;
-  while (remaining > 0 && target.values.length > 0) {
-    let index = target.direction === 'oldest-first' ? 0 : target.values.length - 1;
-    if (target.protectedIds) {
-      while (
-        index >= 0
-        && index < target.values.length
-        && target.protectedIds.has(snapshotRecordId(target.values[index]) ?? '')
-      ) {
-        index += target.direction === 'oldest-first' ? 1 : -1;
+function dropOldestSnapshotRecords(target: SnapshotRetentionCandidate, count: number): PlainData[] {
+  if (count <= 0 || target.values.length === 0) return [];
+  if (!target.protectedIds) {
+    const removeCount = Math.min(count, target.values.length);
+    return target.direction === 'oldest-first'
+      ? target.values.splice(0, removeCount)
+      : target.values.splice(target.values.length - removeCount, removeCount);
+  }
+  const removeIndices = new Set<number>();
+  if (target.direction === 'oldest-first') {
+    for (let index = 0; index < target.values.length && removeIndices.size < count; index += 1) {
+      if (!target.protectedIds.has(snapshotRecordId(target.values[index]) ?? '')) {
+        removeIndices.add(index);
       }
     }
-    if (index < 0 || index >= target.values.length) return;
-    target.values.splice(index, 1);
-    remaining -= 1;
+  } else {
+    for (let index = target.values.length - 1; index >= 0 && removeIndices.size < count; index -= 1) {
+      if (!target.protectedIds.has(snapshotRecordId(target.values[index]) ?? '')) {
+        removeIndices.add(index);
+      }
+    }
   }
+  if (removeIndices.size === 0) return [];
+  const removed: PlainData[] = [];
+  let writeIndex = 0;
+  for (let index = 0; index < target.values.length; index += 1) {
+    const entry = target.values[index]!;
+    if (removeIndices.has(index)) removed.push(entry);
+    else target.values[writeIndex++] = entry;
+  }
+  target.values.length = writeIndex;
+  return removed;
 }
 
 function snapshotProtectedMessageIds(
@@ -3733,11 +3841,25 @@ function snapshotProtectedMessageIds(
   return protectedMessageIds;
 }
 
-function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>): void {
+function reconcileSnapshotCausalBundles(
+  projections: Record<string, PlainData>,
+  onArrayPruned?: SnapshotArrayPrunedObserver
+): void {
   const window = requireSnapshotSection(projections, 'activeConversationWindow');
   const turns = requireSnapshotSection(projections, 'activeTurnSummary');
   const tools = requireSnapshotSection(projections, 'activeToolAndInteractionSummary');
   const subagents = requireSnapshotSection(projections, 'subagentDeliverySummary');
+  const filterArray = (
+    section: Record<string, PlainData>,
+    key: string,
+    retain: (value: PlainData) => boolean
+  ): void => filterSnapshotArray(section, key, retain, onArrayPruned);
+  const filterReference = (
+    section: Record<string, PlainData>,
+    key: string,
+    field: string,
+    retainedIds: Set<string>
+  ): void => filterSnapshotReference(section, key, field, retainedIds, onArrayPruned);
 
   let messageIds = snapshotIds(window, 'messages');
   const requestMessageLinks = snapshotArray(turns, 'modelRequestMessageLinks');
@@ -3749,7 +3871,7 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
     linkedRequestIds.add(id);
     if (messageIds.has(snapshotField(link, 'message_id') ?? '')) retainedLinkedRequestIds.add(id);
   }
-  filterSnapshotArray(turns, 'modelRequests', (request) => {
+  filterArray(turns, 'modelRequests', (request) => {
     const id = snapshotRecordId(request);
     if (!id) return false;
     if (snapshotField(request, 'status') !== 'terminal') return true;
@@ -3770,7 +3892,7 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
       retainedSourceToolCallIds.add(id);
     }
   }
-  filterSnapshotArray(tools, 'toolCalls', (toolCall) => {
+  filterArray(tools, 'toolCalls', (toolCall) => {
     const id = snapshotRecordId(toolCall);
     return Boolean(id && retainedSourceToolCallIds.has(id));
   });
@@ -3790,7 +3912,7 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
       toolLinkedInteractionIds.add(requestId);
     }
   }
-  filterSnapshotArray(tools, 'interactionRequests', (request) => {
+  filterArray(tools, 'interactionRequests', (request) => {
     const requestId = snapshotRecordId(request);
     return Boolean(
       requestId
@@ -3808,7 +3930,7 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
       linkedProcessIds.add(processId);
     }
   }
-  filterSnapshotArray(tools, 'processes', (process) => {
+  filterArray(tools, 'processes', (process) => {
     const processId = snapshotRecordId(process);
     return Boolean(processId && linkedProcessIds.has(processId));
   });
@@ -3832,14 +3954,13 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
     deliveredSubmissionIds.has(snapshotRecordId(submission) ?? '') ? [snapshotField(submission, 'answer_bridge_id') ?? ''] : []));
   const answeringChildIds = new Set(snapshotArray(subagents, 'answerBridges').flatMap((bridge) =>
     deliveredBridgeIds.has(snapshotRecordId(bridge) ?? '') ? [snapshotField(bridge, 'child_execution_id') ?? ''] : []));
-  filterSnapshotArray(subagents, 'childExecutions', (child) => {
+  filterArray(subagents, 'childExecutions', (child) => {
     const childId = snapshotRecordId(child);
     if (!childId) return false;
     if (activeConversationId && snapshotField(child, 'child_conversation_id') === activeConversationId) return true;
     if (answeringChildIds.has(childId)) return true;
     return toolLinkedChildIds.has(childId);
   });
-  const childIdsBeforeTurnPrune = snapshotIds(subagents, 'childExecutions');
 
   const retainedTurnIds = new Set(snapshotArray(turns, 'turns').flatMap((turn) =>
     snapshotField(turn, 'status') === 'active' ? [snapshotRecordId(turn) ?? ''] : []
@@ -3863,30 +3984,30 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
     const turnId = snapshotField(link, 'turn_id');
     if (turnId) retainedTurnIds.add(turnId);
   }
-  filterSnapshotArray(turns, 'turns', (turn) => retainedTurnIds.has(snapshotRecordId(turn) ?? ''));
+  filterArray(turns, 'turns', (turn) => retainedTurnIds.has(snapshotRecordId(turn) ?? ''));
 
   // Re-read anchor sets after cascades, then retain every dependent fact only with its owner.
   let turnIds = snapshotIds(turns, 'turns');
   messageIds = snapshotIds(window, 'messages');
   requestIds = snapshotIds(turns, 'modelRequests');
-  filterSnapshotArray(turns, 'modelContextProjections', (projection) =>
+  filterArray(turns, 'modelContextProjections', (projection) =>
     snapshotField(projection, 'owner_kind') === 'model_request'
     && requestIds.has(snapshotField(projection, 'owner_id') ?? '')
   );
   toolCallIds = snapshotIds(tools, 'toolCalls');
   processIds = snapshotIds(tools, 'processes');
-  filterSnapshotReference(turns, 'executionLeases', 'turn_id', turnIds);
-  filterSnapshotReference(turns, 'turnTerminations', 'turn_id', turnIds);
-  filterSnapshotReference(turns, 'turnExecutorLinks', 'turn_id', turnIds);
-  filterSnapshotArray(turns, 'modelRequestMessageLinks', (link) =>
+  filterReference(turns, 'executionLeases', 'turn_id', turnIds);
+  filterReference(turns, 'turnTerminations', 'turn_id', turnIds);
+  filterReference(turns, 'turnExecutorLinks', 'turn_id', turnIds);
+  filterArray(turns, 'modelRequestMessageLinks', (link) =>
     requestIds.has(snapshotField(link, 'model_request_id') ?? '')
     && messageIds.has(snapshotField(link, 'message_id') ?? '')
   );
-  filterSnapshotArray(tools, 'messageTurnLinks', (link) =>
+  filterArray(tools, 'messageTurnLinks', (link) =>
     messageIds.has(snapshotField(link, 'message_id') ?? '')
     && turnIds.has(snapshotField(link, 'turn_id') ?? '')
   );
-  filterSnapshotArray(tools, 'toolCallSourceLinks', (link) => {
+  filterArray(tools, 'toolCallSourceLinks', (link) => {
     const requestId = snapshotField(link, 'model_request_id');
     const messageId = snapshotField(link, 'message_id');
     return toolCallIds.has(snapshotField(link, 'tool_call_id') ?? '')
@@ -3900,53 +4021,51 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
     'toolOutcomes',
     'toolModelResults',
     'toolResultArtifacts'
-  ]) filterSnapshotReference(tools, key, 'tool_call_id', toolCallIds);
+  ]) filterReference(tools, key, 'tool_call_id', toolCallIds);
   const retainedInteractionRequestIds = snapshotIds(tools, 'interactionRequests');
-  const ownerLinks = snapshotArray(tools, 'interactionOwnerLinks')
-    .filter((link) =>
-      turnIds.has(snapshotField(link, 'turn_id') ?? '')
-      && retainedInteractionRequestIds.has(snapshotField(link, 'request_id') ?? '')
-    );
-  tools.interactionOwnerLinks = ownerLinks;
-  const interactionIds = new Set(ownerLinks.flatMap((link) => {
+  filterArray(tools, 'interactionOwnerLinks', (link) =>
+    turnIds.has(snapshotField(link, 'turn_id') ?? '')
+    && retainedInteractionRequestIds.has(snapshotField(link, 'request_id') ?? '')
+  );
+  const interactionIds = new Set(snapshotArray(tools, 'interactionOwnerLinks').flatMap((link) => {
     const id = snapshotField(link, 'request_id');
     return id ? [id] : [];
   }));
-  filterSnapshotArray(tools, 'interactionRequests', (request) => interactionIds.has(snapshotRecordId(request) ?? ''));
-  filterSnapshotArray(tools, 'interactionToolCallLinks', (link) =>
+  filterArray(tools, 'interactionRequests', (request) => interactionIds.has(snapshotRecordId(request) ?? ''));
+  filterArray(tools, 'interactionToolCallLinks', (link) =>
     interactionIds.has(snapshotField(link, 'request_id') ?? '')
     && toolCallIds.has(snapshotField(link, 'tool_call_id') ?? '')
   );
-  filterSnapshotReference(tools, 'interactionResponses', 'request_id', interactionIds);
+  filterReference(tools, 'interactionResponses', 'request_id', interactionIds);
 
-  filterSnapshotReference(tools, 'fileChangeSets', 'tool_call_id', toolCallIds);
+  filterReference(tools, 'fileChangeSets', 'tool_call_id', toolCallIds);
   const changeSetIds = snapshotIds(tools, 'fileChangeSets');
-  filterSnapshotReference(tools, 'fileChangeSetMembers', 'change_set_id', changeSetIds);
-  filterSnapshotReference(tools, 'fileChangeDecisions', 'change_set_id', changeSetIds);
-  filterSnapshotReference(tools, 'fileMutationReceipts', 'change_set_id', changeSetIds);
+  filterReference(tools, 'fileChangeSetMembers', 'change_set_id', changeSetIds);
+  filterReference(tools, 'fileChangeDecisions', 'change_set_id', changeSetIds);
+  filterReference(tools, 'fileMutationReceipts', 'change_set_id', changeSetIds);
   const mutationReceiptIds = snapshotIds(tools, 'fileMutationReceipts');
-  filterSnapshotReference(tools, 'fileMutationReceiptMembers', 'receipt_id', mutationReceiptIds);
+  filterReference(tools, 'fileMutationReceiptMembers', 'receipt_id', mutationReceiptIds);
 
-  filterSnapshotArray(tools, 'processOriginLinks', (link) =>
+  filterArray(tools, 'processOriginLinks', (link) =>
     processIds.has(snapshotField(link, 'process_id') ?? '')
     && toolCallIds.has(snapshotField(link, 'tool_call_id') ?? '')
   );
-  filterSnapshotReference(tools, 'processOutputChunks', 'process_id', processIds);
-  filterSnapshotReference(tools, 'processReceipts', 'process_id', processIds);
+  filterReference(tools, 'processOutputChunks', 'process_id', processIds);
+  filterReference(tools, 'processReceipts', 'process_id', processIds);
 
   const projectLinkIds = snapshotArray(window, 'conversationProjectLinks');
   const projectContextIds = new Set(projectLinkIds.flatMap((link) => {
     const id = snapshotField(link, 'project_context_id');
     return id ? [id] : [];
   }));
-  filterSnapshotArray(window, 'projectContexts', (context) => projectContextIds.has(snapshotRecordId(context) ?? ''));
+  filterArray(window, 'projectContexts', (context) => projectContextIds.has(snapshotRecordId(context) ?? ''));
 
   const childIds = snapshotIds(subagents, 'childExecutions');
   const retainedChildConversationIds = new Set(snapshotArray(subagents, 'childExecutions').flatMap((child) => {
     const id = snapshotField(child, 'child_conversation_id');
     return id ? [id] : [];
   }));
-  filterSnapshotArray(window, 'agentConversationLinks', (link) => {
+  filterArray(window, 'agentConversationLinks', (link) => {
     const conversationId = snapshotField(link, 'conversation_id');
     return Boolean(conversationId && (
       conversationId === activeConversationId
@@ -3957,7 +4076,7 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
     'childExecutionParentLinks',
     'childExecutionTurnLinks',
     'childExecutionActiveTurnLinks'
-  ]) filterSnapshotReference(subagents, key, 'child_execution_id', childIds);
+  ]) filterReference(subagents, key, 'child_execution_id', childIds);
   const childTurnIds = new Set([
     ...snapshotArray(subagents, 'childExecutionTurnLinks'),
     ...snapshotArray(subagents, 'childExecutionActiveTurnLinks')
@@ -3965,27 +4084,27 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
     const id = snapshotField(link, 'turn_id');
     return id ? [id] : [];
   }));
-  filterSnapshotArray(subagents, 'childTurns', (turn) => childTurnIds.has(snapshotRecordId(turn) ?? ''));
-  filterSnapshotReference(subagents, 'childExecutionLeases', 'turn_id', childTurnIds);
-  filterSnapshotReference(subagents, 'childTurnTerminations', 'turn_id', childTurnIds);
-  filterSnapshotReference(subagents, 'childTurnExecutorLinks', 'turn_id', childTurnIds);
-  filterSnapshotReference(subagents, 'childExecutionActivities', 'child_execution_id', childIds);
-  filterSnapshotReference(subagents, 'answerBridges', 'child_execution_id', childIds);
+  filterArray(subagents, 'childTurns', (turn) => childTurnIds.has(snapshotRecordId(turn) ?? ''));
+  filterReference(subagents, 'childExecutionLeases', 'turn_id', childTurnIds);
+  filterReference(subagents, 'childTurnTerminations', 'turn_id', childTurnIds);
+  filterReference(subagents, 'childTurnExecutorLinks', 'turn_id', childTurnIds);
+  filterReference(subagents, 'childExecutionActivities', 'child_execution_id', childIds);
+  filterReference(subagents, 'answerBridges', 'child_execution_id', childIds);
   const answerBridgeIds = snapshotIds(subagents, 'answerBridges');
-  filterSnapshotReference(subagents, 'answerSubmissions', 'answer_bridge_id', answerBridgeIds);
+  filterReference(subagents, 'answerSubmissions', 'answer_bridge_id', answerBridgeIds);
 
   const collaborationMessageIds = snapshotIds(subagents, 'collaborationMessages');
   for (const key of ['collaborationMessageSourceLinks', 'collaborationMessageTargetLinks',
     'collaborationMessageReplyLinks', 'collaborationRequests']) {
-    filterSnapshotReference(subagents, key, 'message_id', collaborationMessageIds);
+    filterReference(subagents, key, 'message_id', collaborationMessageIds);
   }
-  filterSnapshotReference(subagents, 'collaborationRequestTurnLinks', 'request_id',
+  filterReference(subagents, 'collaborationRequestTurnLinks', 'request_id',
     snapshotIds(subagents, 'collaborationRequests'));
   // A delivery to another Conversation is here only for a loaded outgoing message, and a peer row
   // only for a loaded link; both go with the message. The selected Conversation's own deliveries stay.
   const collaborationTargets = new Set(snapshotArray(subagents, 'collaborationMessageTargetLinks').map((link) =>
     collaborationDeliveryKey(snapshotField(link, 'inbox_item_id'), snapshotField(link, 'conversation_id'))));
-  filterSnapshotArray(subagents, 'runtimeDeliveries', (delivery) => {
+  filterArray(subagents, 'runtimeDeliveries', (delivery) => {
     const targetConversationId = snapshotField(delivery, 'target_conversation_id');
     return targetConversationId === activeConversationId
       || collaborationTargets.has(collaborationDeliveryKey(snapshotField(delivery, 'inbox_item_id'), targetConversationId));
@@ -3997,12 +4116,12 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
     const id = snapshotField(link, 'conversation_id');
     return id ? [id] : [];
   }));
-  filterSnapshotArray(subagents, 'collaborationPeerConversations', (peer) =>
+  filterArray(subagents, 'collaborationPeerConversations', (peer) =>
     collaborationPeerIds.has(snapshotRecordId(peer) ?? ''));
 
   const deliveryIds = snapshotIds(subagents, 'runtimeDeliveries');
   const queuedTurnIntentIds = snapshotIds(window, 'queuedTurnIntents');
-  filterSnapshotArray(subagents, 'runtimeDeliveryIntentLinks', (link) =>
+  filterArray(subagents, 'runtimeDeliveryIntentLinks', (link) =>
     deliveryIds.has(snapshotField(link, 'delivery_id') ?? '')
     && queuedTurnIntentIds.has(snapshotField(link, 'turn_intent_id') ?? '')
   );
@@ -4010,8 +4129,8 @@ function reconcileSnapshotCausalBundles(projections: Record<string, PlainData>):
     const id = snapshotField(delivery, 'inbox_item_id');
     return id ? [id] : [];
   }));
-  filterSnapshotArray(subagents, 'runtimeInboxItems', (item) => inboxIds.has(snapshotRecordId(item) ?? ''));
-  if (deliveryIds.size === 0) subagents.runtimeInboxItems = [];
+  filterArray(subagents, 'runtimeInboxItems', (item) => inboxIds.has(snapshotRecordId(item) ?? ''));
+  if (deliveryIds.size === 0) filterArray(subagents, 'runtimeInboxItems', () => false);
 }
 
 function collaborationDeliveryKey(inboxItemId: string | undefined, conversationId: string | undefined): string {
@@ -4059,17 +4178,33 @@ function filterSnapshotReference(
   section: Record<string, PlainData>,
   key: string,
   field: string,
-  retainedIds: Set<string>
+  retainedIds: Set<string>,
+  onArrayPruned?: SnapshotArrayPrunedObserver
 ): void {
-  filterSnapshotArray(section, key, (value) => retainedIds.has(snapshotField(value, field) ?? ''));
+  filterSnapshotArray(section, key, (value) => retainedIds.has(snapshotField(value, field) ?? ''), onArrayPruned);
 }
 
 function filterSnapshotArray(
   section: Record<string, PlainData>,
   key: string,
-  retain: (value: PlainData) => boolean
+  retain: (value: PlainData) => boolean,
+  onArrayPruned?: SnapshotArrayPrunedObserver
 ): void {
-  section[key] = snapshotArray(section, key).filter(retain);
+  const current = snapshotArray(section, key);
+  if (!onArrayPruned) {
+    section[key] = current.filter(retain);
+    return;
+  }
+  const kept: PlainData[] = [];
+  let removed: PlainData[] | undefined;
+  for (let index = 0; index < current.length; index += 1) {
+    const entry = current[index]!;
+    if (retain(entry)) kept.push(entry);
+    else (removed ??= []).push(entry);
+  }
+  if (!removed) return;
+  section[key] = kept;
+  onArrayPruned(key, current.length, kept.length, removed);
 }
 
 function requireDecimal(value: unknown, label: string): string {

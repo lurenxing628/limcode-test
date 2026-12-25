@@ -17,6 +17,14 @@ import type { RuntimeDatabase } from '../../reliableKernel/runtimeDatabase';
 
 const HISTORY_PREVIEW_SUMMARY_LIMIT = 256;
 const HISTORY_PREVIEW_SUMMARY_CHARACTERS = 4096;
+const HISTORY_PREVIEW_OBJECT_LIMIT = 512;
+const HISTORY_TITLE_TEXT_MAX_CHARACTERS = 256;
+const PLAIN_TEXT_PREVIEW_CHUNK_BYTES = 4096;
+
+export interface ConversationHistoryPresentation {
+  preview?: string;
+  titleContent?: MessageContent;
+}
 
 interface HistoryPreviewSummary {
   visibleText: string;
@@ -40,16 +48,48 @@ interface HistoryPartPreview {
 /** Sidebar-only summaries of immutable items and their existing block prefixes. */
 export class ConversationHistoryContentReader {
   private readonly messageContents: LogicalMessageContentReader;
+  private readonly contentStore: Pick<ContentAddressedStore, 'read' | 'readMany' | 'readChunk'>;
+  private readonly objectPresentations = new Map<string, ConversationHistoryPresentation>();
+  private readonly objectPresentationFlights = new Map<string, Promise<ConversationHistoryPresentation>>();
   private readonly blockPreviews = new Map<string, HistoryPreviewSummary>();
   private readonly itemPreviews = new Map<string, HistoryPartPreview[]>();
 
   public constructor(private readonly database: Pick<RuntimeDatabase, 'snapshot'>,
     contentStore: Pick<ContentAddressedStore, 'read' | 'readMany' | 'readChunk'>) {
+    this.contentStore = contentStore;
     this.messageContents = new LogicalMessageContentReader(database, contentStore);
   }
 
-  public async read(metadata: ContentObjectMetadata): Promise<{ preview?: string; titleContent?: MessageContent }> {
+  public clear(): void {
+    this.objectPresentations.clear();
+    this.objectPresentationFlights.clear();
+    this.blockPreviews.clear();
+    this.itemPreviews.clear();
+  }
+
+  public async read(metadata: ContentObjectMetadata): Promise<ConversationHistoryPresentation> {
+    const cacheKey = objectPreviewCacheKey(metadata);
+    const cached = this.cached(this.objectPresentations, cacheKey);
+    if (cached !== undefined) return cached;
+    const inflight = this.objectPresentationFlights.get(cacheKey);
+    if (inflight) return inflight;
+    const task = this.readUncached(metadata).then((presentation) => {
+      const compact = compactConversationHistoryPresentation(presentation);
+      this.rememberObjectPresentation(cacheKey, compact);
+      return compact;
+    }).finally(() => {
+      if (this.objectPresentationFlights.get(cacheKey) === task) {
+        this.objectPresentationFlights.delete(cacheKey);
+      }
+    });
+    this.objectPresentationFlights.set(cacheKey, task);
+    return task;
+  }
+
+  private async readUncached(metadata: ContentObjectMetadata): Promise<ConversationHistoryPresentation> {
     if (metadata.content_type !== NATIVE_MESSAGE_COMPOSITION_CONTENT_TYPE) {
+      const prefixPresentation = await this.tryReadPlainTextPrefixPresentation(metadata);
+      if (prefixPresentation) return prefixPresentation;
       return conversationHistoryPresentationFromBytes(await this.messageContents.read(metadata), metadata.content_type);
     }
     const root = await this.messageContents.readComposition(metadata);
@@ -98,10 +138,40 @@ export class ConversationHistoryContentReader {
     return { preview: renderHistoryPreview(summary) };
   }
 
+  private async tryReadPlainTextPrefixPresentation(
+    metadata: ContentObjectMetadata
+  ): Promise<ConversationHistoryPresentation | undefined> {
+    if (!metadata.content_type.toLowerCase().startsWith('text/plain')) return undefined;
+    if (typeof this.contentStore.readChunk !== 'function') return undefined;
+    const byteLength = integer(metadata.byte_length);
+    if (byteLength <= BigInt(PLAIN_TEXT_PREVIEW_CHUNK_BYTES)) return undefined;
+    const { chunk, hasMore } = await this.contentStore.readChunk(metadata, 0, PLAIN_TEXT_PREVIEW_CHUNK_BYTES);
+    const safeChunk = hasMore ? trimIncompleteUtf8Tail(chunk) : chunk;
+    const source = safeChunk.toString('utf8');
+    if (!hasMore) {
+      const titleContent: MessageContent = { role: 'user', parts: source ? [{ text: source }] : [] };
+      return { preview: conversationHistoryPreview(titleContent), titleContent };
+    }
+    const normalized = previewTextPrefix(source);
+    if (normalized.length <= 180) return undefined;
+    return {
+      preview: renderPreviewPrefix(normalized),
+      titleContent: { role: 'user', parts: [{ text: normalized }] }
+    };
+  }
+
   private cached<T>(cache: Map<string, T>, id: string): T | undefined {
     const value = cache.get(id);
     if (value !== undefined) { cache.delete(id); cache.set(id, value); }
     return value;
+  }
+
+  private rememberObjectPresentation(id: string, value: ConversationHistoryPresentation): void {
+    this.objectPresentations.delete(id);
+    this.objectPresentations.set(id, value);
+    if (this.objectPresentations.size > HISTORY_PREVIEW_OBJECT_LIMIT) {
+      this.objectPresentations.delete(this.objectPresentations.keys().next().value!);
+    }
   }
 
   private remember<T>(cache: Map<string, T>, id: string, value: T, characters: number): void {
@@ -111,6 +181,72 @@ export class ConversationHistoryContentReader {
     cache.delete(id); cache.set(id, value);
     if (cache.size > HISTORY_PREVIEW_SUMMARY_LIMIT) cache.delete(cache.keys().next().value!);
   }
+}
+
+function objectPreviewCacheKey(metadata: ContentObjectMetadata): string {
+  return `${metadata.id}\0${metadata.content_type}\0${metadata.sha256}\0${String(metadata.byte_length)}`;
+}
+
+function compactConversationHistoryPresentation(
+  presentation: ConversationHistoryPresentation
+): ConversationHistoryPresentation {
+  const compactTitle = presentation.titleContent ? compactHistoryTitleContent(presentation.titleContent) : undefined;
+  return {
+    ...(presentation.preview !== undefined ? { preview: presentation.preview } : {}),
+    ...(compactTitle ? { titleContent: compactTitle } : {})
+  };
+}
+
+/** Keeps only the single bounded part needed by displayConversationTitle so multi-MB bodies are never pinned. */
+function compactHistoryTitleContent(content: MessageContent): MessageContent {
+  for (const part of content.parts) {
+    if (isTextPart(part) && part.thought !== true && part.text.trim()) {
+      const normalized = part.text.trim().replace(/\s+/g, ' ').slice(0, HISTORY_TITLE_TEXT_MAX_CHARACTERS);
+      return { role: content.role, parts: [{ text: normalized }] };
+    }
+    if (isFunctionCallPart(part)) {
+      return {
+        role: content.role,
+        parts: [{ functionCall: { name: part.functionCall.name.slice(0, HISTORY_TITLE_TEXT_MAX_CHARACTERS), args: {} } }]
+      };
+    }
+    if (isFunctionResponsePart(part)) {
+      return {
+        role: content.role,
+        parts: [{ functionResponse: { name: part.functionResponse.name.slice(0, HISTORY_TITLE_TEXT_MAX_CHARACTERS), response: {} } }]
+      };
+    }
+    if (isFileDataPart(part)) {
+      return {
+        role: content.role,
+        parts: [{ fileData: { uri: part.fileData.uri.slice(0, HISTORY_TITLE_TEXT_MAX_CHARACTERS), mimeType: part.fileData.mimeType } }]
+      };
+    }
+    if (isInlineDataPart(part)) {
+      return {
+        role: content.role,
+        parts: [{ inlineData: { mimeType: part.inlineData.mimeType.slice(0, HISTORY_TITLE_TEXT_MAX_CHARACTERS), data: '' } }]
+      };
+    }
+  }
+  return { role: content.role, parts: [] };
+}
+
+function trimIncompleteUtf8Tail(bytes: Buffer): Buffer {
+  if (bytes.byteLength === 0) return bytes;
+  let leadingIndex = bytes.byteLength - 1;
+  while (leadingIndex >= 0 && (bytes[leadingIndex]! & 0xc0) === 0x80) leadingIndex -= 1;
+  if (leadingIndex < 0) return bytes.subarray(0, 0);
+  const leading = bytes[leadingIndex]!;
+  const expectedLength = leading >= 0xc2 && leading <= 0xdf
+    ? 2
+    : leading >= 0xe0 && leading <= 0xef
+      ? 3
+      : leading >= 0xf0 && leading <= 0xf4
+        ? 4
+        : 1;
+  const available = bytes.byteLength - leadingIndex;
+  return expectedLength > available ? bytes.subarray(0, leadingIndex) : bytes;
 }
 
 export const CHILD_HISTORY_STATUS = {

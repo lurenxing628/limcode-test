@@ -90,6 +90,7 @@ import {
 const HISTORY_CACHE_LIMIT = 512;
 const HISTORY_CONTENT_READ_CONCURRENCY = 4;
 const DEFAULT_HISTORY_PAGE_SIZE = 50;
+const HISTORY_EXACT_OFFSET_ROWS = 10_000;
 const INTERACTION_ATTENTION_REFRESH_DELAY_MS = 25;
 /** Workspace-scoped memory of the folder the last active text editor was in; read when no editor has focus. */
 const LAST_ACTIVE_PROJECT_FOLDER_URI_KEY = 'limcode.lastActiveProjectFolderUri';
@@ -121,11 +122,20 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   private readonly historyPreviewByRevisionId = new Map<string, string>();
   private readonly historyTitleByRevisionId = new Map<string, string>();
   private historyContentReader: ConversationHistoryContentReader | undefined;
+  private historyPageInFlight: Map<string, { generation: number; promise: Promise<ConversationHistoryPageRecord> }> | undefined;
+  private historyMutationGeneration = 0;
+  private freshAllHistoryPage: {
+    dataSetKey: string;
+    generation: number;
+    externalDataVersion: string;
+    page: ConversationHistoryPageRecord;
+  } | undefined;
   private historyRefresh: Promise<void> | undefined;
   private historyRefreshPending: {
     promise: Promise<void>;
     resolve(): void;
     reject(error: unknown): void;
+    notifyListeners: boolean;
   } | undefined;
   private historyRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   private interactionAttentionRefresh: Promise<void> | undefined;
@@ -180,7 +190,10 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     });
     this.externalHistoryWatcher = new ExternalDataVersionWatcher(
       () => product.application.database.externalDataVersion(),
-      () => this.refreshConversationHistory(),
+      () => {
+        this.invalidateHistoryPageDedup();
+        return this.refreshConversationHistory({ notifyListeners: true });
+      },
       {
         ...(typeof product.application.database.subscribeExternalDataVersion === 'function'
           ? { subscribe: (listener, options) => product.application.database.subscribeExternalDataVersion(listener, options) }
@@ -287,7 +300,10 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
             authority, runtimePlacement, holdForRelocatedWork,
             onConfigurationChanged: async () => {
               await facade?.commandRouter.refreshConfiguration();
-              if (facade && !facade.disposed) facade.historyEmitter?.fire();
+              if (facade && !facade.disposed) {
+                facade.invalidateHistoryPageDedup();
+                facade.historyEmitter?.fire();
+              }
             }
           });
           // From its Host liveness on, other windows' maintenance sees this window as opening (busy)
@@ -314,7 +330,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       // discovered by the watcher instead of being lost between initialization and polling.
       await this.externalHistoryWatcher.start();
       if (this.disposed) return;
-      await this.refreshConversationHistory();
+      await this.refreshConversationHistory({ notifyListeners: false });
       if (this.disposed) return;
       await this.refreshInteractionAttention();
       if (this.disposed) return;
@@ -928,7 +944,10 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       this.activeEditorSubscription?.dispose();
       this.activeEditorSubscription = undefined;
       this.externalHistoryWatcher.cancel();
+      this.historyContentReader?.clear();
       this.historyContentReader = undefined;
+      this.historyPageInFlight?.clear();
+      this.freshAllHistoryPage = undefined;
       this.conversationTitleById?.clear();
       this.historyPreviewByRevisionId.clear();
       this.historyTitleByRevisionId.clear();
@@ -959,8 +978,15 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     return attempt;
   }
 
+  private invalidateHistoryPageDedup(): void {
+    this.historyMutationGeneration = (this.historyMutationGeneration ?? 0) + 1;
+    this.historyPageInFlight?.clear();
+    this.freshAllHistoryPage = undefined;
+  }
+
   private onRuntimeCommit(commit: RuntimeCommitResult): void {
     if (this.disposed) return;
+    this.invalidateHistoryPageDedup();
     if (!commit.observedExternal && commit.changes.some(change => change.domain === 'TurnTermination')) {
       void completedMainTasks(this.product.application.database, commit).then(completed => {
         if (this.disposed || this.productClosing) return;
@@ -1152,8 +1178,9 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     this.interactionAttentionNotifier.synchronize(pending);
   }
 
-  private refreshConversationHistory(): Promise<void> {
+  private refreshConversationHistory(options: { notifyListeners?: boolean } = {}): Promise<void> {
     if (this.disposed) return Promise.resolve();
+    const notifyListeners = options.notifyListeners ?? true;
     if (this.historyRefresh) {
       // A commit may arrive while CAS-backed previews are still being read. Remember that edge so
       // the exact delivery/handled state cannot remain stuck at the older snapshot indefinitely.
@@ -1165,23 +1192,27 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
           resolve = onResolve;
           reject = onReject;
         });
-        this.historyRefreshPending = { promise, resolve, reject };
+        this.historyRefreshPending = { promise, resolve, reject, notifyListeners };
+      } else if (notifyListeners) {
+        this.historyRefreshPending.notifyListeners = true;
       }
       return this.historyRefreshPending.promise;
     }
-    this.historyRefresh = this.readConversationHistory().finally(() => {
+    this.historyRefresh = this.readConversationHistory(notifyListeners).finally(() => {
       this.historyRefresh = undefined;
       const pending = this.historyRefreshPending;
       this.historyRefreshPending = undefined;
       if (!pending) return;
       if (this.disposed) pending.resolve();
       // Start the trailing read before releasing this pass, while allowing its caller to finish.
-      else void this.refreshConversationHistory().then(pending.resolve, pending.reject);
+      else void this.refreshConversationHistory({ notifyListeners: pending.notifyListeners }).then(pending.resolve, pending.reject);
     });
     return this.historyRefresh;
   }
 
-  private async readConversationHistory(): Promise<void> {
+  private async readConversationHistory(notifyListeners = true): Promise<void> {
+    const generationAtStart = this.historyMutationGeneration ?? 0;
+    const externalVersionAtStart = this.product.application.database.lastObservedExternalDataVersion?.();
     const page = await this.queryConversationHistoryPage({ kind: 'all' }, undefined, DEFAULT_HISTORY_PAGE_SIZE);
     if (this.disposed) return;
     this.historyEntries = page.entries;
@@ -1190,7 +1221,22 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     for (const entry of page.entries) {
       cache.set(entry.id, entry.title);
     }
-    this.historyEmitter?.fire();
+    if (notifyListeners) {
+      if (
+        this.unsubscribeCommit
+        && externalVersionAtStart !== undefined
+        && (this.historyMutationGeneration ?? 0) === generationAtStart
+        && this.product.application.database.lastObservedExternalDataVersion?.() === externalVersionAtStart
+      ) {
+        this.freshAllHistoryPage = {
+          dataSetKey: historyCursorDataSetKey(this.product.application.database.binding),
+          generation: generationAtStart,
+          externalDataVersion: externalVersionAtStart,
+          page: cloneConversationHistoryPage(page)
+        };
+      }
+      this.historyEmitter?.fire();
+    }
   }
 
   private async queryConversationHistoryPage(
@@ -1201,6 +1247,46 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     const scopeKey = conversationHistoryScopeKey(scope);
     const dataSetKey = historyCursorDataSetKey(this.product.application.database.binding);
     const position = decodeHistoryPageCursor(cursor, scopeKey, limit, dataSetKey);
+    const generation = this.historyMutationGeneration ?? 0;
+    if (
+      scope.kind === 'all'
+      && position.pageIndex === 0
+      && limit === DEFAULT_HISTORY_PAGE_SIZE
+      && this.freshAllHistoryPage
+    ) {
+      const fresh = this.freshAllHistoryPage;
+      const currentExternalVersion = this.product.application.database.lastObservedExternalDataVersion?.();
+      this.freshAllHistoryPage = undefined;
+      if (
+        fresh.dataSetKey === dataSetKey
+        && fresh.generation === generation
+        && currentExternalVersion !== undefined
+        && fresh.externalDataVersion === currentExternalVersion
+      ) {
+        return cloneConversationHistoryPage(fresh.page);
+      }
+    }
+    const flightKey = historyPageFlightKey(dataSetKey, scopeKey, limit, position);
+    const inFlight = (this.historyPageInFlight ??= new Map());
+    const existing = inFlight.get(flightKey);
+    if (existing && existing.generation === generation) {
+      return existing.promise.then(cloneConversationHistoryPage);
+    }
+    const promise = this.executeConversationHistoryPageQuery(scope, scopeKey, dataSetKey, limit, position)
+      .finally(() => {
+        if (inFlight.get(flightKey)?.promise === promise) inFlight.delete(flightKey);
+      });
+    inFlight.set(flightKey, { generation, promise });
+    return promise.then(cloneConversationHistoryPage);
+  }
+
+  private async executeConversationHistoryPageQuery(
+    scope: ConversationHistoryScope,
+    scopeKey: string,
+    dataSetKey: string,
+    limit: number,
+    position: HistoryPagePosition
+  ): Promise<ConversationHistoryPageRecord> {
     // One bounded read: the worker positions the page by number against current facts and clamps
     // a page emptied by deletions to the current last page.
     const projection = await this.product.application.database.conversationHistoryProjection({
@@ -1578,6 +1664,28 @@ function normalizePageSize(value: number | undefined): number {
 
 function conversationHistoryScopeKey(scope: ConversationHistoryScope): string {
   return scope.kind === 'project' ? `project:${scope.folderUri}` : scope.kind;
+}
+
+function historyPageFlightKey(
+  dataSetKey: string,
+  scopeKey: string,
+  limit: number,
+  position: HistoryPagePosition
+): string {
+  if (position.pageIndex * limit <= HISTORY_EXACT_OFFSET_ROWS || !position.boundary) {
+    return `${dataSetKey}\0${scopeKey}\0${limit}\0${position.pageIndex}`;
+  }
+  const { kind, updatedAt, id } = position.boundary;
+  return `${dataSetKey}\0${scopeKey}\0${limit}\0${position.pageIndex}\0${kind}\0${updatedAt}\0${id}`;
+}
+
+function cloneConversationHistoryPage(page: ConversationHistoryPageRecord): ConversationHistoryPageRecord {
+  return {
+    scope: page.scope.kind === 'project' ? { ...page.scope } : page.scope,
+    entries: page.entries.map((entry) => ({ ...entry })),
+    originLinks: page.originLinks.map((link) => ({ ...link })),
+    pageInfo: { ...page.pageInfo }
+  };
 }
 
 interface HistoryPagePosition {
