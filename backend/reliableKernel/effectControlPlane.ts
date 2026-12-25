@@ -1937,10 +1937,10 @@ export class EffectControlPlane {
       DOMAIN_REPOSITORIES.domain('MessageRevision').get(ids.messageRevisionId),
       DOMAIN_REPOSITORIES.domain('Operation').list({ where: { tool_call_id: toolCallId }, limit: operationFastLimit }),
       DOMAIN_REPOSITORIES.domain('FileChangeSet').list({ where: { tool_call_id: toolCallId }, limit: 1 }),
+      DOMAIN_REPOSITORIES.domain('ToolCall').get(toolCallId),
+      DOMAIN_REPOSITORIES.domain('ToolExecution').list({ where: { tool_call_id: toolCallId }, limit: 2 }),
       ...(fence
         ? [
-            DOMAIN_REPOSITORIES.domain('ToolCall').get(toolCallId),
-            DOMAIN_REPOSITORIES.domain('ToolExecution').list({ where: { tool_call_id: toolCallId }, limit: 2 }),
             DOMAIN_REPOSITORIES.domain('Turn').get(fence.turnId),
             DOMAIN_REPOSITORIES.domain('ExecutionLease').get(fence.id),
             DOMAIN_REPOSITORIES.domain('Conversation').get(fence.conversationId)
@@ -1967,12 +1967,10 @@ export class EffectControlPlane {
       );
     }
 
+    const preflightToolCall = requireSnapshotRow(preflight.snapshot[6], 'ToolCall', toolCallId);
+    const preflightExecutions = requireSnapshotRows(preflight.snapshot[7], 'ToolExecution');
     let facts: ToolFacts;
-    const fencedToolCall = fence && preflight.snapshot[6] && !Array.isArray(preflight.snapshot[6])
-      ? preflight.snapshot[6]
-      : null;
-    if (fence && fencedToolCall && fencedToolCall.turn_id === fence.turnId) {
-      const fencedExecutions = requireSnapshotRows(preflight.snapshot[7], 'ToolExecution');
+    if (fence && preflightToolCall.turn_id === fence.turnId) {
       const fencedTurn = requireSnapshotRow(preflight.snapshot[8], 'Turn', fence.turnId);
       const fencedLease = preflight.snapshot[9] && !Array.isArray(preflight.snapshot[9])
         ? [preflight.snapshot[9]]
@@ -1980,15 +1978,29 @@ export class EffectControlPlane {
       const fencedConversation = requireSnapshotRow(preflight.snapshot[10], 'Conversation', fence.conversationId);
       facts = this.validateToolFactsRows(
         toolCallId,
-        fencedToolCall,
-        fencedExecutions,
+        preflightToolCall,
+        preflightExecutions,
         fencedTurn,
         fencedLease,
         fencedConversation,
         true
       );
     } else {
-      facts = await this.requireToolFacts(toolCallId, true);
+      const turnId = requireId(preflightToolCall.turn_id, 'ToolCall.turn_id');
+      const compound = await this.database.toolFactsSnapshot(toolCallId);
+      const turn = requireSnapshotRow(compound.snapshot.turn, 'Turn', turnId);
+      const leases = requireSnapshotRows(compound.snapshot.leases, 'ExecutionLease');
+      const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
+      const conversation = requireSnapshotRow(compound.snapshot.conversation, 'Conversation', conversationId);
+      facts = this.validateToolFactsRows(
+        toolCallId,
+        preflightToolCall,
+        preflightExecutions,
+        turn,
+        leases,
+        conversation,
+        true
+      );
     }
     const existingTerminal = this.terminalResultFromSnapshot(
       toolCallId,
@@ -2084,6 +2096,7 @@ export class EffectControlPlane {
       ];
     }
 
+    let recoveredOperation: DomainRow | undefined;
     let committed: CommandCommit;
     try {
       committed = await this.commitSource({
@@ -2112,6 +2125,7 @@ export class EffectControlPlane {
         || !isTerminalOperationStatus(latestOperations[0].status)
         || latestArtifacts.length !== 1
       ) throw error;
+      recoveredOperation = latestOperations[0];
       committed = await this.commitSource({
         source,
         receiptId,
@@ -2129,11 +2143,13 @@ export class EffectControlPlane {
       : finalized.find((entry) => entry.toolCallId === toolCallId)
         ?? await this.readTerminalResult(toolCallId, committed.deduplicated, committed.receipt.id as string);
     const persistedStatus = terminal?.status
-      ?? (!committed.deduplicated && operations.length === 0
-        ? settledStatus
-        : operations.length === 1 && isTerminalOperationStatus(operations[0].status)
-          ? requireToolOutcome(operations[0].status)
-          : await this.persistedToolOperationStatus(toolCallId, settledStatus));
+      ?? (recoveredOperation
+        ? requireToolOutcome(recoveredOperation.status)
+        : !committed.deduplicated && operations.length === 0
+          ? settledStatus
+          : operations.length === 1 && isTerminalOperationStatus(operations[0].status)
+            ? requireToolOutcome(operations[0].status)
+            : await this.persistedToolOperationStatus(toolCallId, settledStatus));
     return this.settlementResult(
       committed.receipt.id as string,
       toolCallId,
