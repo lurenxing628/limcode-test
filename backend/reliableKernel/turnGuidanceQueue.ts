@@ -111,21 +111,23 @@ export class TurnGuidanceQueueOperations {
     this.requireExpectedGuidanceRevision(current, expectedRevisionSeq);
     const messageBytes = await this.messageContents.read(current.messageContent);
     const contentType = logicalMessageContentType(current.messageContent.content_type);
-    const editedMessage = await this.deps.contentStore.prepare(
-      this.deps.database,
+    const editedMessageIdentified = this.deps.contentStore.identify(
       editGuidanceMessageContent(messageBytes, contentType, text),
       contentType
     );
-    const now = this.timestamp();
-    const envelopeContent = await this.deps.contentStore.prepare(
-      this.deps.database,
+    const envelopeIdentified = this.deps.contentStore.identify(
       JSON.stringify(inputTurnIntentEnvelope({
-        messageContentObjectId: editedMessage.metadata.id,
+        messageContentObjectId: editedMessageIdentified.identity.id,
         position: current.position,
         hold: current.hold
       })),
       TURN_INTENT_ENVELOPE_CONTENT_TYPE
     );
+    const [editedMessage, envelopeContent] = await this.deps.contentStore.prepareIdentifiedBatch(
+      this.deps.database,
+      [editedMessageIdentified, envelopeIdentified]
+    );
+    const now = this.timestamp();
     const revisionId = commandEntityId(source, 'guidance', 'turn_intent_revision', commandScope);
     try {
       const commit = await this.deps.commitWithReceipt({
@@ -366,10 +368,9 @@ export class TurnGuidanceQueueOperations {
     for (const item of items) this.requireExpectedGuidanceRevision(byId.get(item.intentId)!, item.expectedRevisionSeq);
 
     const now = this.timestamp();
-    const prepared = await Promise.all(items.map(async (item, index) => {
+    const identifiedEnvelopes = items.map((item, index) => {
       const current = byId.get(item.intentId)!;
-      const envelopeContent = await this.deps.contentStore.prepare(
-        this.deps.database,
+      return this.deps.contentStore.identify(
         JSON.stringify(inputTurnIntentEnvelope({
           messageContentObjectId: current.messageContent.id,
           position: reorderedGuidancePosition(index),
@@ -377,11 +378,15 @@ export class TurnGuidanceQueueOperations {
         })),
         TURN_INTENT_ENVELOPE_CONTENT_TYPE
       );
-      return {
-        current,
-        envelopeContent,
-        revisionId: commandEntityId(source, 'guidance', 'turn_intent_revision', `${commandScope}:${item.intentId}`)
-      };
+    });
+    const preparedEnvelopes = await this.deps.contentStore.prepareIdentifiedBatch(
+      this.deps.database,
+      identifiedEnvelopes
+    );
+    const prepared = items.map((item, index) => ({
+      current: byId.get(item.intentId)!,
+      envelopeContent: preparedEnvelopes[index],
+      revisionId: commandEntityId(source, 'guidance', 'turn_intent_revision', `${commandScope}:${item.intentId}`)
     }));
     try {
       const commit = await this.deps.commitWithReceipt({

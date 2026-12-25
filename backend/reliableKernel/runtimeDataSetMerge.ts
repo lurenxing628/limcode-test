@@ -3776,6 +3776,7 @@ async function transferCas(
       const rows = page.all(after) as Array<{ position: bigint; id: string; storage_key: string; sha256: string; byte_length: bigint }>;
       if (rows.length === 0) break;
       after = rows[rows.length - 1].position;
+      const chunk: Array<{ rowId: string; object: ReturnType<typeof requireCasObjectIdentity> }> = [];
       for (const row of rows) {
         options.signal?.throwIfAborted();
         if (options.exclusions && !options.exclusions.requiredContent(row.id)) continue;
@@ -3790,19 +3791,36 @@ async function transferCas(
         }
         if (known !== undefined) continue;
         lengths.add(row.storage_key, row.byte_length);
-        let kind;
-        try { kind = await transfer.transfer(object); }
-        catch (error) {
-          if (!options.verifyOnly || !options.exclusions || !(error instanceof CasTransferError)
-            || error.outcome.code !== 'runtime-data-set-merge-source-cas-invalid') throw error;
-          options.exclusions.excludeContent(row.id, error.outcome.code);
-          continue;
-        }
-        if (kind === 'reused') result.reusedCasObjects += 1;
-        else if (kind === 'copied') result.copiedCasObjects += 1;
-        else if (kind === 'linked') result.linkedCasObjects += 1;
+        chunk.push({ rowId: row.id, object });
       }
       lengths.flush();
+      if (chunk.length > 0) {
+        try {
+          const kinds = await transfer.transferBatch(chunk.map((item) => item.object));
+          for (const kind of kinds) {
+            if (kind === 'reused') result.reusedCasObjects += 1;
+            else if (kind === 'copied') result.copiedCasObjects += 1;
+            else if (kind === 'linked') result.linkedCasObjects += 1;
+          }
+        } catch (error) {
+          if (!options.verifyOnly || !options.exclusions || !(error instanceof CasTransferError)
+            || error.outcome.code !== 'runtime-data-set-merge-source-cas-invalid') throw error;
+          // In verifyOnly + exclusions mode, isolate individual invalid source rows without aborting intact siblings.
+          for (const item of chunk) {
+            options.signal?.throwIfAborted();
+            try {
+              const kind = await transfer.transfer(item.object);
+              if (kind === 'reused') result.reusedCasObjects += 1;
+              else if (kind === 'copied') result.copiedCasObjects += 1;
+              else if (kind === 'linked') result.linkedCasObjects += 1;
+            } catch (itemError) {
+              if (!(itemError instanceof CasTransferError)
+                || itemError.outcome.code !== 'runtime-data-set-merge-source-cas-invalid') throw itemError;
+              options.exclusions.excludeContent(item.rowId, itemError.outcome.code);
+            }
+          }
+        }
+      }
       await new Promise((resolve) => setImmediate(resolve));
     }
     lengths.flush();

@@ -1,4 +1,4 @@
-import type { ContentAddressedStore, ContentObjectMetadata, PreparedContentObject } from './contentAddressedStore';
+import type { ContentAddressedStore, ContentObjectMetadata, IdentifiedContent, PreparedContentObject } from './contentAddressedStore';
 import { preparedContentObjectSteps } from './contentObjectTransaction';
 import { CURRENT_MODEL_HANDLE_IDENTITY_CONTRACT_REVISION, isPersistentContextHandle,
   normalizeModelHandleCatalog, prepareModelHandleCatalog, prepareModelHandleCatalogOverlay,
@@ -60,7 +60,10 @@ interface StoredCatalogCache {
   idle: Map<string, { stored: StoredHandleCatalog; bytes: number }>;
   idleBytes: number;
   reads: Map<string, Promise<StoredHandleCatalog>>;
+  /** ContentObject IDs proven committed in SQLite for this open RuntimeDatabase lifetime. */
+  registered: Set<string>;
 }
+const REGISTERED_CATALOG_ID_LIMIT = 4_096;
 const storedCatalogs = new WeakMap<RuntimeDatabase, WeakMap<ContentAddressedStore, StoredCatalogCache>>();
 
 function cacheFor(database: RuntimeDatabase, store: ContentAddressedStore): StoredCatalogCache {
@@ -68,10 +71,46 @@ function cacheFor(database: RuntimeDatabase, store: ContentAddressedStore): Stor
   if (!stores) { stores = new WeakMap(); storedCatalogs.set(database, stores); }
   let cache = stores.get(store);
   if (!cache) {
-    cache = { origins: new WeakMap(), active: new Map(), idle: new Map(), idleBytes: 0, reads: new Map() };
+    const created: StoredCatalogCache = {
+      origins: new WeakMap(),
+      active: new Map(),
+      idle: new Map(),
+      idleBytes: 0,
+      reads: new Map(),
+      registered: new Set()
+    };
+    if (typeof database.onClose === 'function') {
+      database.onClose(() => {
+        created.registered.clear();
+        created.idle.clear();
+        created.idleBytes = 0;
+      });
+    }
+    cache = created;
     stores.set(store, cache);
   }
   return cache;
+}
+
+function markRegisteredCatalogId(database: RuntimeDatabase, store: ContentAddressedStore, contentObjectId: string): void {
+  const registered = cacheFor(database, store).registered;
+  if (registered.size >= REGISTERED_CATALOG_ID_LIMIT && !registered.has(contentObjectId)) {
+    const oldest = registered.values().next().value;
+    if (oldest !== undefined) registered.delete(oldest);
+  }
+  registered.add(contentObjectId);
+}
+
+function cachedRegisteredStoredHandleCatalog(
+  database: RuntimeDatabase,
+  store: ContentAddressedStore,
+  contentObjectId: string
+): StoredHandleCatalog | undefined {
+  const cache = cacheFor(database, store);
+  if (!cache.registered.has(contentObjectId)) return undefined;
+  const casAccess = (database as { casAccess?: { assertUsable?: () => void } }).casAccess;
+  if (typeof casAccess?.assertUsable === 'function') casAccess.assertUsable();
+  return cachedStoredHandleCatalog(database, store, contentObjectId);
 }
 
 function rememberIdle(cache: StoredCatalogCache, stored: StoredHandleCatalog): void {
@@ -140,7 +179,12 @@ export function rememberStoredHandleCatalog(database: RuntimeDatabase, store: Co
 
 export async function readNativePrivateHandleCatalog(database: RuntimeDatabase, store: ContentAddressedStore,
   contentObjectId: string): Promise<StoredHandleCatalog> {
-  const metadata = await metadataFor(database, contentObjectId);
+  const cached = cachedRegisteredStoredHandleCatalog(database, store, contentObjectId);
+  if (cached) {
+    if (cached.metadata.content_type !== NATIVE_PRIVATE_HANDLE_CATALOG_CONTENT_TYPE) throw invalid('Native frozen catalog reference has an incorrect content type.');
+    return cached;
+  }
+  const metadata = await metadataFor(database, store, contentObjectId);
   if (metadata.content_type !== NATIVE_PRIVATE_HANDLE_CATALOG_CONTENT_TYPE) throw invalid('Native frozen catalog reference has an incorrect content type.');
   return readStoredHandleCatalog(database, store, metadata);
 }
@@ -223,10 +267,21 @@ export function contextHandleCatalogReferences(contentType: string, value: unkno
   return undefined;
 }
 
-async function metadataFor(database: RuntimeDatabase, contentObjectId: string): Promise<ContentObjectMetadata> {
+async function metadataFor(database: RuntimeDatabase, store: ContentAddressedStore, contentObjectId: string): Promise<ContentObjectMetadata> {
   const row = (await database.snapshot([DOMAIN_REPOSITORIES.domain('ContentObject').get(contentObjectId)])).snapshot[0];
   if (!row || Array.isArray(row)) throw invalid(`Catalog CAS object ${contentObjectId} is not registered.`);
+  markRegisteredCatalogId(database, store, contentObjectId);
   return row as unknown as ContentObjectMetadata;
+}
+
+async function metadataBatchOptional(database: RuntimeDatabase, store: ContentAddressedStore, contentObjectIds: readonly string[]): Promise<Array<ContentObjectMetadata | undefined>> {
+  const repository = DOMAIN_REPOSITORIES.domain('ContentObject');
+  const { snapshot } = await database.snapshot(contentObjectIds.map(id => repository.get(id)));
+  return snapshot.map((row, index) => {
+    if (!row || Array.isArray(row)) return undefined;
+    markRegisteredCatalogId(database, store, contentObjectIds[index]);
+    return row as unknown as ContentObjectMetadata;
+  });
 }
 
 /** Cold materialization follows only the chosen immutable chain and builds one final index. */
@@ -259,15 +314,36 @@ async function materializeStoredHandleCatalog(database: RuntimeDatabase, store: 
   const root = metadata.content_type === CONTEXT_HANDLE_CATALOG_CONTENT_TYPE ? parseContextHandleCatalogRoot(value)
     : metadata.content_type === NATIVE_PRIVATE_HANDLE_CATALOG_CONTENT_TYPE ? parseNativePrivateHandleCatalogRoot(value) : undefined;
   if (!root) throw invalid('Stored catalog has an unsupported content type.');
-  const base = root.kind === 'native-private-handle-catalog' && root.baseContentObjectId
-    ? await readStoredHandleCatalog(database, store, await metadataFor(database, root.baseContentObjectId), controls) : undefined;
+  const baseId = root.kind === 'native-private-handle-catalog' ? root.baseContentObjectId : null;
+  let base: StoredHandleCatalog | undefined = baseId ? cachedRegisteredStoredHandleCatalog(database, store, baseId) : undefined;
+  let prefetchedTailMetadata: ContentObjectMetadata | undefined;
+  let hasPrefetchedTail = false;
+  if (baseId && !base) {
+    if (root.tailBlockContentObjectId) {
+      const [baseMetadata, tailMetadata] = await metadataBatchOptional(database, store, [baseId, root.tailBlockContentObjectId]);
+      if (!baseMetadata) throw invalid(`Catalog CAS object ${baseId} is not registered.`);
+      prefetchedTailMetadata = tailMetadata;
+      hasPrefetchedTail = true;
+      base = await readStoredHandleCatalog(database, store, baseMetadata, controls);
+    } else {
+      base = await readStoredHandleCatalog(database, store, await metadataFor(database, store, baseId), controls);
+    }
+  }
   if (base?.root?.kind === 'native-private-handle-catalog') throw invalid('Private catalogs require a persistent Context base.');
   let storedByteLength = metadata.byte_length + (base?.storedByteLength ?? 0n);
   const blocks: ContextHandleCatalogBlock[] = [];
   let tail: StoredHandleCatalog['tail'];
   for (let id = root.tailBlockContentObjectId; id !== null;) {
     if (controls.signal?.aborted) throw controls.signal.reason;
-    const blockMetadata = await metadataFor(database, id);
+    let blockMetadata: ContentObjectMetadata;
+    if (hasPrefetchedTail) {
+      hasPrefetchedTail = false;
+      if (!prefetchedTailMetadata) throw invalid(`Catalog CAS object ${id} is not registered.`);
+      blockMetadata = prefetchedTailMetadata;
+      prefetchedTailMetadata = undefined;
+    } else {
+      blockMetadata = await metadataFor(database, store, id);
+    }
     if (blockMetadata.content_type !== CONTEXT_HANDLE_CATALOG_BLOCK_CONTENT_TYPE) throw invalid('Catalog tail references an incorrectly typed block.');
     const block = parseContextHandleCatalogBlock(JSON.parse((await store.read(blockMetadata)).toString('utf8')));
     tail ??= { metadata: blockMetadata, block };
@@ -354,22 +430,38 @@ export async function prepareStoredHandleCatalog(input: {
   const baseContentObjectId = input.kind === 'native-private'
     ? origin?.root?.kind === 'native-private-handle-catalog' ? origin.root.baseContentObjectId : origin?.metadata.id ?? null : null;
   const operations = input.operations ?? contextHandleCatalogOperations(matchingKind || input.kind === 'native-private' ? origin?.catalog : undefined, catalog);
+  const canBatch = typeof contentStore.identify === 'function' && typeof contentStore.prepareIdentifiedBatch === 'function';
   let tail = matchingKind ? origin?.tail : undefined;
+  let tailBlock = tail?.block;
+  let tailMetadataByteLength = tail?.metadata.byte_length ?? 0n;
   let tailBlockContentObjectId = matchingKind ? origin!.root!.tailBlockContentObjectId : null;
   let blockBytes = matchingKind ? origin!.storedByteLength - origin!.metadata.byte_length
     : input.kind === 'native-private' ? origin?.storedByteLength ?? 0n : 0n;
-  const prepared: PreparedContentObject[] = [];
+  const identifiedBlocks: Array<{ identified: IdentifiedContent; block: ContextHandleCatalogBlock }> = [];
+  const sequentialPrepared: PreparedContentObject[] = [];
   for (let offset = 0; offset < operations.length;) {
-    const reuseTail = tail && tail.block.operations.length < CONTEXT_HANDLE_CATALOG_BLOCK_LIMIT;
-    const previousOperations = reuseTail ? tail!.block.operations : [];
+    const reuseTail = tailBlock && tailBlock.operations.length < CONTEXT_HANDLE_CATALOG_BLOCK_LIMIT;
+    const previousOperations = reuseTail ? tailBlock!.operations : [];
     const take = Math.min(CONTEXT_HANDLE_CATALOG_BLOCK_LIMIT - previousOperations.length, operations.length - offset);
     const block: ContextHandleCatalogBlock = { kind: 'context-handle-catalog-block',
-      previousBlockContentObjectId: reuseTail ? tail!.block.previousBlockContentObjectId : tailBlockContentObjectId,
+      previousBlockContentObjectId: reuseTail ? tailBlock!.previousBlockContentObjectId : tailBlockContentObjectId,
       operations: [...previousOperations, ...operations.slice(offset, offset + take)] };
-    const content = await contentStore.prepare(database, canonicalPlainJson(block), CONTEXT_HANDLE_CATALOG_BLOCK_CONTENT_TYPE);
-    prepared.push(content);
-    blockBytes += content.metadata.byte_length - (reuseTail ? tail!.metadata.byte_length : 0n);
-    tail = { metadata: content.metadata, block }; tailBlockContentObjectId = content.metadata.id;
+    if (canBatch) {
+      const identified = contentStore.identify(canonicalPlainJson(block), CONTEXT_HANDLE_CATALOG_BLOCK_CONTENT_TYPE);
+      identifiedBlocks.push({ identified, block });
+      blockBytes += identified.identity.byte_length - (reuseTail ? tailMetadataByteLength : 0n);
+      tailBlock = block;
+      tailMetadataByteLength = identified.identity.byte_length;
+      tailBlockContentObjectId = identified.identity.id;
+    } else {
+      const content = await contentStore.prepare(database, canonicalPlainJson(block), CONTEXT_HANDLE_CATALOG_BLOCK_CONTENT_TYPE);
+      sequentialPrepared.push(content);
+      blockBytes += content.metadata.byte_length - (reuseTail ? tailMetadataByteLength : 0n);
+      tail = { metadata: content.metadata, block };
+      tailBlock = block;
+      tailMetadataByteLength = content.metadata.byte_length;
+      tailBlockContentObjectId = content.metadata.id;
+    }
     offset += take;
   }
   const common = { conversationId: input.conversationId, tailBlockContentObjectId,
@@ -379,11 +471,29 @@ export async function prepareStoredHandleCatalog(input: {
     : { kind: 'native-private-handle-catalog', ...common, baseContentObjectId, identityContractRevision: catalog.identityContractRevision ?? null };
   if (!operations.length && matchingKind && origin!.conversationId === input.conversationId
     && sameFloor(origin!.root!.allocationHighWater, root.allocationHighWater)) return { stored: origin!, steps: [], contents: [] };
-  const content = await contentStore.prepare(database, canonicalPlainJson(root), input.kind === 'context'
-    ? CONTEXT_HANDLE_CATALOG_CONTENT_TYPE : NATIVE_PRIVATE_HANDLE_CATALOG_CONTENT_TYPE);
-  prepared.push(content);
+  const rootContentType = input.kind === 'context'
+    ? CONTEXT_HANDLE_CATALOG_CONTENT_TYPE : NATIVE_PRIVATE_HANDLE_CATALOG_CONTENT_TYPE;
+  let prepared: PreparedContentObject[];
+  let content: PreparedContentObject;
+  let finalTail: StoredHandleCatalog['tail'];
+  if (canBatch) {
+    const rootIdentified = contentStore.identify(canonicalPlainJson(root), rootContentType);
+    prepared = await contentStore.prepareIdentifiedBatch(database, [
+      ...identifiedBlocks.map(entry => entry.identified),
+      rootIdentified
+    ]);
+    content = prepared[prepared.length - 1];
+    finalTail = identifiedBlocks.length > 0
+      ? { metadata: prepared[identifiedBlocks.length - 1].metadata, block: identifiedBlocks[identifiedBlocks.length - 1].block }
+      : tail;
+  } else {
+    content = await contentStore.prepare(database, canonicalPlainJson(root), rootContentType);
+    sequentialPrepared.push(content);
+    prepared = sequentialPrepared;
+    finalTail = tail;
+  }
   const stored = rememberStoredHandleCatalog(database, contentStore, { metadata: content.metadata,
-    conversationId: input.conversationId, catalog, root, persistentBase, tail,
+    conversationId: input.conversationId, catalog, root, persistentBase, tail: finalTail,
     storedByteLength: content.metadata.byte_length + blockBytes });
   return { stored, steps: preparedContentObjectSteps(prepared, 'context_handle_catalog'), contents: prepared };
 }

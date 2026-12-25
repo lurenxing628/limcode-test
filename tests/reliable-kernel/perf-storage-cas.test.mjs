@@ -10,6 +10,7 @@ import { compiled, kernel, kernelFile } from './fixtures/runtime-merge-fixture.m
 
 const require = createRequire(import.meta.url);
 const { LocalCasTransferSession } = kernelFile('runtimeCasTransfer.js');
+const { preparedContentObjectSteps } = kernelFile('contentObjectTransaction.js');
 const { writeFileAtomicDurable, writeFileAtomicDurableSync } = require(
   path.join(compiled, 'backend/capabilities/vscodeStorage/durableWrite.js')
 );
@@ -397,5 +398,278 @@ test('LocalCasTransferSession retains buffered packed objects when publishBatch 
   } finally {
     await sourceDb.close();
     await targetDb.close();
+  }
+});
+
+test('LocalCasTransferSession.transferBatch batches target+source packed reads and needsCopy skips duplicate target reads', async (t) => {
+  const sourceAuthority = new kernel.RootAuthority(() => path.join(directory, 'batch-xfer-src', 'runtime'));
+  const targetAuthority = new kernel.RootAuthority(() => path.join(directory, 'batch-xfer-dst', 'runtime'));
+  const sourceBinding = await kernel.initializeEmptyRuntimeRoot(sourceAuthority);
+  const targetBinding = await kernel.initializeEmptyRuntimeRoot(targetAuthority);
+  const sourceDb = await kernel.RuntimeDatabase.open(sourceAuthority);
+  const targetDb = await kernel.RuntimeDatabase.open(targetAuthority);
+  try {
+    const sourceStore = kernel.ContentAddressedStore.forDatabase(sourceAuthority, sourceDb);
+    const smallInputs = Array.from({ length: 16 }, (_, index) => ({
+      content: Buffer.from(`batch-xfer-small-${index}`),
+      contentType: 'application/x-perf-batch-xfer'
+    }));
+    const largeInputs = [
+      { content: Buffer.alloc(16 * 1024, 0x31), contentType: 'application/x-perf-batch-xfer-large' }
+    ];
+    const prepared = await sourceStore.prepareBatch(sourceDb, [...smallInputs, ...largeInputs]);
+    await sourceDb.transaction(prepared.map(entry => entry.insert).filter(Boolean));
+    const objects = prepared.map(entry => entry.metadata);
+
+    const targetReadSpy = t.mock.method(targetDb.casAccess.packed, 'readBytes');
+    const targetReadBatchSpy = t.mock.method(targetDb.casAccess.packed, 'readBytesBatch');
+    const sourceReadSpy = t.mock.method(sourceDb.casAccess.packed, 'readBytes');
+    const sourceReadBatchSpy = t.mock.method(sourceDb.casAccess.packed, 'readBytesBatch');
+    const publishSpy = t.mock.method(targetDb.casAccess.packed, 'publishBatch');
+
+    // Pass 1: transferBatch with duplicate small and duplicate large (>8192B) items in the same batch.
+    let linkCalls = 0;
+    const session = await LocalCasTransferSession.open(sourceBinding, targetBinding, {
+      verified: new Map(),
+      sourceAccess: sourceDb.casAccess,
+      targetAccess: targetDb.casAccess,
+      linkFile: async (from, to) => { linkCalls += 1; await fsp.link(from, to); }
+    });
+    try {
+      const outcomes = await session.transferBatch([objects[0], ...objects, objects[16]]);
+      assert.equal(outcomes[0], 'copied');
+      assert.equal(outcomes[1], 'reused', 'duplicate small digest in the same batch is reused');
+      for (let index = 2; index <= 16; index += 1) assert.equal(outcomes[index], 'copied');
+      assert.equal(outcomes[17], 'linked');
+      assert.equal(outcomes[18], 'reused', 'duplicate loose digest in the same batch is reused without a second link/copy');
+      assert.equal(linkCalls, 1, 'duplicate loose object must be linked only once');
+      await session.finish();
+    } finally {
+      await session.close();
+    }
+    assert.equal(targetReadSpy.mock.callCount(), 0);
+    assert.equal(sourceReadSpy.mock.callCount(), 0);
+    assert.equal(targetReadBatchSpy.mock.callCount(), 1, 'one batched target packed lookup');
+    assert.equal(sourceReadBatchSpy.mock.callCount(), 1, 'one batched source packed read');
+    assert.equal(publishSpy.mock.callCount(), 1, 'one batched packed publish');
+
+    // Pass 1b: needsCopyBatch + transferBatch with duplicate small digests skips target packed read on BOTH duplicates.
+    const target1bAuthority = new kernel.RootAuthority(() => path.join(directory, 'batch-xfer-dst1b', 'runtime'));
+    const target1bBinding = await kernel.initializeEmptyRuntimeRoot(target1bAuthority);
+    const target1bDb = await kernel.RuntimeDatabase.open(target1bAuthority);
+    try {
+      const t1bReadBatchSpy = t.mock.method(target1bDb.casAccess.packed, 'readBytesBatch');
+      const src1bReadBatchSpy = t.mock.method(sourceDb.casAccess.packed, 'readBytesBatch');
+      const session1b = await LocalCasTransferSession.open(sourceBinding, target1bBinding, {
+        verified: new Map(),
+        sourceAccess: sourceDb.casAccess,
+        targetAccess: target1bDb.casAccess
+      });
+      try {
+        assert.deepEqual(await session1b.needsCopyBatch([objects[0]]), [true]);
+        const dupOutcomes = await session1b.transferBatch([objects[0], objects[0]]);
+        assert.deepEqual(dupOutcomes, ['copied', 'reused']);
+        await session1b.finish();
+      } finally {
+        await session1b.close();
+      }
+      assert.equal(t1bReadBatchSpy.mock.callCount(), 0, 'duplicate known-absent small digest must not fall through to target readBytesBatch');
+      assert.equal(src1bReadBatchSpy.mock.callCount(), 1);
+      assert.equal(src1bReadBatchSpy.mock.calls[0].arguments[0].length, 1, 'duplicate small digest read once from source');
+    } finally {
+      await target1bDb.close();
+    }
+
+    // Pass 2: needsCopy -> transfer on a fresh target skips redundant target readBytes.
+    const target2Authority = new kernel.RootAuthority(() => path.join(directory, 'batch-xfer-dst2', 'runtime'));
+    const target2Binding = await kernel.initializeEmptyRuntimeRoot(target2Authority);
+    const target2Db = await kernel.RuntimeDatabase.open(target2Authority);
+    try {
+      const t2ReadSpy = t.mock.method(target2Db.casAccess.packed, 'readBytes');
+      const session2 = await LocalCasTransferSession.open(sourceBinding, target2Binding, {
+        verified: new Map(),
+        sourceAccess: sourceDb.casAccess,
+        targetAccess: target2Db.casAccess
+      });
+      try {
+        for (const object of objects) assert.equal(await session2.needsCopy(object), true);
+        for (const object of objects) {
+          const kind = await session2.transfer(object);
+          assert.ok(kind === 'copied' || kind === 'linked');
+        }
+        await session2.finish();
+      } finally {
+        await session2.close();
+      }
+      assert.equal(t2ReadSpy.mock.callCount(), 0, 'needsCopy proved target packed absence; transfer avoids redundant target readBytes');
+      const target2Store = kernel.ContentAddressedStore.forDatabase(target2Authority, target2Db);
+      const readBack = await target2Store.readMany(objects);
+      assert.deepEqual(readBack[0], smallInputs[0].content);
+      assert.deepEqual(readBack[16], largeInputs[0].content);
+    } finally {
+      await target2Db.close();
+    }
+  } finally {
+    await sourceDb.close();
+    await targetDb.close();
+  }
+});
+
+test('PackedCasStore.openExisting short-circuits missing packed DB checks while preserving companion corruption detection', async () => {
+  const looseOnlyAuthority = new kernel.RootAuthority(() => path.join(directory, 'loose-only', 'runtime'));
+  const looseOnlyBinding = await kernel.initializeEmptyRuntimeRoot(looseOnlyAuthority);
+  const strayAuthority = new kernel.RootAuthority(() => path.join(directory, 'stray-companion', 'runtime'));
+  const strayBinding = await kernel.initializeEmptyRuntimeRoot(strayAuthority);
+  await fsp.writeFile(path.join(strayBinding.paths.casRootPath, 'limcode.cas-small.sqlite-wal'), Buffer.from('corrupt'));
+
+  const result = await new Promise((resolve, reject) => {
+    const worker = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      const assert = require('node:assert/strict');
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const { PackedCasStore } = require(path.join(workerData.compiled, 'backend/reliableKernel/packedCasStore.js'));
+      const { looseOnlyBinding, strayBinding } = workerData;
+
+      // Orphaned companion on open must still fail closed with packed-cas-corrupt.
+      assert.throws(() => new PackedCasStore(strayBinding, { readOnly: true }), { code: 'packed-cas-corrupt' });
+
+      // On loose-only root, repeated missing lookups short-circuit to 1 lstatSync on .sqlite instead of 4.
+      const store = new PackedCasStore(looseOnlyBinding, { readOnly: true });
+      try {
+        const origLstat = fs.lstatSync;
+        let lstatCount = 0;
+        fs.lstatSync = function (...args) {
+          lstatCount += 1;
+          return origLstat.apply(this, args);
+        };
+        try {
+          const probe = { sha256: '1'.repeat(64), byte_length: 16n, storage_key: 'sha256/11/' + '1'.repeat(64) };
+          for (let i = 0; i < 10; i += 1) {
+            assert.equal(store.inspectByteLength(probe), undefined);
+          }
+        } finally {
+          fs.lstatSync = origLstat;
+        }
+        parentPort.postMessage({ lstatCount });
+      } finally {
+        store.close();
+      }
+    `, { eval: true, workerData: { compiled, looseOnlyBinding, strayBinding } });
+    worker.once('message', resolve);
+    worker.once('error', reject);
+    worker.once('exit', (code) => { if (code !== 0) reject(new Error(`Worker exited with ${code}`)); });
+  });
+  assert.equal(result.lstatCount, 10, '10 missing lookups on loose-only root should run 1 lstatSync each, not 4');
+});
+
+test('databaseWorker batches ContentObject assertPublished per transaction and fails closed on unpublished rows', async () => {
+  const txAuthority = new kernel.RootAuthority(() => path.join(directory, 'tx-assert-batch', 'runtime'));
+  await kernel.initializeEmptyRuntimeRoot(txAuthority);
+  const txDb = await kernel.RuntimeDatabase.open(txAuthority);
+  try {
+    const txStore = kernel.ContentAddressedStore.forDatabase(txAuthority, txDb);
+    const published = await txStore.prepareBatch(txDb, [
+      { content: Buffer.from('tx-batch-0'), contentType: 'application/x-perf-tx' },
+      { content: Buffer.from('tx-batch-1'), contentType: 'application/x-perf-tx' }
+    ]);
+    const unpublishedIdentity = txStore.identity(Buffer.from('never-published-body'), 'application/x-perf-tx');
+    const unpublishedRow = {
+      ...unpublishedIdentity,
+      created_at: new Date().toISOString()
+    };
+
+    // Transaction with one unpublished ContentObject alongside published ones must roll back completely.
+    await assert.rejects(() => txDb.transaction([
+      ...preparedContentObjectSteps(published, 'pub'),
+      kernel.DOMAIN_REPOSITORIES.domain('ContentObject').insert(unpublishedRow)
+    ]));
+    const afterFail = await txDb.snapshot([
+      kernel.DOMAIN_REPOSITORIES.domain('ContentObject').get(published[0].metadata.id),
+      kernel.DOMAIN_REPOSITORIES.domain('ContentObject').get(unpublishedIdentity.id)
+    ]);
+    assert.equal(afterFail.snapshot[0], null, 'failed assertPublishedBatch must roll back earlier ContentObject inserts');
+    assert.equal(afterFail.snapshot[1], null);
+
+    // Valid multi-object batch commits cleanly.
+    await txDb.transaction(preparedContentObjectSteps(published, 'pub'));
+    const afterCommit = await txDb.snapshot([
+      kernel.DOMAIN_REPOSITORIES.domain('ContentObject').get(published[0].metadata.id),
+      kernel.DOMAIN_REPOSITORIES.domain('ContentObject').get(published[1].metadata.id)
+    ]);
+    assert.ok(afterCommit.snapshot[0]);
+    assert.ok(afterCommit.snapshot[1]);
+  } finally {
+    await txDb.close();
+  }
+});
+
+test('prepareStoredHandleCatalog batches multiple blocks + root into one prepareIdentifiedBatch call', async (t) => {
+  const { prepareStoredHandleCatalog, readNativePrivateHandleCatalog } = kernelFile('contextHandleCatalogStorage.js');
+  const { CURRENT_MODEL_HANDLE_IDENTITY_CONTRACT_REVISION } = kernelFile('modelHandleCatalog.js');
+  const catAuthority = new kernel.RootAuthority(() => path.join(directory, 'catalog-batch', 'runtime'));
+  await kernel.initializeEmptyRuntimeRoot(catAuthority);
+  const catDb = await kernel.RuntimeDatabase.open(catAuthority);
+  try {
+    const catStore = kernel.ContentAddressedStore.forDatabase(catAuthority, catDb);
+    // 70 entries span 3 blocks (32 + 32 + 6) + 1 root = 4 CAS objects.
+    const entries = Array.from({ length: 70 }, (_, index) => ({
+      ref: `P${index + 1}`,
+      kind: 'process',
+      target: `process_${index + 1}`
+    }));
+    const snapshotSpy = t.mock.method(catDb, 'snapshot');
+    const publishSpy = t.mock.method(catDb.casAccess.packed, 'publishBatch');
+    const prepared = await prepareStoredHandleCatalog({
+      database: catDb,
+      contentStore: catStore,
+      conversationId: 'conv_catalog_batch',
+      kind: 'context',
+      catalog: {
+        entries,
+        retiredRefs: [],
+        identityContractRevision: CURRENT_MODEL_HANDLE_IDENTITY_CONTRACT_REVISION,
+        allocationHighWater: { process: 70 }
+      }
+    });
+    assert.equal(prepared.contents.length, 4, '3 blocks + 1 root');
+    assert.equal(snapshotSpy.mock.callCount(), 1, 'all 4 catalog objects checked in 1 DB snapshot');
+    assert.equal(publishSpy.mock.callCount(), 1, 'all 4 catalog objects published in 1 packed publishBatch');
+    await catDb.transaction(prepared.steps);
+
+    // Native private catalog prepared but NOT yet committed must fail closed (unregistered in SQLite).
+    const priv = await prepareStoredHandleCatalog({
+      database: catDb,
+      contentStore: catStore,
+      conversationId: 'conv_catalog_batch',
+      kind: 'native-private',
+      base: prepared.stored,
+      catalog: {
+        entries: [...entries, { ref: 'P71', kind: 'process', target: 'process_71' }],
+        retiredRefs: [],
+        identityContractRevision: CURRENT_MODEL_HANDLE_IDENTITY_CONTRACT_REVISION,
+        allocationHighWater: { process: 71 }
+      }
+    });
+    await assert.rejects(
+      () => readNativePrivateHandleCatalog(catDb, catStore, priv.stored.metadata.id),
+      /not registered/
+    );
+
+    // Once committed, first read proves SQLite registration; subsequent reads hit cache with 0 DB snapshots.
+    await catDb.transaction(priv.steps);
+    snapshotSpy.mock.resetCalls();
+    const firstRead = await readNativePrivateHandleCatalog(catDb, catStore, priv.stored.metadata.id);
+    assert.equal(firstRead.metadata.id, priv.stored.metadata.id);
+    assert.equal(snapshotSpy.mock.callCount(), 1, 'first read proves SQLite registration once');
+    const cachedPriv = await readNativePrivateHandleCatalog(catDb, catStore, priv.stored.metadata.id);
+    assert.equal(cachedPriv.metadata.id, priv.stored.metadata.id);
+    assert.equal(snapshotSpy.mock.callCount(), 1, 'subsequent cached native private catalog read avoids DB snapshot');
+
+    // Closing the database clears registration cache and rejects cached catalog reads.
+    await catDb.close();
+    await assert.rejects(() => readNativePrivateHandleCatalog(catDb, catStore, priv.stored.metadata.id));
+  } finally {
+    await catDb.close();
   }
 });

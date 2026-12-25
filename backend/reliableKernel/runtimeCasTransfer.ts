@@ -23,6 +23,7 @@ export interface CasObjectReadHandle {
 export interface CasTransferSource {
   /** Explicit packed capability; absence denotes the historical loose-only source contract. */
   readPackedBytes?(object: CasObjectIdentity): Promise<Buffer | undefined>;
+  readPackedBytesBatch?(objects: readonly CasObjectIdentity[]): Promise<Array<Buffer | undefined>>;
   size(object: CasObjectIdentity): Promise<bigint | undefined>;
   open(object: CasObjectIdentity): Promise<CasObjectReadHandle>;
 }
@@ -40,6 +41,7 @@ export interface CasTransferOptions {
 
 export interface CasPackedSource {
   readBytes(object: CasObjectIdentity): Promise<Buffer | undefined>;
+  readBytesBatch?(objects: readonly CasObjectIdentity[]): Promise<Array<Buffer | undefined>>;
 }
 
 export class CasTransferError extends Error {
@@ -53,6 +55,7 @@ export const RUNTIME_DATA_SET_CAS_COPY_SUFFIX = '.merge.tmp';
 const CAS_COPY_SUFFIX = RUNTIME_DATA_SET_CAS_COPY_SUFFIX;
 const PACKED_TRANSFER_BATCH_MAX_ENTRIES = 256;
 const PACKED_TRANSFER_BATCH_MAX_BYTES = 1024 * 1024;
+const KNOWN_ABSENT_PACKED_MAX_ENTRIES = 16_384;
 
 /**
  * Logical transfer boundary. Packed bodies use the root worker; legacy loose publication, link
@@ -64,6 +67,7 @@ export class LocalCasTransferSession {
   private readonly temporaryRoot: string;
   private readonly touchedDirectories = new Set<string>();
   private readonly ensuredDirectories = new Set<string>();
+  private readonly knownAbsentInTargetPacked = new Set<string>();
   private pendingPacked: Array<{ object: CasObjectIdentity; bytes: Buffer }> = [];
   private pendingPackedBytes = 0;
   private readonly pendingPackedByDigest = new Map<string, Buffer>();
@@ -104,7 +108,10 @@ export class LocalCasTransferSession {
   public async needsCopy(object: CasObjectIdentity): Promise<boolean> {
     this.assertOpen();
     if (this.pendingPackedByDigest.has(object.sha256)) return false;
-    if (await this.targetPackedLength(object) !== undefined) return false;
+    if (object.byte_length <= BigInt(SMALL_CAS_MAX_BYTES)) {
+      if (await this.targetPackedLength(object) !== undefined) return false;
+      if (!this.options.verifyOnly) this.rememberAbsentInTargetPacked(object.sha256);
+    }
     return lstatSync(looseCasObjectLocation(this.targetCas, object).absolutePath, { throwIfNoEntry: false }) === undefined;
   }
 
@@ -129,7 +136,10 @@ export class LocalCasTransferSession {
     if (small.length > 0) {
       const lengths = await this.targetPackedLengths(small);
       for (let index = 0; index < small.length; index += 1) {
-        if (lengths[index] === undefined) checkLooseIndexes.push(smallIndexes[index]);
+        if (lengths[index] === undefined) {
+          if (!this.options.verifyOnly) this.rememberAbsentInTargetPacked(small[index].sha256);
+          checkLooseIndexes.push(smallIndexes[index]);
+        }
       }
     }
     for (const index of checkLooseIndexes) {
@@ -142,70 +152,228 @@ export class LocalCasTransferSession {
     this.assertOpen();
     const row = requireCasObjectIdentity(object);
     const isSmall = row.byte_length <= BigInt(SMALL_CAS_MAX_BYTES);
+    let skippedTargetPacked = false;
     if (isSmall) {
       const pendingBytes = this.pendingPackedByDigest.get(row.sha256);
       if (pendingBytes !== undefined) {
         if (BigInt(pendingBytes.byteLength) !== row.byte_length) {
-          throw new CasTransferError({
-            kind: 'failed',
-            code: 'runtime-data-set-merge-source-cas-invalid',
-            message: `来源缺少正文文件或内容与摘要不符：${row.storage_key}。`
-          });
+          throw sourceCasInvalidError(row);
         }
         return 'reused';
       }
-      // A present packed row is authoritative and verifies only this bounded body. Corruption must
-      // not fall through to an unrelated loose copy or overwrite the row.
-      const packedTarget = this.options.targetAccess
-        ? await this.options.targetAccess.readPackedBytes(row) : await this.targetPacked?.readBytes(row);
+      if (!this.options.verifyOnly && this.knownAbsentInTargetPacked.delete(row.sha256)) {
+        skippedTargetPacked = true;
+      } else {
+        // A present packed row is authoritative and verifies only this bounded body. Corruption must
+        // not fall through to an unrelated loose copy or overwrite the row.
+        const packedTarget = await this.targetPackedRead(row);
+        if (packedTarget !== undefined) return 'reused';
+      }
+    }
+    const targetFile = looseCasObjectLocation(this.targetCas, row).absolutePath;
+    if (await this.reuseExistingLooseTarget(row, targetFile)) return 'reused';
+    const packedSource = isSmall ? await this.sourcePackedRead(row) : undefined;
+    if (packedSource !== undefined) {
+      return this.acceptPackedSource(row, packedSource);
+    }
+    if (skippedTargetPacked) {
+      // Loose-source fallback does not go through publishBatch; verify no packed row raced in.
+      const packedTarget = await this.targetPackedRead(row);
       if (packedTarget !== undefined) return 'reused';
     }
-    const target = looseCasObjectLocation(this.targetCas, row);
-    const targetFile = target.absolutePath;
+    return this.transferFromLooseOrSourceObjects(row, targetFile);
+  }
+
+  /**
+   * Batched logical transfer: deduplicates digests within the batch, checks target packed
+   * presence/integrity in one IPC, reads missing small packed source bodies in one IPC, and
+   * buffers packed writes into bounded publishBatch flushes.
+   */
+  public async transferBatch(objects: readonly CasObjectIdentity[]): Promise<Array<'reused' | 'copied' | 'linked' | 'verified'>> {
+    this.assertOpen();
+    if (objects.length === 0) return [];
+    const inputRows = objects.map(requireCasObjectIdentity);
+    const rows: CasObjectIdentity[] = [];
+    const firstIndexByUnique: number[] = [];
+    const uniqueIndexByDigest = new Map<string, number>();
+    const duplicates: Array<{ index: number; uniqueIndex: number; row: CasObjectIdentity }> = [];
+    for (let index = 0; index < inputRows.length; index += 1) {
+      const row = inputRows[index];
+      const existingUnique = uniqueIndexByDigest.get(row.sha256);
+      if (existingUnique === undefined) {
+        uniqueIndexByDigest.set(row.sha256, rows.length);
+        rows.push(row);
+        firstIndexByUnique.push(index);
+      } else {
+        duplicates.push({ index, uniqueIndex: existingUnique, row });
+      }
+    }
+
+    const uniqueResults = new Array<'reused' | 'copied' | 'linked' | 'verified' | undefined>(rows.length);
+    const skippedTargetPacked = new Array<boolean>(rows.length).fill(false);
+
+    const targetCheckObjects: CasObjectIdentity[] = [];
+    const targetCheckIndexes: number[] = [];
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      if (row.byte_length > BigInt(SMALL_CAS_MAX_BYTES)) continue;
+      const pendingBytes = this.pendingPackedByDigest.get(row.sha256);
+      if (pendingBytes !== undefined) {
+        if (BigInt(pendingBytes.byteLength) !== row.byte_length) throw sourceCasInvalidError(row);
+        uniqueResults[index] = 'reused';
+        continue;
+      }
+      if (!this.options.verifyOnly && this.knownAbsentInTargetPacked.delete(row.sha256)) {
+        skippedTargetPacked[index] = true;
+      } else {
+        targetCheckObjects.push(row);
+        targetCheckIndexes.push(index);
+      }
+    }
+    if (targetCheckObjects.length > 0) {
+      const targetPackedBytes = await this.targetPackedReadBatch(targetCheckObjects);
+      for (let index = 0; index < targetCheckObjects.length; index += 1) {
+        if (targetPackedBytes[index] !== undefined) {
+          uniqueResults[targetCheckIndexes[index]] = 'reused';
+        }
+      }
+    }
+
+    const targetFiles = new Array<string>(rows.length);
+    const smallNeedSource: CasObjectIdentity[] = [];
+    const smallNeedSourceIndexes: number[] = [];
+    const looseFallbackIndexes: number[] = [];
+    for (let index = 0; index < rows.length; index += 1) {
+      if (uniqueResults[index] !== undefined) continue;
+      const row = rows[index];
+      const targetFile = looseCasObjectLocation(this.targetCas, row).absolutePath;
+      targetFiles[index] = targetFile;
+      if (await this.reuseExistingLooseTarget(row, targetFile)) {
+        uniqueResults[index] = 'reused';
+        continue;
+      }
+      if (row.byte_length <= BigInt(SMALL_CAS_MAX_BYTES)) {
+        smallNeedSource.push(row);
+        smallNeedSourceIndexes.push(index);
+      } else {
+        looseFallbackIndexes.push(index);
+      }
+    }
+
+    if (smallNeedSource.length > 0) {
+      const sourcePackedBytes = await this.sourcePackedReadBatch(smallNeedSource);
+      for (let index = 0; index < smallNeedSource.length; index += 1) {
+        const resultIndex = smallNeedSourceIndexes[index];
+        const row = smallNeedSource[index];
+        const packedSource = sourcePackedBytes[index];
+        if (packedSource !== undefined) {
+          uniqueResults[resultIndex] = await this.acceptPackedSource(row, packedSource);
+        } else {
+          looseFallbackIndexes.push(resultIndex);
+        }
+      }
+    }
+
+    for (const index of looseFallbackIndexes) {
+      const row = rows[index];
+      if (skippedTargetPacked[index]) {
+        const packedTarget = await this.targetPackedRead(row);
+        if (packedTarget !== undefined) {
+          uniqueResults[index] = 'reused';
+          continue;
+        }
+      }
+      uniqueResults[index] = await this.transferFromLooseOrSourceObjects(row, targetFiles[index]);
+    }
+
+    const results = new Array<'reused' | 'copied' | 'linked' | 'verified'>(inputRows.length);
+    for (let uniqueIndex = 0; uniqueIndex < rows.length; uniqueIndex += 1) {
+      results[firstIndexByUnique[uniqueIndex]] = uniqueResults[uniqueIndex]!;
+    }
+    for (const { index, uniqueIndex, row } of duplicates) {
+      if (row.byte_length !== rows[uniqueIndex].byte_length) throw sourceCasInvalidError(row);
+      results[index] = this.options.verifyOnly ? uniqueResults[uniqueIndex]! : 'reused';
+    }
+    return results;
+  }
+
+  /** Complete durable publication before the caller commits any referencing metadata. */
+  public async finish(): Promise<void> {
+    this.assertOpen();
+    await this.flushPacked();
+    for (const directory of this.touchedDirectories) await syncDirectoryDurably(directory);
+  }
+
+  public async close(): Promise<void> {
+    if (this.closed) return;
+    this.closing = true;
+    this.pendingPacked = [];
+    this.pendingPackedBytes = 0;
+    this.pendingPackedByDigest.clear();
+    this.knownAbsentInTargetPacked.clear();
+    if (this.temporaryUsed) await syncDirectoryDurably(this.temporaryRoot).catch(() => undefined);
+    // Borrowed Runtime owners remain open. A failed close keeps this session retryable and fenced.
+    await this.targetPacked?.close();
+    this.closed = true;
+  }
+
+  private rememberAbsentInTargetPacked(sha256: string): void {
+    if (this.knownAbsentInTargetPacked.size >= KNOWN_ABSENT_PACKED_MAX_ENTRIES) return;
+    this.knownAbsentInTargetPacked.add(sha256);
+  }
+
+  private async reuseExistingLooseTarget(row: CasObjectIdentity, targetFile: string): Promise<boolean> {
     const verified = this.verified;
     // One metadata check: unchanged objects verified by this or a prior pass are never rehashed.
     const existing = lstatSync(targetFile, { bigint: true, throwIfNoEntry: false });
-    if (existing !== undefined) {
-      if (!existing.isFile()) {
-        throw new CasTransferError({ kind: 'blocked', code: 'runtime-data-set-merge-target-cas-damaged', message: `当前历史库里的正文位置不是普通文件：${row.storage_key}。为免覆盖，暂不合并。` });
-      }
-      if (existing.size !== row.byte_length
-        || (verified.get(targetFile) !== fileIdentity(existing) && !await hasDigest(targetFile, row.sha256, verified))) {
-        throw new CasTransferError({ kind: 'blocked', code: 'runtime-data-set-merge-target-cas-damaged', message: `当前历史库里的正文文件已损坏：${row.storage_key}。为免覆盖，暂不合并。` });
-      }
+    if (existing === undefined) return false;
+    if (!existing.isFile()) {
+      throw new CasTransferError({ kind: 'blocked', code: 'runtime-data-set-merge-target-cas-damaged', message: `当前历史库里的正文位置不是普通文件：${row.storage_key}。为免覆盖，暂不合并。` });
+    }
+    if (existing.size !== row.byte_length
+      || (verified.get(targetFile) !== fileIdentity(existing) && !await hasDigest(targetFile, row.sha256, verified))) {
+      throw new CasTransferError({ kind: 'blocked', code: 'runtime-data-set-merge-target-cas-damaged', message: `当前历史库里的正文文件已损坏：${row.storage_key}。为免覆盖，暂不合并。` });
+    }
+    return true;
+  }
+
+  private async acceptPackedSource(row: CasObjectIdentity, packedSource: Buffer): Promise<'reused' | 'copied' | 'verified'> {
+    if (this.options.verifyOnly) return 'verified';
+    const pendingBytes = this.pendingPackedByDigest.get(row.sha256);
+    if (pendingBytes !== undefined) {
+      if (BigInt(pendingBytes.byteLength) !== row.byte_length) throw sourceCasInvalidError(row);
       return 'reused';
     }
-    const invalid = (): CasTransferError => new CasTransferError({
-      kind: 'failed', code: 'runtime-data-set-merge-source-cas-invalid', message: `来源缺少正文文件或内容与摘要不符：${row.storage_key}。`
-    });
-    const objects = this.options.sourceObjects;
-    const packedSource = isSmall
-      ? (objects ? await objects.readPackedBytes?.(row)
-        : this.options.sourceAccess ? await this.options.sourceAccess.readPackedBytes(row) : await this.options.sourcePacked?.readBytes(row))
-      : undefined;
-    if (packedSource !== undefined) {
-      if (this.options.verifyOnly) return 'verified';
-      if (!this.options.targetAccess && !this.targetPacked) {
-        throw new Error('A packed CAS body requires a current-epoch target owner.');
-      }
-      this.pendingPacked.push({ object: row, bytes: packedSource });
-      this.pendingPackedBytes += packedSource.byteLength;
-      this.pendingPackedByDigest.set(row.sha256, packedSource);
-      if (this.pendingPacked.length >= PACKED_TRANSFER_BATCH_MAX_ENTRIES
-        || this.pendingPackedBytes >= PACKED_TRANSFER_BATCH_MAX_BYTES) {
-        await this.flushPacked();
-      }
-      return 'copied';
+    if (!this.options.targetAccess && !this.targetPacked) {
+      throw new Error('A packed CAS body requires a current-epoch target owner.');
     }
+    this.pendingPacked.push({ object: row, bytes: packedSource });
+    this.pendingPackedBytes += packedSource.byteLength;
+    this.pendingPackedByDigest.set(row.sha256, packedSource);
+    if (this.pendingPacked.length >= PACKED_TRANSFER_BATCH_MAX_ENTRIES
+      || this.pendingPackedBytes >= PACKED_TRANSFER_BATCH_MAX_BYTES) {
+      await this.flushPacked();
+    }
+    return 'copied';
+  }
+
+  private async transferFromLooseOrSourceObjects(
+    row: CasObjectIdentity,
+    targetFile: string
+  ): Promise<'copied' | 'linked' | 'verified'> {
+    const verified = this.verified;
+    const objects = this.options.sourceObjects;
     if (objects) {
-      if (await objects.size(row) !== row.byte_length) throw invalid();
+      if (await objects.size(row) !== row.byte_length) throw sourceCasInvalidError(row);
       if (this.options.verifyOnly) {
-        if (await objectDigest(objects, row, row.byte_length) !== row.sha256) throw invalid();
+        if (await objectDigest(objects, row, row.byte_length) !== row.sha256) throw sourceCasInvalidError(row);
         return 'verified';
       }
       await this.prepareTarget(targetFile);
       await this.prepareTemporary();
-      if (!await copyObjectIntoCas(objects, this.temporaryRoot, row, targetFile, row.sha256, row.byte_length, verified)) throw invalid();
+      if (!await copyObjectIntoCas(objects, this.temporaryRoot, row, targetFile, row.sha256, row.byte_length, verified)) {
+        throw sourceCasInvalidError(row);
+      }
       this.touchedDirectories.add(path.dirname(targetFile));
       return 'copied';
     }
@@ -216,7 +384,9 @@ export class LocalCasTransferSession {
       if (error instanceof NotRegularFile) return undefined;
       throw error;
     });
-    if (sourceSize !== row.byte_length || !await hasDigest(sourceFile, row.sha256, verified)) throw invalid();
+    if (sourceSize !== row.byte_length || !await hasDigest(sourceFile, row.sha256, verified)) {
+      throw sourceCasInvalidError(row);
+    }
     if (this.options.verifyOnly) return 'verified';
     await this.prepareTarget(targetFile);
     let copied = false;
@@ -239,23 +409,45 @@ export class LocalCasTransferSession {
     return copied ? 'copied' : 'linked';
   }
 
-  /** Complete durable publication before the caller commits any referencing metadata. */
-  public async finish(): Promise<void> {
-    this.assertOpen();
-    await this.flushPacked();
-    for (const directory of this.touchedDirectories) await syncDirectoryDurably(directory);
+  private targetPackedRead(object: CasObjectIdentity): Promise<Buffer | undefined> {
+    return this.options.targetAccess
+      ? this.options.targetAccess.readPackedBytes(object)
+      : this.targetPacked?.readBytes(object) ?? Promise.resolve(undefined);
   }
 
-  public async close(): Promise<void> {
-    if (this.closed) return;
-    this.closing = true;
-    this.pendingPacked = [];
-    this.pendingPackedBytes = 0;
-    this.pendingPackedByDigest.clear();
-    if (this.temporaryUsed) await syncDirectoryDurably(this.temporaryRoot).catch(() => undefined);
-    // Borrowed Runtime owners remain open. A failed close keeps this session retryable and fenced.
-    await this.targetPacked?.close();
-    this.closed = true;
+  private targetPackedReadBatch(objects: readonly CasObjectIdentity[]): Promise<Array<Buffer | undefined>> {
+    return this.options.targetAccess
+      ? this.options.targetAccess.readPackedBytesBatch(objects)
+      : this.targetPacked?.readBytesBatch(objects) ?? Promise.resolve(objects.map(() => undefined));
+  }
+
+  private sourcePackedRead(object: CasObjectIdentity): Promise<Buffer | undefined> {
+    const objects = this.options.sourceObjects;
+    if (objects) return objects.readPackedBytes?.(object) ?? Promise.resolve(undefined);
+    if (this.options.sourceAccess) return this.options.sourceAccess.readPackedBytes(object);
+    return this.options.sourcePacked?.readBytes(object) ?? Promise.resolve(undefined);
+  }
+
+  private async sourcePackedReadBatch(objects: readonly CasObjectIdentity[]): Promise<Array<Buffer | undefined>> {
+    const sourceObjects = this.options.sourceObjects;
+    if (sourceObjects) {
+      if (sourceObjects.readPackedBytesBatch) return sourceObjects.readPackedBytesBatch(objects);
+      if (!sourceObjects.readPackedBytes) return objects.map(() => undefined);
+      const results = new Array<Buffer | undefined>(objects.length);
+      for (let index = 0; index < objects.length; index += 1) {
+        results[index] = await sourceObjects.readPackedBytes(objects[index]);
+      }
+      return results;
+    }
+    if (this.options.sourceAccess) return this.options.sourceAccess.readPackedBytesBatch(objects);
+    const sourcePacked = this.options.sourcePacked;
+    if (!sourcePacked) return objects.map(() => undefined);
+    if (sourcePacked.readBytesBatch) return sourcePacked.readBytesBatch(objects);
+    const results = new Array<Buffer | undefined>(objects.length);
+    for (let index = 0; index < objects.length; index += 1) {
+      results[index] = await sourcePacked.readBytes(objects[index]);
+    }
+    return results;
   }
 
   private async flushPacked(): Promise<void> {
@@ -315,6 +507,14 @@ export class LocalCasTransferSession {
     await fs.mkdir(this.temporaryRoot, { recursive: true });
     this.temporaryUsed = true;
   }
+}
+
+function sourceCasInvalidError(row: CasObjectIdentity): CasTransferError {
+  return new CasTransferError({
+    kind: 'failed',
+    code: 'runtime-data-set-merge-source-cas-invalid',
+    message: `来源缺少正文文件或内容与摘要不符：${row.storage_key}。`
+  });
 }
 
 /** Loose stores may link on the same known disk; copy-only sources bypass this optimization. */

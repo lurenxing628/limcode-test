@@ -45,6 +45,8 @@ export class PackedCasStore {
   private insertBodyStatement?: Database.Statement;
   private identity?: fs.BigIntStats;
   private rootIdentity?: fs.BigIntStats;
+  private lastObservedWal?: fs.BigIntStats;
+  private verifiedAbsentOnOpen = false;
   private closed = false;
 
   public constructor(binding: HistoricalRootBinding, options: PackedCasOpenOptions = {}) {
@@ -56,7 +58,7 @@ export class PackedCasStore {
     this.binding = binding;
     this.readOnly = options.readOnly === true;
     this.databasePath = path.join(binding.paths.casRootPath, PACKED_CAS_FILE);
-    withBusyRetry(() => this.openExisting());
+    withBusyRetry(() => this.openExisting(true));
   }
 
   public readBytes(object: CasObjectIdentity): Buffer | undefined {
@@ -184,12 +186,15 @@ export class PackedCasStore {
     if (!inputs.length) return [];
     return withBusyRetry(() => {
       // Validate a present store even when every requested key is still stored loose.
-      let database = this.openExisting();
+      let database = this.openExisting(true);
       const looseChecked = new Map<string, boolean>();
+      const sha256RootPresent = inputs.length <= 1
+        || statOrUndefined(path.join(this.binding.paths.casRootPath, 'sha256'), false) !== undefined;
       const loose = inputs.map(entry => {
         if (database && (this.existsBodyStatement ??= database.prepare('SELECT 1 FROM cas_body WHERE digest = ?')).get(entry.digest)) {
           return false;
         }
+        if (!sha256RootPresent) return false;
         let matched = looseChecked.get(entry.object.sha256);
         if (matched === undefined) {
           matched = existingLooseMatches(this.binding.paths.casRootPath, entry.object, entry.bytes);
@@ -231,7 +236,7 @@ export class PackedCasStore {
 
   /** The caller snapshots Runtime metadata first; later immutable/orphan body rows are harmless. */
   public async snapshot(destination: string): Promise<boolean> {
-    const database = withBusyRetry(() => this.openExisting());
+    const database = withBusyRetry(() => this.openExisting(true));
     if (!database) return false;
     const target = path.resolve(destination);
     if (target === path.resolve(this.databasePath)) throw new Error('Packed CAS snapshot must have an independent destination.');
@@ -304,17 +309,20 @@ export class PackedCasStore {
     if (!current?.isFile() || (this.identity && !sameFile(current, this.identity))) {
       throw corrupt('Packed CAS database changed while its owner was open.');
     }
-    this.assertCompanionFiles();
+    this.lastObservedWal = this.assertCompanionFiles();
   }
 
-  private assertCompanionFiles(): void {
+  private assertCompanionFiles(): fs.BigIntStats | undefined {
+    let wal: fs.BigIntStats | undefined;
     for (const suffix of ['-wal', '-shm', '-journal']) {
       const info = statOrUndefined(`${this.databasePath}${suffix}`, true);
       if (info && !info.isFile()) throw corrupt('Packed CAS companion must be a regular file.');
+      if (suffix === '-wal') wal = info;
     }
+    return wal;
   }
 
-  private openExisting(): Database.Database | undefined {
+  private openExisting(verifyCompanionsWhenAbsent = false): Database.Database | undefined {
     this.assertOpen();
     if (this.database) {
       this.assertFileIdentity();
@@ -322,13 +330,18 @@ export class PackedCasStore {
     }
     let info = statOrUndefined(this.databasePath, true);
     if (!info) {
+      if (!verifyCompanionsWhenAbsent && this.verifiedAbsentOnOpen) return undefined;
       const companion = ['-wal', '-shm', '-journal'].some(suffix => statOrUndefined(`${this.databasePath}${suffix}`, true));
-      if (!companion) return undefined;
+      if (!companion) {
+        this.verifiedAbsentOnOpen = true;
+        return undefined;
+      }
       // A competing creator publishes the initialized main before opening its WAL. Recheck the
       // main after observing a companion so that legitimate first-publication race is admitted.
       info = statOrUndefined(this.databasePath, true);
       if (!info) throw corrupt('Packed CAS companion exists without its database.');
     }
+    this.verifiedAbsentOnOpen = false;
     if (!info.isFile()) throw corrupt('Packed CAS database must be a regular file.');
     this.assertCompanionFiles();
     const root = fs.statSync(this.binding.paths.casRootPath, { bigint: true });
@@ -391,7 +404,7 @@ export class PackedCasStore {
   }
 
   private assertWalBudget(database: Database.Database): void {
-    const wal = statOrUndefined(`${this.databasePath}-wal`, true);
+    const wal = this.lastObservedWal;
     if (!wal || wal.size < BigInt(WAL_PUBLICATION_PAUSE_BYTES)) return;
     const checkpoint = database.pragma('wal_checkpoint(PASSIVE)') as Array<{ busy: number; log: number; checkpointed: number }>;
     if (checkpoint[0]?.busy !== 0 || checkpoint[0].log !== checkpoint[0].checkpointed) {

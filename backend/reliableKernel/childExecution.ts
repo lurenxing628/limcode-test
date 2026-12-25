@@ -6,6 +6,7 @@ import type { AttachmentIngestService, PreparedMessageAttachmentAdmission } from
 import {
   ContentAddressedStore,
   type ContentObjectMetadata,
+  type IdentifiedContent,
   type PreparedContentObject
 } from './contentAddressedStore';
 import { preparedContentObjectSteps } from './contentObjectTransaction';
@@ -531,19 +532,20 @@ export class ChildExecutionControlPlane {
     ));
     const modelSelection = frozenModelSelection(childAuthority);
     const input = await this.childFirstInput(command, childAuthority);
-    const [requestContent, promptContent, authorityContent] = await Promise.all([
-      this.contentStore.prepare(
-        this.database,
-        canonicalPlainJson(spawnRequestPayload(command, ids)),
-        SUBAGENT_SPAWN_CONTENT_TYPE
-      ),
-      this.contentStore.prepare(this.database, input, 'text/plain'),
-      this.contentStore.prepare(
-        this.database,
-        compiled.authoritySnapshot.content,
-        compiled.authoritySnapshot.contentType
-      )
-    ]);
+    const [requestContent, promptContent, authorityContent] = await this.contentStore.prepareIdentifiedBatch(
+      this.database,
+      [
+        this.contentStore.identify(
+          canonicalPlainJson(spawnRequestPayload(command, ids)),
+          SUBAGENT_SPAWN_CONTENT_TYPE
+        ),
+        this.contentStore.identify(input, 'text/plain'),
+        this.contentStore.identify(
+          compiled.authoritySnapshot.content,
+          compiled.authoritySnapshot.contentType
+        )
+      ]
+    );
     const now = this.timestamp();
     assertActive();
     const inheritedContext = await prepareChildContextFork(this.database, this.contentStore, {
@@ -1260,33 +1262,39 @@ export class ChildExecutionControlPlane {
     }
     const currentTurn = snapshot.activeTurn?.status === ACTIVE_TURN ? snapshot.activeTurn : null;
     const currentActiveLink = currentTurn ? snapshot.activeTurnLink : null;
-    const content = await this.contentStore.prepare(
-      this.database,
-      command.content,
-      command.contentType
-    );
-    const preset = await this.contentStore.prepare(
-      this.database,
-      canonicalPlainJson({ kind: 'child-continuation', mode: command.mode }),
-      TURN_EXECUTION_PRESET_CONTENT_TYPE
-    );
-    const interrupt = currentTurn && command.mode === 'interrupt_current_turn'
-      ? await this.contentStore.prepare(
-          this.database,
+    const sendIdentified: IdentifiedContent[] = [
+      this.contentStore.identify(command.content, command.contentType),
+      this.contentStore.identify(
+        canonicalPlainJson({ kind: 'child-continuation', mode: command.mode }),
+        TURN_EXECUTION_PRESET_CONTENT_TYPE
+      )
+    ];
+    const interruptIndex = currentTurn && command.mode === 'interrupt_current_turn'
+      ? sendIdentified.push(this.contentStore.identify(
           canonicalPlainJson({
             kind: 'interrupt-request',
             reason: 'run_agent interrupt_current_turn requested a normal continuation boundary.',
             continuationIntentId: ids.turnIntentId
           }),
           'application/vnd.limcode.turn-interrupt-request+json'
-        )
-      : content;
-    const backgroundResultSteps = command.completionPolicy === 'background'
-      ? await this.prepareWaitResultArtifact(
-          command.sourceToolCallId,
-          'succeeded',
-          childControlHandle(snapshot.childExecution, snapshot.answerBridge)
-        )
+        )) - 1
+      : -1;
+    const backgroundArtifactIndex = command.completionPolicy === 'background'
+      ? sendIdentified.push(this.contentStore.identify(
+          canonicalPlainJson({
+            toolCallId: command.sourceToolCallId,
+            status: 'succeeded',
+            detail: childControlHandle(snapshot.childExecution, snapshot.answerBridge)
+          }, 'Child wait result'),
+          'application/vnd.limcode.tool-result-artifact+json'
+        )) - 1
+      : -1;
+    const sendPrepared = await this.contentStore.prepareIdentifiedBatch(this.database, sendIdentified);
+    const content = sendPrepared[0];
+    const preset = sendPrepared[1];
+    const interrupt = interruptIndex >= 0 ? sendPrepared[interruptIndex] : content;
+    const backgroundResultSteps = backgroundArtifactIndex >= 0
+      ? this.waitResultArtifactSteps(command.sourceToolCallId, sendPrepared[backgroundArtifactIndex])
       : [];
     const now = this.timestamp();
     const steps: RepositoryTransactionStep[] = [
@@ -1517,20 +1525,21 @@ export class ChildExecutionControlPlane {
     ) return null;
     const budgetSteps = await this.prepareRuntimeContinuationSteps(command.deliveryId);
 
-    const [intentContent, presetContent] = await Promise.all([
-      this.contentStore.prepare(
-        this.database,
-        canonicalPlainJson(runtimeContinuationTurnIntentEnvelope({
-          sourceTurnId: command.sourceTurnId
-        })),
-        RUNTIME_DELIVERY_CONTINUATION_CONTENT_TYPE
-      ),
-      this.contentStore.prepare(
-        this.database,
-        canonicalPlainJson({ kind: 'runtime_continuation' }),
-        TURN_EXECUTION_PRESET_CONTENT_TYPE
-      )
-    ]);
+    const [intentContent, presetContent] = await this.contentStore.prepareIdentifiedBatch(
+      this.database,
+      [
+        this.contentStore.identify(
+          canonicalPlainJson(runtimeContinuationTurnIntentEnvelope({
+            sourceTurnId: command.sourceTurnId
+          })),
+          RUNTIME_DELIVERY_CONTINUATION_CONTENT_TYPE
+        ),
+        this.contentStore.identify(
+          canonicalPlainJson({ kind: 'runtime_continuation' }),
+          TURN_EXECUTION_PRESET_CONTENT_TYPE
+        )
+      ]
+    );
     const now = this.timestamp();
     try {
       const commit = await this.database.transaction([
@@ -1791,11 +1800,6 @@ export class ChildExecutionControlPlane {
       ...(inherited.toolPolicy ? { inheritedToolPolicy: inherited.toolPolicy } : {}),
       ...(inherited.skillPolicy ? { inheritedSkillPolicy: inherited.skillPolicy } : {})
     }), ids.turnId, executorAgentId);
-    const authorityContent = await this.contentStore.prepare(
-      this.database,
-      compiled.authoritySnapshot.content,
-      compiled.authoritySnapshot.contentType
-    );
     const messageContentBytes = invisibleRuntimeDelivery
       ? undefined
       : await this.messageContents.read(messageContentObject as ContentObjectMetadata);
@@ -1813,13 +1817,20 @@ export class ChildExecutionControlPlane {
             storageSteps: [],
             totalBytes: 0
           };
-    const admittedMessageContent = attachmentAdmission
-      ? await this.contentStore.prepare(
-          this.database,
-          attachmentAdmission.value,
-          attachmentAdmission.contentType
-        )
-      : null;
+    const continuationIdentified: IdentifiedContent[] = [
+      this.contentStore.identify(
+        compiled.authoritySnapshot.content,
+        compiled.authoritySnapshot.contentType
+      ),
+      ...(attachmentAdmission
+        ? [this.contentStore.identify(attachmentAdmission.value, attachmentAdmission.contentType)]
+        : [])
+    ];
+    const [authorityContent, preparedAdmittedMessage] = await this.contentStore.prepareIdentifiedBatch(
+      this.database,
+      continuationIdentified
+    );
+    const admittedMessageContent = preparedAdmittedMessage ?? null;
     const messageEstimatedTokens = invisibleRuntimeDelivery
       ? undefined
       : estimateStoredMessageContentTokens(
@@ -2945,16 +2956,20 @@ export class ChildExecutionControlPlane {
     );
     const existingReceipt = await this.findCommandReceipt('internal', `continuation-wait:${input.sourceIdentity}:${toolCallId}`);
     if (existingReceipt) return this.finalizeWaitSettlement(toolCallId);
-    const resolution = await this.contentStore.prepare(
+    const [resolution, resultArtifact] = await this.contentStore.prepareIdentifiedBatch(
       this.database,
-      canonicalPlainJson({ kind: 'child-answer-wait-resolution', detail: input.detail }),
-      'application/vnd.limcode.child-answer-resolution+json'
+      [
+        this.contentStore.identify(
+          canonicalPlainJson({ kind: 'child-answer-wait-resolution', detail: input.detail }),
+          'application/vnd.limcode.child-answer-resolution+json'
+        ),
+        this.contentStore.identify(
+          canonicalPlainJson({ toolCallId, status: input.status, detail: input.detail }, 'Child wait result'),
+          'application/vnd.limcode.tool-result-artifact+json'
+        )
+      ]
     );
-    const result = await this.prepareWaitResultArtifact(
-      toolCallId,
-      input.status,
-      input.detail
-    );
+    const result = this.waitResultArtifactSteps(toolCallId, resultArtifact);
     const toolCall = await this.requireExisting('ToolCall', toolCallId);
     const turn = await this.requireExisting('Turn', requirePhaseFId(toolCall.turn_id, 'ToolCall.turn_id'));
     const now = this.timestamp();
@@ -3322,6 +3337,13 @@ export class ChildExecutionControlPlane {
       canonicalPlainJson({ toolCallId, status, detail }, 'Child wait result'),
       'application/vnd.limcode.tool-result-artifact+json'
     );
+    return this.waitResultArtifactSteps(toolCallId, content);
+  }
+
+  private waitResultArtifactSteps(
+    toolCallId: string,
+    content: PreparedContentObject
+  ): RepositoryTransactionStep[] {
     return [
       ...preparedContentObjectSteps([content], 'child_wait_result'),
       DOMAIN_REPOSITORIES.domain('ToolResultArtifact').insert({

@@ -50,7 +50,7 @@ import {
 } from './runtimeDeliveryAggregate';
 import type { RuntimeAllocatedSequence, RuntimeChange, RuntimeCommitResult, SnapshotBarrier } from './contracts';
 import type { ContentObjectMetadata } from './contentAddressedStore';
-import { requireCasObjectIdentity, type SynchronousCasByteAccess } from './casObjectAccess';
+import { requireCasObjectIdentity, type CasObjectIdentity, type SynchronousCasByteAccess } from './casObjectAccess';
 import { RuntimeSynchronousCasByteAccess } from './synchronousCasAccess';
 import { preparedContentObjectSteps } from './contentObjectTransaction';
 import { createConversationRuntimeWorkStatusProbe } from './conversationRuntimePendingWork';
@@ -196,23 +196,88 @@ class VerifiedContextCasCache {
     const identity = contextCasIdentity(metadata);
     this.misses += 1;
     const bytes = access.readBytes(requireCasObjectIdentity(metadata));
-    if (bytes.length <= CONTEXT_CAS_CACHE_MAX_BYTES) {
-      while (
-        this.entries.size >= CONTEXT_CAS_CACHE_MAX_ENTRIES
-        || this.totalBytes + bytes.length > CONTEXT_CAS_CACHE_MAX_BYTES
-      ) {
-        const oldestId = this.entries.keys().next().value as string | undefined;
-        if (!oldestId) break;
-        const oldest = this.entries.get(oldestId);
-        this.entries.delete(oldestId);
-        if (oldest) this.totalBytes -= oldest.bytes.length;
-        this.evictions += 1;
-      }
-      const entry: VerifiedContextCasCacheEntry = { ...identity, bytes };
-      this.entries.set(identity.id, entry);
-      this.totalBytes += bytes.length;
-    }
+    this.remember(identity, bytes);
     return bytes;
+  }
+
+  /**
+   * Batch-reads all uncached objects in a single synchronous CAS batch call (one packed-store
+   * file-identity fence and read transaction for the whole batch), while preserving existing hits
+   * before admitting misses so a large chronological scan never evicts later scan hits.
+   */
+  public readMany(metadataList: readonly DomainRow[], access: RuntimeSynchronousCasByteAccess): Buffer[] {
+    if (metadataList.length === 0) return [];
+    const results = new Array<Buffer | undefined>(metadataList.length);
+    const missIdentities: Array<Omit<VerifiedContextCasCacheEntry, 'bytes'>> = [];
+    const missObjects: CasObjectIdentity[] = [];
+    const missIndexById = new Map<string, number>();
+    const missPositions: Array<{ resultIndex: number; missIndex: number }> = [];
+    for (let index = 0; index < metadataList.length; index += 1) {
+      const metadata = metadataList[index];
+      const cached = this.readCached(metadata);
+      if (cached !== undefined) {
+        results[index] = cached;
+        continue;
+      }
+      const identity = contextCasIdentity(metadata);
+      let missIndex = missIndexById.get(identity.id);
+      if (missIndex === undefined) {
+        missIndex = missIdentities.length;
+        missIndexById.set(identity.id, missIndex);
+        missIdentities.push(identity);
+        missObjects.push({
+          sha256: identity.sha256,
+          byte_length: identity.byteLength,
+          storage_key: identity.storageKey
+        });
+      } else {
+        const previous = missIdentities[missIndex];
+        if (
+          previous.sha256 !== identity.sha256
+          || previous.byteLength !== identity.byteLength
+          || previous.storageKey !== identity.storageKey
+        ) {
+          throw new Error(`ContentObject ${identity.id} metadata changed during one Runtime worker lifetime.`);
+        }
+      }
+      missPositions.push({ resultIndex: index, missIndex });
+    }
+    if (missObjects.length > 0) {
+      this.misses += missObjects.length;
+      const fetched = access.readBytesBatch(missObjects);
+      for (let index = 0; index < missIdentities.length; index += 1) {
+        this.remember(missIdentities[index], fetched[index]);
+      }
+      for (const { resultIndex, missIndex } of missPositions) {
+        results[resultIndex] = fetched[missIndex];
+      }
+    }
+    return results as Buffer[];
+  }
+
+  private remember(identity: Omit<VerifiedContextCasCacheEntry, 'bytes'>, bytes: Buffer): void {
+    if (bytes.length > CONTEXT_CAS_CACHE_MAX_BYTES) return;
+    const existing = this.entries.get(identity.id);
+    if (existing) {
+      assertSameContextCasIdentity(existing, identity);
+      this.entries.delete(identity.id);
+      this.entries.set(identity.id, existing);
+      return;
+    }
+    while (
+      this.entries.size >= CONTEXT_CAS_CACHE_MAX_ENTRIES
+      || this.totalBytes + bytes.length > CONTEXT_CAS_CACHE_MAX_BYTES
+    ) {
+      const oldestId = this.entries.keys().next().value as string | undefined;
+      if (!oldestId) break;
+      const oldest = this.entries.get(oldestId);
+      this.entries.delete(oldestId);
+      if (oldest) this.totalBytes -= oldest.bytes.length;
+      this.evictions += 1;
+    }
+    const entry: VerifiedContextCasCacheEntry = { ...identity, bytes };
+    this.entries.set(identity.id, entry);
+    this.totalBytes += bytes.length;
   }
 
   public inspect(): DatabaseWorkerDiagnostics['contextCasCache'] {
@@ -1315,7 +1380,9 @@ function executeTransaction(
 
   try {
     clearTransactionChangeCapture(database);
-    executeSteps(database, steps, allocatedSequences, attachmentScopeCache);
+    const pendingCasObjects: CasObjectIdentity[] = [];
+    executeSteps(database, steps, allocatedSequences, attachmentScopeCache, pendingCasObjects);
+    if (pendingCasObjects.length > 0) casByteAccess.assertPublishedBatch(pendingCasObjects);
     changes = readTransactionChanges(database);
     assertChangedModelRequestAggregates(database, changes);
     internalChangedDomains = readInternalChangedDomains(database);
@@ -1455,10 +1522,12 @@ function appendMaintenanceSteps(
 ): void {
   if (!Array.isArray(steps) || steps.length === 0) throw new Error('A maintenance append requires at least one Repository step.');
   const allocated: RuntimeAllocatedSequence[] = [];
+  const pendingCasObjects: CasObjectIdentity[] = [];
   HISTORICAL_COPIES.set(allocated, open.historicalCopies);
-  executeSteps(database, steps, allocated, attachmentScopeCache);
+  executeSteps(database, steps, allocated, attachmentScopeCache, pendingCasObjects);
+  if (pendingCasObjects.length > 0) casByteAccess.assertPublishedBatch(pendingCasObjects);
   collectMaintenanceRuntimeAggregates(database, steps, open.touched);
-  database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
+  clearTransactionChangeCapture(database);
   open.allocatedSequences += allocated.length;
 }
 
@@ -1613,7 +1682,9 @@ function executeModelStreamEvent(
       metadata: input.contentObject as ContentObjectMetadata,
       ...(input.contentInsert ? { insert: input.contentInsert } : {})
     }], 'model_stream_content');
-    executeSteps(database, contentSteps, [], attachmentScopeCache);
+    const pendingCasObjects: CasObjectIdentity[] = [];
+    executeSteps(database, contentSteps, [], attachmentScopeCache, pendingCasObjects);
+    if (pendingCasObjects.length > 0) casByteAccess.assertPublishedBatch(pendingCasObjects);
     const checkpoint = insertStreamFact(database, 'ModelStreamCheckpoint', {
       id: checkpointId,
       model_request_id: modelRequestId,
@@ -1891,7 +1962,8 @@ function executeSteps(
   database: Database.Database,
   steps: RepositoryTransactionStep[],
   allocatedSequences: RuntimeAllocatedSequence[],
-  attachmentScopeCache: AttachmentProjectionScopeCache
+  attachmentScopeCache: AttachmentProjectionScopeCache,
+  pendingCasObjects?: CasObjectIdentity[]
 ): void {
   for (const step of steps) {
     if (step.kind === 'assertForkMessageCopies') {
@@ -1902,7 +1974,7 @@ function executeSteps(
     if (step.kind === 'copyForkMessages') {
       // Preserve generic mutation codecs, FK/trigger semantics and scope-cache invalidation.
       visitForkMessageCopyInserts(step, insert =>
-        executeMutation(database, insert, allocatedSequences, attachmentScopeCache));
+        executeMutation(database, insert, allocatedSequences, attachmentScopeCache, undefined, undefined, pendingCasObjects));
       continue;
     }
     if (step.kind === 'ensureContextSequenceNodes') {
@@ -1934,7 +2006,7 @@ function executeSteps(
       continue;
     }
     if (step.kind !== 'savepoint') {
-      executeMutation(database, step, allocatedSequences, attachmentScopeCache);
+      executeMutation(database, step, allocatedSequences, attachmentScopeCache, undefined, undefined, pendingCasObjects);
       continue;
     }
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(step.name)) throw new Error(`Invalid savepoint name: ${step.name}`);
@@ -1942,9 +2014,10 @@ function executeSteps(
     const sequenceCount = allocatedSequences.length;
     const historicalCount = historicalCopiesOf(allocatedSequences).mark();
     const notificationCount = notificationAcceptancesOf(allocatedSequences).length;
+    const casObjectCount = pendingCasObjects?.length ?? 0;
     database.exec(`SAVEPOINT ${marker}`);
     try {
-      executeSteps(database, step.steps, allocatedSequences, attachmentScopeCache);
+      executeSteps(database, step.steps, allocatedSequences, attachmentScopeCache, pendingCasObjects);
       database.exec(`RELEASE SAVEPOINT ${marker}`);
     } catch (error) {
       database.exec(`ROLLBACK TO SAVEPOINT ${marker}`);
@@ -1952,6 +2025,7 @@ function executeSteps(
       allocatedSequences.length = sequenceCount;
       historicalCopiesOf(allocatedSequences).truncate(historicalCount);
       notificationAcceptancesOf(allocatedSequences).length = notificationCount;
+      if (pendingCasObjects) pendingCasObjects.length = casObjectCount;
       if (!matchesSavepointContinuation(error, step.onError)) throw error;
     }
   }
@@ -2257,7 +2331,8 @@ function executeMutation(
   allocatedSequences: RuntimeAllocatedSequence[],
   attachmentScopeCache: AttachmentProjectionScopeCache,
   currentState?: RuntimeTransitionSnapshot,
-  insertedStreamFacts?: InsertedModelStreamFacts
+  insertedStreamFacts?: InsertedModelStreamFacts,
+  pendingCasObjects?: CasObjectIdentity[]
 ): void {
   const repository = DOMAIN_REPOSITORIES.domain(mutation.domain);
   const schema = repository.schema;
@@ -2412,12 +2487,14 @@ function executeMutation(
         value: value.toString()
       });
     }
-    if (schema.key === 'ContentObject') casByteAccess.assertPublished(requireCasObjectIdentity(encoded));
+    const casIdentity = schema.key === 'ContentObject' ? requireCasObjectIdentity(encoded) : undefined;
+    if (casIdentity && !pendingCasObjects) casByteAccess.assertPublished(casIdentity);
     if (schema.key === 'ConversationContextHandleState') assertConversationContextHandleState(database, encoded);
     if (schema.key === 'ContextRootHandleCatalog') assertContextRootHandleCatalog(database, encoded);
     const names = Object.keys(encoded);
     const sql = `INSERT INTO ${quote(schema.table)} (${names.map(quote).join(', ')}) VALUES (${names.map((name) => `@${name}`).join(', ')})`;
     prepareCached(database, sql).run(encoded);
+    if (casIdentity && pendingCasObjects) pendingCasObjects.push(casIdentity);
     for (const acknowledgement of inputAcknowledgements) {
       if (acknowledgement.kind !== 'update') throw new Error('Runtime input acceptance may only acknowledge its exact input/link.');
       executeMutation(database, acknowledgement, allocatedSequences, attachmentScopeCache);
@@ -3119,7 +3196,7 @@ function executeContextMaterialization(
 function collectContextContent(
   metadata: readonly DomainRow[],
   content: ContextMaterializationContent,
-  access: SynchronousCasByteAccess
+  access: RuntimeSynchronousCasByteAccess
 ): void {
   const { bytes: unique, cache } = content;
   // A chronological scan larger than either LRU budget otherwise evicts each next hit before
@@ -3131,10 +3208,20 @@ function collectContextContent(
     const cached = cache.readCached(object);
     if (cached !== undefined) unique.set(id, cached);
   }
+  const misses: DomainRow[] = [];
+  const missIds: string[] = [];
+  const seenMisses = new Set<string>();
   for (const object of metadata) {
     const id = requireRuntimeId(object.id);
-    if (unique.has(id)) continue;
-    unique.set(id, cache.read(object, access));
+    if (unique.has(id) || seenMisses.has(id)) continue;
+    seenMisses.add(id);
+    misses.push(object);
+    missIds.push(id);
+  }
+  if (misses.length === 0) return;
+  const fetched = cache.readMany(misses, access);
+  for (let index = 0; index < misses.length; index += 1) {
+    unique.set(missIds[index], fetched[index]);
   }
 }
 
@@ -3390,8 +3477,9 @@ function decodeContextRecords(
             const authorityMetadata = frozenContent.get(source.source_authority_content_id!);
             const recipeMetadata = frozenContent.get(source.source_recipe_object_id!);
             if (!authorityMetadata || !recipeMetadata) throw new Error('Native producer has missing frozen content.');
-            const authority = JSON.parse(content.cache.read(authorityMetadata, casByteAccess).toString('utf8')) as Record<string, unknown>;
-            const recipe = JSON.parse(content.cache.read(recipeMetadata, casByteAccess).toString('utf8')) as Record<string, unknown>;
+            const [authorityBytes, recipeBytes] = content.cache.readMany([authorityMetadata, recipeMetadata], casByteAccess);
+            const authority = JSON.parse(authorityBytes.toString('utf8')) as Record<string, unknown>;
+            const recipe = JSON.parse(recipeBytes.toString('utf8')) as Record<string, unknown>;
             origin = typeof authority.turnId === 'string' && typeof recipe.round === 'string'
               ? { turnId: authority.turnId, round: recipe.round } : null;
             copiedOrigins.set(requestId, origin);
