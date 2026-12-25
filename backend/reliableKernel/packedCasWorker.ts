@@ -46,7 +46,9 @@ if ('kind' in input) {
         let result: unknown;
         switch (request.kind) {
           case 'readBytes': result = owned.readBytes(request.object); break;
+          case 'readBytesBatch': result = owned.readBytesBatch(request.objects); break;
           case 'inspectByteLength': result = owned.inspectByteLength(request.object); break;
+          case 'inspectByteLengthBatch': result = owned.inspectByteLengthBatch(request.objects); break;
           case 'publishBatch': result = owned.publishBatch(request.entries); break;
           case 'snapshot': result = await owned.snapshot(request.destination); break;
           case 'close':

@@ -14,8 +14,11 @@ export interface CasPublicationInput { object: CasObjectIdentity; bytes: Buffer 
 /** Borrowed by facades; RuntimeDatabase owns the worker and awaits its close before releasing roots. */
 export interface CasStoreAccess extends CasByteAccess {
   assertUsable(): void;
+  readBytesBatch(objects: readonly CasObjectIdentity[]): Promise<Buffer[]>;
   readPackedBytes(object: CasObjectIdentity): Promise<Buffer | undefined>;
+  readPackedBytesBatch(objects: readonly CasObjectIdentity[]): Promise<Array<Buffer | undefined>>;
   inspectPackedByteLength(object: CasObjectIdentity): Promise<bigint | undefined>;
+  inspectPackedByteLengthBatch(objects: readonly CasObjectIdentity[]): Promise<Array<bigint | undefined>>;
   publishBatch(inputs: readonly CasPublicationInput[], metric: (metric: CasPublicationMetric) => void): Promise<CasPublicationLocation[]>;
   inspectRanges(): ReturnType<LocalCasByteAccess['inspectRanges']>;
 }
@@ -24,8 +27,17 @@ export interface CasStoreAccess extends CasByteAccess {
 export class LooseCasStoreAccess extends LocalCasByteAccess implements CasStoreAccess {
   public constructor(private readonly casRoot: string) { super(casRoot); }
   public assertUsable(): void {}
+  public async readBytesBatch(objects: readonly CasObjectIdentity[]): Promise<Buffer[]> {
+    return runBounded(objects, 32, object => this.readBytes(object));
+  }
   public async readPackedBytes(_object: CasObjectIdentity): Promise<undefined> { return undefined; }
+  public async readPackedBytesBatch(objects: readonly CasObjectIdentity[]): Promise<Array<undefined>> {
+    return objects.map(() => undefined);
+  }
   public async inspectPackedByteLength(_object: CasObjectIdentity): Promise<undefined> { return undefined; }
+  public async inspectPackedByteLengthBatch(objects: readonly CasObjectIdentity[]): Promise<Array<undefined>> {
+    return objects.map(() => undefined);
+  }
   public async publishBatch(inputs: readonly CasPublicationInput[], metric: (metric: CasPublicationMetric) => void): Promise<CasPublicationLocation[]> {
     return publishLooseCasBatch(this.casRoot, inputs, metric);
   }
@@ -51,11 +63,61 @@ export class RuntimeCasAccess implements CasStoreAccess {
   public onFailure(listener: (error: Error) => void): () => void { return this.packed.onFailure(listener); }
 
   public readPackedBytes(object: CasObjectIdentity): Promise<Buffer | undefined> {
-    return this.operation(() => this.packed.readBytes(requireCasObjectIdentity(object)));
+    return this.operation(() => {
+      const identity = requireCasObjectIdentity(object);
+      return identity.byte_length <= BigInt(SMALL_CAS_MAX_BYTES)
+        ? this.packed.readBytes(identity)
+        : Promise.resolve(undefined);
+    });
+  }
+
+  public readPackedBytesBatch(objects: readonly CasObjectIdentity[]): Promise<Array<Buffer | undefined>> {
+    return this.operation(async () => {
+      const identities = objects.map(requireCasObjectIdentity);
+      const results = new Array<Buffer | undefined>(identities.length);
+      const small: CasObjectIdentity[] = [];
+      const smallIndexes: number[] = [];
+      for (let index = 0; index < identities.length; index += 1) {
+        if (identities[index].byte_length <= BigInt(SMALL_CAS_MAX_BYTES)) {
+          small.push(identities[index]);
+          smallIndexes.push(index);
+        }
+      }
+      if (small.length > 0) {
+        const batch = await this.packed.readBytesBatch(small);
+        for (let index = 0; index < small.length; index += 1) results[smallIndexes[index]] = batch[index];
+      }
+      return results;
+    });
   }
 
   public inspectPackedByteLength(object: CasObjectIdentity): Promise<bigint | undefined> {
-    return this.operation(() => this.packed.inspectByteLength(requireCasObjectIdentity(object)));
+    return this.operation(() => {
+      const identity = requireCasObjectIdentity(object);
+      return identity.byte_length <= BigInt(SMALL_CAS_MAX_BYTES)
+        ? this.packed.inspectByteLength(identity)
+        : Promise.resolve(undefined);
+    });
+  }
+
+  public inspectPackedByteLengthBatch(objects: readonly CasObjectIdentity[]): Promise<Array<bigint | undefined>> {
+    return this.operation(async () => {
+      const identities = objects.map(requireCasObjectIdentity);
+      const results = new Array<bigint | undefined>(identities.length);
+      const small: CasObjectIdentity[] = [];
+      const smallIndexes: number[] = [];
+      for (let index = 0; index < identities.length; index += 1) {
+        if (identities[index].byte_length <= BigInt(SMALL_CAS_MAX_BYTES)) {
+          small.push(identities[index]);
+          smallIndexes.push(index);
+        }
+      }
+      if (small.length > 0) {
+        const batch = await this.packed.inspectByteLengthBatch(small);
+        for (let index = 0; index < small.length; index += 1) results[smallIndexes[index]] = batch[index];
+      }
+      return results;
+    });
   }
 
   public fence(error: Error = new ExecutionHandoffError('CAS root owner is closing.')): void {
@@ -68,6 +130,38 @@ export class RuntimeCasAccess implements CasStoreAccess {
       const identity = requireCasObjectIdentity(object);
       const bytes = identity.byte_length <= BigInt(SMALL_CAS_MAX_BYTES) ? await this.packed.readBytes(identity) : undefined;
       return bytes ?? this.loose.readBytes(identity);
+    });
+  }
+
+  public readBytesBatch(objects: readonly CasObjectIdentity[]): Promise<Buffer[]> {
+    return this.operation(async () => {
+      const identities = objects.map(requireCasObjectIdentity);
+      if (identities.length === 0) return [];
+      const results = new Array<Buffer>(identities.length);
+      const small: CasObjectIdentity[] = [];
+      const smallIndexes: number[] = [];
+      const looseIndexes: number[] = [];
+      for (let index = 0; index < identities.length; index += 1) {
+        if (identities[index].byte_length <= BigInt(SMALL_CAS_MAX_BYTES)) {
+          small.push(identities[index]);
+          smallIndexes.push(index);
+        } else {
+          looseIndexes.push(index);
+        }
+      }
+      if (small.length > 0) {
+        const packed = await this.packed.readBytesBatch(small);
+        for (let index = 0; index < small.length; index += 1) {
+          const bytes = packed[index];
+          if (bytes !== undefined) results[smallIndexes[index]] = bytes;
+          else looseIndexes.push(smallIndexes[index]);
+        }
+      }
+      if (looseIndexes.length > 0) {
+        const looseBytes = await runBounded(looseIndexes, 32, index => this.loose.readBytes(identities[index]));
+        for (let index = 0; index < looseIndexes.length; index += 1) results[looseIndexes[index]] = looseBytes[index];
+      }
+      return results;
     });
   }
 
@@ -148,4 +242,19 @@ export class RuntimeCasAccess implements CasStoreAccess {
     void task.finally(() => this.active.delete(task)).catch(() => undefined);
     return task;
   }
+}
+
+async function runBounded<T, R>(items: readonly T[], maxConcurrency: number, run: (item: T) => Promise<R>): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const concurrency = Math.min(maxConcurrency, items.length);
+  let nextIndex = 0;
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    for (;;) {
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      results[index] = await run(items[index]);
+    }
+  }));
+  return results;
 }

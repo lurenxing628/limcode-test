@@ -52,6 +52,8 @@ export function readMergeModelAggregates(database: Database.Database, ids: reado
  */
 export class MergeAggregatePreflight {
   private readonly scratch = new Database(':memory:');
+  private readonly sourceOperationOwner: Database.Statement;
+  private readonly sourceStatements = new Map<string, Database.Statement>();
   private closed = false;
 
   public constructor(
@@ -65,6 +67,7 @@ export class MergeAggregatePreflight {
       this.scratch.pragma('temp.cache_size = -1024');
       attachRuntimeStatementCache(this.scratch);
       this.scratch.exec(`CREATE TEMP TABLE ${TOUCHED} (id TEXT PRIMARY KEY, flags INTEGER NOT NULL) WITHOUT ROWID`);
+      this.sourceOperationOwner = this.source.prepare('SELECT owner_kind, owner_id FROM operation WHERE id = ?');
     } catch (error) {
       this.close();
       throw error;
@@ -76,7 +79,7 @@ export class MergeAggregatePreflight {
     if (domain === 'ModelRequest') id = row.id;
     else if (domain === 'Operation' && row.owner_kind === 'model_request') id = row.owner_id;
     else if (domain === 'Attempt') {
-      const operation = this.source.prepare('SELECT owner_kind, owner_id FROM operation WHERE id = ?')
+      const operation = this.sourceOperationOwner
         .get(row.operation_id) as { owner_kind: string; owner_id: string } | undefined;
       if (!operation) throw new RuntimeDataInvariantError('Operation', String(row.operation_id), `Operation ${row.operation_id} does not exist.`);
       if (operation.owner_kind === 'model_request') id = operation.owner_id;
@@ -120,15 +123,24 @@ export class MergeAggregatePreflight {
   public close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.sourceStatements.clear();
     detachRuntimeStatementCache(this.scratch);
     this.scratch.close();
   }
 
   private sourceRows(domain: AggregateDomain, where: string, value: string): DomainRow[] {
     const schema = RUNTIME_DOMAIN_SCHEMA_BY_KEY.get(domain)!;
+    const sql = `SELECT * FROM ${schema.table} WHERE ${where}`;
+    let statement = this.sourceStatements.get(sql);
+    if (!statement) {
+      statement = this.source.prepare(sql);
+      this.sourceStatements.set(sql, statement);
+    } else if (statement.busy) {
+      statement = this.source.prepare(sql);
+    }
     const rows: DomainRow[] = [];
     // Filter BEFORE the bound: a skipped row must not hide a later, kept row.
-    for (const raw of this.source.prepare(`SELECT * FROM ${schema.table} WHERE ${where}`).iterate(value) as IterableIterator<Record<string, unknown>>) {
+    for (const raw of statement.iterate(value) as IterableIterator<Record<string, unknown>>) {
       if (!this.kept(domain, String(raw.id))) continue;
       rows.push(DOMAIN_REPOSITORIES.codec(domain).decode(raw));
       if (rows.length >= CAPACITY[domain]) break;

@@ -7,7 +7,7 @@ import { requireCasObjectIdentity, type CasObjectIdentity } from './casObjectAcc
 import { looseCasObjectLocation } from './looseCasObjectAccess';
 import { RUNTIME_KERNEL_EPOCH, type RootBinding } from './contracts';
 import type { HistoricalRootBinding } from './rootAuthority';
-import type { CasStoreAccess } from './runtimeCasAccess';
+import { SMALL_CAS_MAX_BYTES, type CasStoreAccess } from './runtimeCasAccess';
 import { PackedCasWorkerClient } from './packedCasWorkerClient';
 import { PACKED_CAS_FILE } from './packedCasWorkerProtocol';
 import type { RuntimeCasVerifier as CasVerification } from './runtimeCasVerificationCache';
@@ -51,6 +51,8 @@ export class CasTransferError extends Error {
 /** Suffix of a private temporary copy under the loose target's tmp directory. */
 export const RUNTIME_DATA_SET_CAS_COPY_SUFFIX = '.merge.tmp';
 const CAS_COPY_SUFFIX = RUNTIME_DATA_SET_CAS_COPY_SUFFIX;
+const PACKED_TRANSFER_BATCH_MAX_ENTRIES = 256;
+const PACKED_TRANSFER_BATCH_MAX_BYTES = 1024 * 1024;
 
 /**
  * Logical transfer boundary. Packed bodies use the root worker; legacy loose publication, link
@@ -61,6 +63,10 @@ export class LocalCasTransferSession {
   private readonly targetCas: string;
   private readonly temporaryRoot: string;
   private readonly touchedDirectories = new Set<string>();
+  private readonly ensuredDirectories = new Set<string>();
+  private pendingPacked: Array<{ object: CasObjectIdentity; bytes: Buffer }> = [];
+  private pendingPackedBytes = 0;
+  private readonly pendingPackedByDigest = new Map<string, Buffer>();
   private temporaryUsed = false;
   private readonly verified: CasVerification;
   private readonly link: (from: string, to: string) => Promise<void>;
@@ -97,18 +103,63 @@ export class LocalCasTransferSession {
   /** The pre-copy space proof never reads or hashes a body, and counts only absent locations. */
   public async needsCopy(object: CasObjectIdentity): Promise<boolean> {
     this.assertOpen();
+    if (this.pendingPackedByDigest.has(object.sha256)) return false;
     if (await this.targetPackedLength(object) !== undefined) return false;
     return lstatSync(looseCasObjectLocation(this.targetCas, object).absolutePath, { throwIfNoEntry: false }) === undefined;
+  }
+
+  /** Batched pre-copy space proof: one packed-store IPC per chunk for all small objects. */
+  public async needsCopyBatch(objects: readonly CasObjectIdentity[]): Promise<boolean[]> {
+    this.assertOpen();
+    if (objects.length === 0) return [];
+    const results = new Array<boolean>(objects.length).fill(false);
+    const small: CasObjectIdentity[] = [];
+    const smallIndexes: number[] = [];
+    const checkLooseIndexes: number[] = [];
+    for (let index = 0; index < objects.length; index += 1) {
+      const object = objects[index];
+      if (this.pendingPackedByDigest.has(object.sha256)) continue;
+      if (object.byte_length <= BigInt(SMALL_CAS_MAX_BYTES)) {
+        small.push(object);
+        smallIndexes.push(index);
+      } else {
+        checkLooseIndexes.push(index);
+      }
+    }
+    if (small.length > 0) {
+      const lengths = await this.targetPackedLengths(small);
+      for (let index = 0; index < small.length; index += 1) {
+        if (lengths[index] === undefined) checkLooseIndexes.push(smallIndexes[index]);
+      }
+    }
+    for (const index of checkLooseIndexes) {
+      results[index] = lstatSync(looseCasObjectLocation(this.targetCas, objects[index]).absolutePath, { throwIfNoEntry: false }) === undefined;
+    }
+    return results;
   }
 
   public async transfer(object: CasObjectIdentity): Promise<'reused' | 'copied' | 'linked' | 'verified'> {
     this.assertOpen();
     const row = requireCasObjectIdentity(object);
-    // A present packed row is authoritative and verifies only this bounded body. Corruption must
-    // not fall through to an unrelated loose copy or overwrite the row.
-    const packedTarget = this.options.targetAccess
-      ? await this.options.targetAccess.readPackedBytes(row) : await this.targetPacked?.readBytes(row);
-    if (packedTarget !== undefined) return 'reused';
+    const isSmall = row.byte_length <= BigInt(SMALL_CAS_MAX_BYTES);
+    if (isSmall) {
+      const pendingBytes = this.pendingPackedByDigest.get(row.sha256);
+      if (pendingBytes !== undefined) {
+        if (BigInt(pendingBytes.byteLength) !== row.byte_length) {
+          throw new CasTransferError({
+            kind: 'failed',
+            code: 'runtime-data-set-merge-source-cas-invalid',
+            message: `来源缺少正文文件或内容与摘要不符：${row.storage_key}。`
+          });
+        }
+        return 'reused';
+      }
+      // A present packed row is authoritative and verifies only this bounded body. Corruption must
+      // not fall through to an unrelated loose copy or overwrite the row.
+      const packedTarget = this.options.targetAccess
+        ? await this.options.targetAccess.readPackedBytes(row) : await this.targetPacked?.readBytes(row);
+      if (packedTarget !== undefined) return 'reused';
+    }
     const target = looseCasObjectLocation(this.targetCas, row);
     const targetFile = target.absolutePath;
     const verified = this.verified;
@@ -128,13 +179,22 @@ export class LocalCasTransferSession {
       kind: 'failed', code: 'runtime-data-set-merge-source-cas-invalid', message: `来源缺少正文文件或内容与摘要不符：${row.storage_key}。`
     });
     const objects = this.options.sourceObjects;
-    const packedSource = objects ? await objects.readPackedBytes?.(row)
-      : this.options.sourceAccess ? await this.options.sourceAccess.readPackedBytes(row) : await this.options.sourcePacked?.readBytes(row);
+    const packedSource = isSmall
+      ? (objects ? await objects.readPackedBytes?.(row)
+        : this.options.sourceAccess ? await this.options.sourceAccess.readPackedBytes(row) : await this.options.sourcePacked?.readBytes(row))
+      : undefined;
     if (packedSource !== undefined) {
       if (this.options.verifyOnly) return 'verified';
-      if (this.options.targetAccess) await this.options.targetAccess.publishBatch([{ object: row, bytes: packedSource }], () => undefined);
-      else if (this.targetPacked) await this.targetPacked.publishBatch([{ object: row, bytes: packedSource }]);
-      else throw new Error('A packed CAS body requires a current-epoch target owner.');
+      if (!this.options.targetAccess && !this.targetPacked) {
+        throw new Error('A packed CAS body requires a current-epoch target owner.');
+      }
+      this.pendingPacked.push({ object: row, bytes: packedSource });
+      this.pendingPackedBytes += packedSource.byteLength;
+      this.pendingPackedByDigest.set(row.sha256, packedSource);
+      if (this.pendingPacked.length >= PACKED_TRANSFER_BATCH_MAX_ENTRIES
+        || this.pendingPackedBytes >= PACKED_TRANSFER_BATCH_MAX_BYTES) {
+        await this.flushPacked();
+      }
       return 'copied';
     }
     if (objects) {
@@ -181,16 +241,43 @@ export class LocalCasTransferSession {
 
   /** Complete durable publication before the caller commits any referencing metadata. */
   public async finish(): Promise<void> {
+    this.assertOpen();
+    await this.flushPacked();
     for (const directory of this.touchedDirectories) await syncDirectoryDurably(directory);
   }
 
   public async close(): Promise<void> {
     if (this.closed) return;
     this.closing = true;
+    this.pendingPacked = [];
+    this.pendingPackedBytes = 0;
+    this.pendingPackedByDigest.clear();
     if (this.temporaryUsed) await syncDirectoryDurably(this.temporaryRoot).catch(() => undefined);
     // Borrowed Runtime owners remain open. A failed close keeps this session retryable and fenced.
     await this.targetPacked?.close();
     this.closed = true;
+  }
+
+  private async flushPacked(): Promise<void> {
+    if (this.pendingPacked.length === 0) return;
+    const count = this.pendingPacked.length;
+    const batch = this.pendingPacked.slice(0, count);
+    if (this.options.targetAccess) await this.options.targetAccess.publishBatch(batch, () => undefined);
+    else if (this.targetPacked) await this.targetPacked.publishBatch(batch);
+    else throw new Error('A packed CAS body requires a current-epoch target owner.');
+    if (this.pendingPacked.length === count) {
+      this.pendingPacked = [];
+      this.pendingPackedBytes = 0;
+      this.pendingPackedByDigest.clear();
+    } else {
+      this.pendingPacked = this.pendingPacked.slice(count);
+      this.pendingPackedBytes = 0;
+      this.pendingPackedByDigest.clear();
+      for (const entry of this.pendingPacked) {
+        this.pendingPackedBytes += entry.bytes.byteLength;
+        this.pendingPackedByDigest.set(entry.object.sha256, entry.bytes);
+      }
+    }
   }
 
   private assertOpen(): void {
@@ -200,14 +287,27 @@ export class LocalCasTransferSession {
   }
 
   private targetPackedLength(object: CasObjectIdentity): Promise<bigint | undefined> {
+    if (object.byte_length > BigInt(SMALL_CAS_MAX_BYTES)) return Promise.resolve(undefined);
     return this.options.targetAccess ? this.options.targetAccess.inspectPackedByteLength(object)
       : this.targetPacked?.inspectByteLength(object) ?? Promise.resolve(undefined);
   }
 
+  private targetPackedLengths(objects: readonly CasObjectIdentity[]): Promise<Array<bigint | undefined>> {
+    return this.options.targetAccess ? this.options.targetAccess.inspectPackedByteLengthBatch(objects)
+      : this.targetPacked?.inspectByteLengthBatch(objects) ?? Promise.resolve(objects.map(() => undefined));
+  }
+
   private async prepareTarget(targetFile: string): Promise<void> {
     const digestRoot = path.join(this.targetCas, 'sha256');
-    await ensureDirectory(this.targetCas, digestRoot, this.touchedDirectories);
-    await ensureDirectory(digestRoot, path.dirname(targetFile), this.touchedDirectories);
+    const prefixDirectory = path.dirname(targetFile);
+    if (!this.ensuredDirectories.has(digestRoot)) {
+      await ensureDirectory(this.targetCas, digestRoot, this.touchedDirectories);
+      this.ensuredDirectories.add(digestRoot);
+    }
+    if (!this.ensuredDirectories.has(prefixDirectory)) {
+      await ensureDirectory(digestRoot, prefixDirectory, this.touchedDirectories);
+      this.ensuredDirectories.add(prefixDirectory);
+    }
   }
 
   private async prepareTemporary(): Promise<void> {

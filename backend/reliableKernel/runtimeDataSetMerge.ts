@@ -3802,8 +3802,10 @@ async function transferCas(
         else if (kind === 'copied') result.copiedCasObjects += 1;
         else if (kind === 'linked') result.linkedCasObjects += 1;
       }
+      lengths.flush();
       await new Promise((resolve) => setImmediate(resolve));
     }
+    lengths.flush();
     await transfer.finish();
   } catch (error) {
     if (error instanceof CasTransferError) throw new Outcome(error.outcome);
@@ -3826,6 +3828,8 @@ class HandledStorageKeys {
   private readonly table = `limcode_merge_cas_keys_${HandledStorageKeys.next++}`;
   private readonly read: Database.Statement;
   private readonly write: Database.Statement;
+  private readonly writeBatch: (entries: ReadonlyMap<string, bigint | number>) => void;
+  private readonly pending = new Map<string, bigint | number>();
 
   public constructor(private readonly source: Database.Database) {
     withTemporaryWrites(source, () => source.exec(
@@ -3833,15 +3837,27 @@ class HandledStorageKeys {
     ));
     this.read = source.prepare(`SELECT byte_length FROM temp.${this.table} WHERE storage_key = ?`).pluck();
     this.write = source.prepare(`INSERT INTO temp.${this.table} (storage_key, byte_length) VALUES (?, ?)`);
+    this.writeBatch = source.transaction((entries: ReadonlyMap<string, bigint | number>) => {
+      for (const [key, length] of entries) this.write.run(key, length);
+    });
   }
 
   /** The length this key was first seen with, if it was. */
   public length(key: string): bigint | number | undefined {
+    const pending = this.pending.get(key);
+    if (pending !== undefined) return pending;
     return this.read.get(key) as bigint | number | undefined;
   }
 
   public add(key: string, length: bigint | number): void {
-    withTemporaryWrites(this.source, () => this.write.run(key, length));
+    this.pending.set(key, length);
+    if (this.pending.size >= 512) this.flush();
+  }
+
+  public flush(): void {
+    if (this.pending.size === 0) return;
+    withTemporaryWrites(this.source, () => this.writeBatch(this.pending));
+    this.pending.clear();
   }
 
   public has(key: string): boolean {
@@ -3849,6 +3865,7 @@ class HandledStorageKeys {
   }
 
   public drop(): void {
+    this.pending.clear();
     try {
       withTemporaryWrites(this.source, () => this.source.exec(`DROP TABLE IF EXISTS temp.${this.table}`));
     } catch {
@@ -3889,13 +3906,17 @@ async function assertRoomForObjects(
       const rows = page.all(after) as Array<{ position: bigint; id: string; storage_key: string; sha256: string; byte_length: bigint }>;
       if (rows.length === 0) break;
       after = rows[rows.length - 1].position;
+      const objects: ReturnType<typeof requireCasObjectIdentity>[] = [];
       for (const row of rows) {
         if (seen.has(row.storage_key)) continue;
         seen.add(row.storage_key, row.byte_length);
-        let object;
-        try { object = requireCasObjectIdentity(row); }
+        try { objects.push(requireCasObjectIdentity(row)); }
         catch { continue; } // An invalid key fails the transfer itself.
-        if (await transfer.needsCopy(object)) missing += object.byte_length;
+      }
+      seen.flush();
+      const neededFlags = await transfer.needsCopyBatch(objects);
+      for (let index = 0; index < objects.length; index += 1) {
+        if (neededFlags[index]) missing += objects[index].byte_length;
       }
       await new Promise((resolve) => setImmediate(resolve));
     }

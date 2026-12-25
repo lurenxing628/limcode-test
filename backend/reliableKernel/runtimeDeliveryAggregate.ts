@@ -230,7 +230,7 @@ const CORRUPTED_DELIVERY_OR_WAKE_PROBE_SQL = `
          AND (
            d.target_turn_id IS NULL
            OR length(d.target_turn_id) = 0
-           OR (SELECT COUNT(*) FROM runtime_delivery_input_link AS l WHERE l.delivery_id = d.id) <> 1
+           OR NOT EXISTS (SELECT 1 FROM runtime_delivery_input_link AS l WHERE l.delivery_id = d.id)
          )
        )
      )
@@ -402,7 +402,7 @@ export function reconcileCorruptedRuntimeDeliveriesOnOpen(
          AND (
            d.target_turn_id IS NULL
            OR length(d.target_turn_id) = 0
-           OR (SELECT COUNT(*) FROM runtime_delivery_input_link AS l WHERE l.delivery_id = d.id) <> 1
+           OR NOT EXISTS (SELECT 1 FROM runtime_delivery_input_link AS l WHERE l.delivery_id = d.id)
          )
     `).all() as Array<{ id: string }>).map((row) => row.id);
     if (unrecoverableConsumedIds.length > 0) {

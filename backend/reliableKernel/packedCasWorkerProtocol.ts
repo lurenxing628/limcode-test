@@ -24,7 +24,9 @@ export type PackedCasPlacement = 'packed' | 'loose';
 
 export type PackedCasOperation =
   | { kind: 'readBytes'; object: CasObjectIdentity }
+  | { kind: 'readBytesBatch'; objects: CasObjectIdentity[] }
   | { kind: 'inspectByteLength'; object: CasObjectIdentity }
+  | { kind: 'inspectByteLengthBatch'; objects: CasObjectIdentity[] }
   | { kind: 'publishBatch'; entries: PackedCasPublication[] }
   | { kind: 'snapshot'; destination: string }
   | { kind: 'close' };
@@ -38,7 +40,21 @@ export type PackedCasWorkerResponse =
   | { type: 'response'; id: number; ok: false; error: PackedCasWorkerError };
 
 export function packedCasRequestCharge(operation: PackedCasOperation): number {
-  return operation.kind === 'publishBatch'
-    ? operation.entries.reduce((total, entry) => total + entry.bytes.byteLength + PACKED_CAS_ENTRY_CHARGE, 0)
-    : PACKED_CAS_ENTRY_CHARGE + (operation.kind === 'readBytes' ? PACKED_CAS_MAX_BODY_BYTES : 0);
+  if (operation.kind === 'publishBatch') {
+    return operation.entries.reduce((total, entry) => total + entry.bytes.byteLength + PACKED_CAS_ENTRY_CHARGE, 0);
+  }
+  if (operation.kind === 'readBytesBatch') {
+    if (operation.objects.length === 0) return PACKED_CAS_ENTRY_CHARGE;
+    return operation.objects.reduce((total, object) => total + packedCasReadBodyCharge(object) + PACKED_CAS_ENTRY_CHARGE, 0);
+  }
+  if (operation.kind === 'inspectByteLengthBatch') {
+    return Math.max(PACKED_CAS_ENTRY_CHARGE, operation.objects.length * PACKED_CAS_ENTRY_CHARGE);
+  }
+  return PACKED_CAS_ENTRY_CHARGE + (operation.kind === 'readBytes' ? PACKED_CAS_MAX_BODY_BYTES : 0);
+}
+
+export function packedCasReadBodyCharge(object: CasObjectIdentity): number {
+  return object.byte_length <= BigInt(PACKED_CAS_MAX_BODY_BYTES)
+    ? Number(object.byte_length)
+    : PACKED_CAS_MAX_BODY_BYTES;
 }

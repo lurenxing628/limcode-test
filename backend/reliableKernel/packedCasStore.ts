@@ -60,7 +60,9 @@ export class PackedCasStore {
   }
 
   public readBytes(object: CasObjectIdentity): Buffer | undefined {
+    this.assertOpen();
     const identity = requireCasObjectIdentity(object);
+    if (identity.byte_length > BigInt(PACKED_CAS_MAX_BODY_BYTES)) return undefined;
     return withBusyRetry(() => {
       const database = this.openExisting();
       if (!database) return undefined;
@@ -74,9 +76,50 @@ export class PackedCasStore {
     });
   }
 
+  /** Batched read with one pre/post file-identity fence and one read transaction for the whole batch. */
+  public readBytesBatch(objects: readonly CasObjectIdentity[]): Array<Buffer | undefined> {
+    this.assertOpen();
+    const identities = objects.map(requireCasObjectIdentity);
+    if (identities.length === 0) return [];
+    if (identities.every(identity => identity.byte_length > BigInt(PACKED_CAS_MAX_BODY_BYTES))) {
+      return identities.map(() => undefined);
+    }
+    return withBusyRetry(() => {
+      const database = this.openExisting();
+      if (!database) return identities.map(() => undefined);
+      const select = this.readBodyStatement ??= database.prepare(READ_BODY_SQL);
+      const rawByDigest = new Map<string, { body: unknown } | undefined>();
+      const readAll = database.transaction(() => {
+        for (const identity of identities) {
+          if (identity.byte_length > BigInt(PACKED_CAS_MAX_BODY_BYTES) || rawByDigest.has(identity.sha256)) continue;
+          rawByDigest.set(identity.sha256, select.get(Buffer.from(identity.sha256, 'hex')) as { body: unknown } | undefined);
+        }
+      });
+      readAll();
+      this.assertFileIdentity();
+      const verifiedByDigest = new Map<string, Buffer>();
+      return identities.map(identity => {
+        if (identity.byte_length > BigInt(PACKED_CAS_MAX_BODY_BYTES)) return undefined;
+        const row = rawByDigest.get(identity.sha256);
+        if (!row) return undefined;
+        const cached = verifiedByDigest.get(identity.sha256);
+        if (cached !== undefined) {
+          if (BigInt(cached.length) !== identity.byte_length) throw new Error('CAS object byte length mismatch.');
+          return Buffer.from(cached);
+        }
+        if (!Buffer.isBuffer(row.body) || row.body.length > PACKED_CAS_MAX_BODY_BYTES) throw corrupt('Invalid packed CAS body.');
+        const verified = verifyCasObjectBytes(identity, row.body);
+        verifiedByDigest.set(identity.sha256, verified);
+        return Buffer.from(verified);
+      });
+    });
+  }
+
   /** Presence/length only, preserving Runtime admission and backup coverage proof strength. */
   public inspectByteLength(object: CasObjectIdentity): bigint | undefined {
+    this.assertOpen();
     const identity = requireCasObjectIdentity(object);
+    if (identity.byte_length > BigInt(PACKED_CAS_MAX_BODY_BYTES)) return undefined;
     return withBusyRetry(() => {
       const database = this.openExisting();
       if (!database) return undefined;
@@ -88,6 +131,39 @@ export class PackedCasStore {
       if (row.body_type !== 'blob' || typeof row.byte_length !== 'number' || !Number.isSafeInteger(row.byte_length)
         || row.byte_length < 0 || row.byte_length > PACKED_CAS_MAX_BODY_BYTES) throw corrupt('Invalid packed CAS body length.');
       return BigInt(row.byte_length);
+    });
+  }
+
+  /** Batched presence/length proof with one pre/post file-identity fence and one read transaction. */
+  public inspectByteLengthBatch(objects: readonly CasObjectIdentity[]): Array<bigint | undefined> {
+    this.assertOpen();
+    const identities = objects.map(requireCasObjectIdentity);
+    if (identities.length === 0) return [];
+    if (identities.every(identity => identity.byte_length > BigInt(PACKED_CAS_MAX_BODY_BYTES))) {
+      return identities.map(() => undefined);
+    }
+    return withBusyRetry(() => {
+      const database = this.openExisting();
+      if (!database) return identities.map(() => undefined);
+      const inspect = this.inspectByteLengthStatement
+        ??= database.prepare('SELECT typeof(body) AS body_type, length(body) AS byte_length FROM cas_body WHERE digest = ?');
+      const rawByDigest = new Map<string, { body_type: unknown; byte_length: unknown } | undefined>();
+      const inspectAll = database.transaction(() => {
+        for (const identity of identities) {
+          if (identity.byte_length > BigInt(PACKED_CAS_MAX_BODY_BYTES) || rawByDigest.has(identity.sha256)) continue;
+          rawByDigest.set(identity.sha256, inspect.get(Buffer.from(identity.sha256, 'hex')) as { body_type: unknown; byte_length: unknown } | undefined);
+        }
+      });
+      inspectAll();
+      this.assertFileIdentity();
+      return identities.map(identity => {
+        if (identity.byte_length > BigInt(PACKED_CAS_MAX_BODY_BYTES)) return undefined;
+        const row = rawByDigest.get(identity.sha256);
+        if (!row) return undefined;
+        if (row.body_type !== 'blob' || typeof row.byte_length !== 'number' || !Number.isSafeInteger(row.byte_length)
+          || row.byte_length < 0 || row.byte_length > PACKED_CAS_MAX_BODY_BYTES) throw corrupt('Invalid packed CAS body length.');
+        return BigInt(row.byte_length);
+      });
     });
   }
 
@@ -109,11 +185,17 @@ export class PackedCasStore {
     return withBusyRetry(() => {
       // Validate a present store even when every requested key is still stored loose.
       let database = this.openExisting();
+      const looseChecked = new Map<string, boolean>();
       const loose = inputs.map(entry => {
         if (database && (this.existsBodyStatement ??= database.prepare('SELECT 1 FROM cas_body WHERE digest = ?')).get(entry.digest)) {
           return false;
         }
-        return existingLooseMatches(this.binding.paths.casRootPath, entry.object, entry.bytes);
+        let matched = looseChecked.get(entry.object.sha256);
+        if (matched === undefined) {
+          matched = existingLooseMatches(this.binding.paths.casRootPath, entry.object, entry.bytes);
+          looseChecked.set(entry.object.sha256, matched);
+        }
+        return matched;
       });
       if (!database && loose.every(Boolean)) {
         syncReusedLooseDirectories(this.binding.paths.casRootPath, inputs.map(entry => entry.object));
@@ -132,8 +214,8 @@ export class PackedCasStore {
             }
             return 'packed';
           }
-          // A committed packed row wins. Existing loose digests are reused without moving bytes.
-          if (loose[index] || existingLooseMatches(this.binding.paths.casRootPath, entry.object, entry.bytes)) return 'loose';
+          // A committed packed row wins. Existing loose digests were checked above and are reused without moving bytes.
+          if (loose[index]) return 'loose';
           insert.run(entry.digest, entry.bytes);
           return 'packed';
         });

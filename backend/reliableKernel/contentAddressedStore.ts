@@ -99,7 +99,7 @@ export interface ContentAddressedStoreReadCacheInspection {
   maxBytes: number;
 }
 
-const VERIFIED_READ_CACHE_MAX_ENTRIES = 128;
+const VERIFIED_READ_CACHE_MAX_ENTRIES = 2_048;
 const VERIFIED_READ_CACHE_MAX_BYTES = 32 * 1024 * 1024;
 const VERIFIED_READ_CACHE_MAX_SINGLE_BYTES = 64 * 1024 * 1024;
 
@@ -231,9 +231,9 @@ export class ContentAddressedStore {
     if (identified.length === 0) return [];
     const unique = [...new Map(identified.map((entry) => [entry.id, entry])).values()];
     const repository = DOMAIN_REPOSITORIES.domain('ContentObject');
-    // One snapshot is one worker request even when it carries several unique identity lookups.
+    // One snapshot is one worker request even when it carries several unique PK lookups.
     const existing = await database.snapshot(unique.map((entry) =>
-      repository.list({ where: contentObjectIdentity(entry.published), limit: 1 })
+      repository.get(entry.id)
     ));
     if (existing.snapshot.length !== unique.length) {
       throw new Error('ContentObject batch lookup returned the wrong result count.');
@@ -243,9 +243,8 @@ export class ContentAddressedStore {
     const missing: IdentifiedContentBytes[] = [];
     let lookupHits = 0;
     unique.forEach((entry, index) => {
-      const rows = existing.snapshot[index];
-      if (!Array.isArray(rows)) throw new TypeError('ContentObject batch lookup did not return rows.');
-      const row = rows[0];
+      const row = existing.snapshot[index];
+      if (Array.isArray(row)) throw new TypeError('ContentObject batch lookup did not return a row.');
       const id = entry.id;
       if (row) {
         lookupHits += 1;
@@ -261,6 +260,7 @@ export class ContentAddressedStore {
     const publishedMisses = await this.publishIdentifiedBatch(missing, publicationMetrics);
     for (let index = 0; index < publishedMisses.length; index += 1) {
       const metadata = contentObjectMetadata(publishedMisses[index], missing[index].id);
+      this.rememberVerifiedRead({ ...verifiedContentIdentity(metadata), bytes: missing[index].bytes });
       preparedById.set(metadata.id, { metadata, insert: repository.insert(metadata) });
     }
     if (startedAtMs !== undefined) {
@@ -351,17 +351,48 @@ export class ContentAddressedStore {
     await this.authority.validate(this.binding);
     const unique = [...new Map(metadata.map((entry) => [entry.id, entry])).values()];
     const contents = new Map<string, Buffer>();
-    const concurrency = Math.min(32, Math.max(1, unique.length));
-    let nextIndex = 0;
-    await Promise.all(Array.from({ length: concurrency }, async () => {
-      for (;;) {
-        const index = nextIndex;
-        nextIndex += 1;
-        if (index >= unique.length) return;
-        const entry = unique[index];
-        contents.set(entry.id, await this.readVerifiedObject(entry));
+    const inflight: Array<{ id: string; promise: Promise<Buffer> }> = [];
+    const misses: ContentObjectMetadata[] = [];
+    for (const entry of unique) {
+      const cached = this.verifiedReadCache.get(entry.id);
+      if (cached) {
+        assertSameVerifiedContentIdentity(cached, entry);
+        this.verifiedReadCache.delete(entry.id);
+        this.verifiedReadCache.set(entry.id, cached);
+        this.verifiedReadCacheHits += 1;
+        contents.set(entry.id, cached.bytes);
+        continue;
       }
-    }));
+      const active = this.verifiedReadFlights.get(entry.id);
+      if (active) {
+        assertSameVerifiedContentIdentity(active.identity, entry);
+        this.verifiedReadCacheHits += 1;
+        inflight.push({ id: entry.id, promise: active.promise });
+        continue;
+      }
+      misses.push(entry);
+    }
+    let batchTask: Promise<void> | undefined;
+    if (misses.length === 1) {
+      inflight.push({ id: misses[0].id, promise: this.readVerifiedObject(misses[0]) });
+    } else if (misses.length > 1) {
+      this.verifiedReadCacheMisses += misses.length;
+      batchTask = this.byteAccess.readBytesBatch(misses).then((results) => {
+        misses.forEach((entry, index) => {
+          const bytes = results[index];
+          if (!bytes) throw new Error(`CAS batch read lost ContentObject ${entry.id}.`);
+          this.rememberVerifiedRead({ ...verifiedContentIdentity(entry), bytes });
+          contents.set(entry.id, bytes);
+        });
+      });
+    }
+    if (inflight.length > 0 || batchTask) {
+      const [resolved] = await Promise.all([
+        Promise.all(inflight.map((entry) => entry.promise)),
+        batchTask ?? Promise.resolve()
+      ]);
+      inflight.forEach((entry, index) => contents.set(entry.id, resolved[index]));
+    }
     this.byteAccess.assertUsable();
     return metadata.map((entry) => {
       const bytes = contents.get(entry.id);
@@ -500,14 +531,6 @@ function contentObjectId(content: PublishedContent): string {
     .update(content.byteLength.toString())
     .digest('hex');
   return `content_${digest}`;
-}
-
-function contentObjectIdentity(content: PublishedContent): DomainRow {
-  return {
-    content_type: content.contentType,
-    sha256: content.sha256,
-    byte_length: content.byteLength
-  };
 }
 
 function contentObjectIdentityFromMetadata(metadata: ContentObjectMetadata): DomainRow {

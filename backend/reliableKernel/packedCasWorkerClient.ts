@@ -6,13 +6,21 @@ import type { RootBinding } from './contracts';
 import type { HistoricalRootBinding } from './rootAuthority';
 import { ExecutionHandoffError } from './executionLeaseFence';
 import {
-  PACKED_CAS_FILE, PACKED_CAS_MAX_BODY_BYTES, PACKED_CAS_MAX_QUEUED_BYTES,
-  PACKED_CAS_MAX_QUEUED_REQUESTS, packedCasRequestCharge,
+  PACKED_CAS_ENTRY_CHARGE, PACKED_CAS_FILE, PACKED_CAS_MAX_BODY_BYTES, PACKED_CAS_MAX_QUEUED_BYTES,
+  PACKED_CAS_MAX_QUEUED_REQUESTS, packedCasReadBodyCharge, packedCasRequestCharge,
   type PackedCasIdentity, type PackedCasMaintenanceWorkerData, type PackedCasMaintenanceWorkerResponse,
   type PackedCasOpenOptions, type PackedCasOperation, type PackedCasPlacement,
   type PackedCasWorkerData, type PackedCasWorkerError, type PackedCasWorkerResponse
 } from './packedCasWorkerProtocol';
 export type { PackedCasIdentity } from './packedCasWorkerProtocol';
+
+// Keep individual batch IPCs well below the shared worker queue budget and worker heap limit.
+const PACKED_CAS_READ_BATCH_MAX_BYTES = Math.min(1024 * 1024, PACKED_CAS_MAX_QUEUED_BYTES);
+const PACKED_CAS_READ_BATCH_MAX_ENTRIES = 256;
+const PACKED_CAS_INSPECT_BATCH_MAX_ENTRIES = Math.min(
+  1024,
+  Math.max(1, Math.floor(PACKED_CAS_MAX_QUEUED_BYTES / PACKED_CAS_ENTRY_CHARGE))
+);
 
 interface PendingRequest {
   charge: number;
@@ -85,8 +93,48 @@ export class PackedCasWorkerClient {
     return result === undefined ? undefined : Buffer.from(result as Uint8Array);
   }
 
+  public async readBytesBatch(objects: readonly CasObjectIdentity[]): Promise<Array<Buffer | undefined>> {
+    this.assertAccepting();
+    const normalized = objects.map(requireCasObjectIdentity);
+    if (normalized.length === 0) return [];
+    const results = new Array<Buffer | undefined>(normalized.length);
+    for (let offset = 0; offset < normalized.length;) {
+      const chunk: CasObjectIdentity[] = [];
+      let charge = 0;
+      while (offset + chunk.length < normalized.length && chunk.length < PACKED_CAS_READ_BATCH_MAX_ENTRIES) {
+        const next = normalized[offset + chunk.length];
+        const nextCharge = packedCasReadBodyCharge(next) + PACKED_CAS_ENTRY_CHARGE;
+        if (chunk.length > 0 && charge + nextCharge > PACKED_CAS_READ_BATCH_MAX_BYTES) break;
+        chunk.push(next);
+        charge += nextCharge;
+      }
+      const batch = await this.request({ kind: 'readBytesBatch', objects: chunk }) as Array<Uint8Array | undefined>;
+      if (batch.length !== chunk.length) throw new Error('Packed CAS batch read lost an input.');
+      for (let index = 0; index < batch.length; index += 1) {
+        const value = batch[index];
+        results[offset + index] = value === undefined ? undefined : Buffer.from(value);
+      }
+      offset += chunk.length;
+    }
+    return results;
+  }
+
   public async inspectByteLength(object: CasObjectIdentity): Promise<bigint | undefined> {
     return await this.request({ kind: 'inspectByteLength', object: requireCasObjectIdentity(object) }) as bigint | undefined;
+  }
+
+  public async inspectByteLengthBatch(objects: readonly CasObjectIdentity[]): Promise<Array<bigint | undefined>> {
+    this.assertAccepting();
+    const normalized = objects.map(requireCasObjectIdentity);
+    if (normalized.length === 0) return [];
+    const results = new Array<bigint | undefined>(normalized.length);
+    for (let offset = 0; offset < normalized.length; offset += PACKED_CAS_INSPECT_BATCH_MAX_ENTRIES) {
+      const chunk = normalized.slice(offset, offset + PACKED_CAS_INSPECT_BATCH_MAX_ENTRIES);
+      const batch = await this.request({ kind: 'inspectByteLengthBatch', objects: chunk }) as Array<bigint | undefined>;
+      if (batch.length !== chunk.length) throw new Error('Packed CAS batch inspect lost an input.');
+      for (let index = 0; index < batch.length; index += 1) results[offset + index] = batch[index];
+    }
+    return results;
   }
 
   public async publishBatch(entries: readonly { object: CasObjectIdentity; bytes: Buffer }[]): Promise<PackedCasPlacement[]> {

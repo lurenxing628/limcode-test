@@ -90,11 +90,11 @@ async function writeFileDurable(
   data: Uint8Array | string,
   captureIdentity = false
 ): Promise<DurableFileIdentity | undefined> {
-  await fsp.writeFile(filePath, data);
-  const handle = await retryTransientFileOperation(() => fsp.open(filePath, 'r+'));
+  const handle = await retryTransientFileOperation(() => fsp.open(filePath, 'w'));
 
   let operationFailed = false;
   try {
+    await handle.writeFile(data);
     await syncFileHandle(handle, filePath);
     return captureIdentity ? await handle.stat({ bigint: true }).catch(() => undefined) : undefined;
   } catch (error) {
@@ -110,11 +110,11 @@ async function writeFileDurable(
 }
 
 function writeFileDurableSync(filePath: string, data: Uint8Array | string): void {
-  fs.writeFileSync(filePath, data);
-  const descriptor = retryTransientFileOperationSync(() => fs.openSync(filePath, 'r+'));
+  const descriptor = retryTransientFileOperationSync(() => fs.openSync(filePath, 'w'));
 
   let operationFailed = false;
   try {
+    fs.writeFileSync(descriptor, data);
     syncFileDescriptor(descriptor, filePath);
   } catch (error) {
     operationFailed = true;
