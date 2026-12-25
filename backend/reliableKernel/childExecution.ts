@@ -97,7 +97,6 @@ import { retryLocalExecution } from './localExecutionRecovery';
 import {
   normalizeTurnModelOverride,
   normalizeCompiledTurnAuthority,
-  type TurnAuthorityCompilationRequest,
   type TurnAuthorityCompiler,
   type TurnModelOverride
 } from './turnControlPlane';
@@ -509,8 +508,11 @@ export class ChildExecutionControlPlane {
       requirePhaseFId(parent.conversation.id, 'Conversation.id')
     );
     const parentTurnId = requirePhaseFId(parent.turn.id, 'parent Turn.id');
-    const inheritedBoundary = await this.frozenWorkEnvironmentPolicyForTurn(parentTurnId);
-    const inheritedThinkingOverride = await this.frozenChildThinkingOverrideForTurn(parentTurnId);
+    const parentAuthorityDocument = await this.readFrozenAuthorityDocumentForTurn(parentTurnId);
+    const inheritedBoundary = frozenWorkEnvironmentPolicy(parentAuthorityDocument);
+    const inheritedThinkingOverride = childThinkingOverrideForSpawn(
+      childThinkingInheritanceFromAuthority(parentAuthorityDocument)
+    );
     const compiled = normalizeCompiledTurnAuthority(await this.authorityCompiler.compile({
       conversationId: ids.childConversationId,
       turnId: ids.childTurnId,
@@ -523,7 +525,11 @@ export class ChildExecutionControlPlane {
         // directory and environment range exactly like every other child execution.
         ? (inheritedBoundary ? { inheritedWorkEnvironmentPolicy: inheritedBoundary } : {})
         // The child's tools and skills never exceed the parent Turn's; later Turns keep this same bound.
-        : await this.parentTurnBound(parentTurnId, inheritedBoundary)),
+        : {
+            ...(inheritedBoundary ? { inheritedWorkEnvironmentPolicy: inheritedBoundary } : {}),
+            inheritedToolPolicy: frozenToolPolicyDocument(parentAuthorityDocument),
+            inheritedSkillPolicy: frozenSkillPolicyDocument(parentAuthorityDocument)
+          }),
       ...(inheritedThinkingOverride ? { inheritedThinkingOverride } : {})
     }), ids.childTurnId, command.childAgentId);
     const childAuthority = JSON.parse(asUtf8Text(
@@ -845,8 +851,7 @@ export class ChildExecutionControlPlane {
     return this.effects.claimEffectDispatch(requirePhaseFId(effectIntentId, 'effectIntentId'));
   }
 
-  /** Reads the immutable effective model selected for an already-admitted parent Turn. */
-  public async frozenModelSelectionForTurn(turnIdInput: string): Promise<TurnModelOverride> {
+  private async readFrozenAuthorityDocumentForTurn(turnIdInput: string): Promise<PlainJsonValue> {
     const turnId = requirePhaseFId(turnIdInput, 'turnId');
     const snapshots = await this.listRows('AuthoritySnapshot', { turn_id: turnId }, 2);
     if (snapshots.length !== 1) throw new Error(`Turn ${turnId} must have exactly one AuthoritySnapshot.`);
@@ -856,7 +861,12 @@ export class ChildExecutionControlPlane {
       requirePhaseFId(snapshots[0].id, 'AuthoritySnapshot.id'),
       turnId
     );
-    return frozenModelSelection(frozen.document);
+    return frozen.document;
+  }
+
+  /** Reads the immutable effective model selected for an already-admitted parent Turn. */
+  public async frozenModelSelectionForTurn(turnIdInput: string): Promise<TurnModelOverride> {
+    return frozenModelSelection(await this.readFrozenAuthorityDocumentForTurn(turnIdInput));
   }
 
   /**
@@ -864,61 +874,24 @@ export class ChildExecutionControlPlane {
    * conversation had “child Agents use this thinking strength” on when the Turn was frozen.
    */
   public async frozenChildThinkingOverrideForTurn(turnIdInput: string): Promise<SessionThinkingOverride | undefined> {
-    const turnId = requirePhaseFId(turnIdInput, 'turnId');
-    const snapshots = await this.listRows('AuthoritySnapshot', { turn_id: turnId }, 2);
-    if (snapshots.length !== 1) throw new Error(`Turn ${turnId} must have exactly one AuthoritySnapshot.`);
-    const frozen = await readFrozenTurnAuthority(
-      this.database,
-      this.contentStore,
-      requirePhaseFId(snapshots[0].id, 'AuthoritySnapshot.id'),
-      turnId
+    return childThinkingOverrideForSpawn(
+      childThinkingInheritanceFromAuthority(await this.readFrozenAuthorityDocumentForTurn(turnIdInput))
     );
-    return childThinkingOverrideForSpawn(childThinkingInheritanceFromAuthority(frozen.document));
   }
 
   /** Reads the immutable work-environment boundary frozen for one Turn; absent on legacy snapshots. */
   public async frozenWorkEnvironmentPolicyForTurn(
     turnIdInput: string
   ): Promise<FrozenWorkEnvironmentBoundaryPolicy | undefined> {
-    const turnId = requirePhaseFId(turnIdInput, 'turnId');
-    const snapshots = await this.listRows('AuthoritySnapshot', { turn_id: turnId }, 2);
-    if (snapshots.length !== 1) throw new Error(`Turn ${turnId} must have exactly one AuthoritySnapshot.`);
-    const frozen = await readFrozenTurnAuthority(
-      this.database,
-      this.contentStore,
-      requirePhaseFId(snapshots[0].id, 'AuthoritySnapshot.id'),
-      turnId
-    );
-    return frozenWorkEnvironmentPolicy(frozen.document);
-  }
-
-  private async parentTurnBound(
-    parentTurnId: string,
-    inheritedBoundary: FrozenWorkEnvironmentBoundaryPolicy | undefined
-  ): Promise<Pick<TurnAuthorityCompilationRequest,
-    'inheritedWorkEnvironmentPolicy' | 'inheritedToolPolicy' | 'inheritedSkillPolicy'>> {
-    const inherited = await this.frozenChildBoundaryForTurn(parentTurnId);
-    return {
-      ...(inheritedBoundary ? { inheritedWorkEnvironmentPolicy: inheritedBoundary } : {}),
-      inheritedToolPolicy: inherited.toolPolicy,
-      inheritedSkillPolicy: inherited.skillPolicy
-    };
+    return frozenWorkEnvironmentPolicy(await this.readFrozenAuthorityDocumentForTurn(turnIdInput));
   }
 
   /** Reads the tool and skill settings frozen for one Turn, as a child spawned by it inherits them. */
   public async frozenChildBoundaryForTurn(turnIdInput: string): Promise<Required<ChildExecutionBoundary>> {
-    const turnId = requirePhaseFId(turnIdInput, 'turnId');
-    const snapshots = await this.listRows('AuthoritySnapshot', { turn_id: turnId }, 2);
-    if (snapshots.length !== 1) throw new Error(`Turn ${turnId} must have exactly one AuthoritySnapshot.`);
-    const frozen = await readFrozenTurnAuthority(
-      this.database,
-      this.contentStore,
-      requirePhaseFId(snapshots[0].id, 'AuthoritySnapshot.id'),
-      turnId
-    );
+    const document = await this.readFrozenAuthorityDocumentForTurn(turnIdInput);
     return {
-      toolPolicy: frozenToolPolicyDocument(frozen.document),
-      skillPolicy: frozenSkillPolicyDocument(frozen.document)
+      toolPolicy: frozenToolPolicyDocument(document),
+      skillPolicy: frozenSkillPolicyDocument(document)
     };
   }
 

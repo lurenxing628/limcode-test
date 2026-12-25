@@ -441,6 +441,7 @@ const INTERNAL_STRUCTURED_CLONE_PATHS = new Set([
   'dist/extension/backend/capabilities/fileDiffWorker.js',
   'dist/extension/backend/reliableKernel/databaseWorker.js',
   'dist/extension/backend/reliableKernel/packedCasWorker.js',
+  'dist/extension/backend/reliableKernel/packedCasWorkerClient.js',
   'dist/extension/backend/reliableKernel/runtimeDatabase.js',
   'dist/extension/backend/reliableKernel/runtimeSnapshotAuditWorker.js',
   'dist/extension/backend/reliableKernel/runtimeSnapshotUpgrade.js',

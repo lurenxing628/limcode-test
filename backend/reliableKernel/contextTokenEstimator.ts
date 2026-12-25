@@ -20,7 +20,7 @@ import { RuntimeDatabase } from './runtimeDatabase';
 import { projectStoredModelFacingWindow } from './modelFacingContextProjection';
 import {
   createModelHandleCatalogBuilder,
-  scanContextSegmentModelHandles,
+  scanContextSegmentModelHandlesBatch,
   type ModelHandleCatalog
 } from './modelHandleCatalog';
 import { toolAllowedByPolicy } from '../../shared/toolPolicyResolution';
@@ -468,10 +468,19 @@ export class ReliableContextTokenEstimator {
     const prev = this.getCachedProjection(prefixKey);
     if (!prev) return undefined;
     const tail = segments.slice(prefixLength);
-    for (const segment of tail) {
+    const tailItems = new Array<{ segmentId: string; contentObjectId: string; content: string }>(tail.length);
+    for (let index = 0; index < tail.length; index += 1) {
+      const segment = tail[index]!;
       const text = estimateSegmentText(segment);
       if (text.includes('inlineData')) return undefined;
-      const facts = scanContextSegmentModelHandles(this.database, segment.segmentId, segment.contentObject.id, text);
+      tailItems[index] = {
+        segmentId: segment.segmentId,
+        contentObjectId: segment.contentObject.id,
+        content: text
+      };
+    }
+    const tailFacts = scanContextSegmentModelHandlesBatch(this.database, tailItems);
+    for (const facts of tailFacts) {
       for (const candidate of facts.candidates) {
         if (!prev.discoveredTargetKeys.has(`${candidate.kind}\u0000${candidate.target}`)) {
           return undefined;
@@ -497,13 +506,15 @@ export class ReliableContextTokenEstimator {
     fullProjected: number
   ): CachedWindowProjection {
     const builder = createModelHandleCatalogBuilder(modelHandleCatalog);
-    for (const segment of segments) {
-      const facts = scanContextSegmentModelHandles(
-        this.database,
-        segment.segmentId,
-        segment.contentObject.id,
-        estimateSegmentText(segment)
-      );
+    const factsList = scanContextSegmentModelHandlesBatch(
+      this.database,
+      segments.map((segment) => ({
+        segmentId: segment.segmentId,
+        contentObjectId: segment.contentObject.id,
+        content: typeof segment.content === 'string' ? segment.content : () => estimateSegmentText(segment)
+      }))
+    );
+    for (const facts of factsList) {
       builder.addFacts(facts, false);
     }
     builder.add(attachmentState.catalog);

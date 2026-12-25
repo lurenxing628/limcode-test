@@ -1,4 +1,4 @@
-﻿import { createStorageRevision } from '../capabilities/vscodeStorage/storageRevision';
+﻿import { createStorageRevision, sameStorageContent } from '../capabilities/vscodeStorage/storageRevision';
 import type { ChatModelOverrideRecord, ModelProfileScopeMutationReceipt, ModelProfileScopeSnapshotPayload, ModelProfileScopeReadPayload, SessionThinkingOverride, SystemPromptScopeSetPayload } from '../../shared/protocol';
 import { hasThinkingBodyConflict } from '../../shared/sessionThinkingBody';
 import { sourceConfigsProblem } from '../../shared/toolPolicyResolution';
@@ -335,7 +335,8 @@ export class VscodeConfigurationMutations {
       const spec = agentStore(paths);
       const configured = await loadStore(spec);
       const id = requireId(payload.agentId, 'agentId');
-      const current = configured.find((record) => record.id === id) ?? builtinAgent(id);
+      const existing = configured.find((record) => record.id === id);
+      const current = existing ?? builtinAgent(id);
       if (!current) throw new Error(`Agent 不存在：${id}`);
       const description = payload.description === undefined
         ? current.description
@@ -350,6 +351,7 @@ export class VscodeConfigurationMutations {
         ...(description ? { description } : {})
       };
       if (!description) delete record.description;
+      if (existing && sameSemanticRecord(existing, record)) return existing;
       await saveStore(spec, upsert(configured, record));
       return record;
     });
@@ -385,7 +387,8 @@ export class VscodeConfigurationMutations {
       const spec = workflowStore(paths);
       const configured = await loadStore(spec);
       const id = requireId(payload.workflowId, 'workflowId');
-      const current = configured.find((record) => record.id === id) ?? builtinWorkflow(id);
+      const existing = configured.find((record) => record.id === id);
+      const current = existing ?? builtinWorkflow(id);
       if (!current) throw new Error(`Workflow 不存在：${id}`);
       const description = payload.description === undefined
         ? current.description
@@ -401,6 +404,7 @@ export class VscodeConfigurationMutations {
         ...(payload.icon !== undefined ? { icon: payload.icon } : current.icon ? { icon: current.icon } : {})
       };
       if (!description) delete record.description;
+      if (existing && sameSemanticRecord(existing, record)) return existing;
       await saveStore(spec, upsert(configured, record));
       return record;
     });
@@ -464,7 +468,8 @@ export class VscodeConfigurationMutations {
       if (workflowId && !await this.workflowExists(paths, workflowId)) throw new Error(`Workflow 不存在：${workflowId}`);
       const spec = conversationWorkflowSelectionStore(paths);
       const records = await loadStore(spec);
-      const existing = latest(records.filter((record) => record.conversationId === conversationId && record.role === 'active'));
+      const active = records.filter((record) => record.conversationId === conversationId && record.role === 'active');
+      const existing = latest(active);
       const now = Date.now();
       const record: ConversationWorkflowSelectionRecord = {
         id: payload.scopeKind === 'global'
@@ -477,6 +482,7 @@ export class VscodeConfigurationMutations {
         createdAt: existing?.createdAt ?? now,
         updatedAt: now
       };
+      if (active.length === 1 && existing && sameSemanticRecord(existing, record)) return;
       await saveStore(
         spec,
         upsert(records.filter((candidate) => !(candidate.conversationId === conversationId && candidate.role === 'active')), record)
@@ -882,12 +888,19 @@ export class VscodeConfigurationMutations {
       const spec = workEnvironmentStore(paths);
       let records = await loadStore(spec);
       const saved: WorkEnvironmentRecord[] = [];
+      let changed = false;
       for (const input of inputs) {
-        const record = normalizeWorkEnvironmentRecord(input, records.find((candidate) => candidate.id === input.id));
+        const existing = records.find((candidate) => candidate.id === input.id);
+        const record = normalizeWorkEnvironmentRecord(input, existing);
+        if (existing && sameSemanticRecord(existing, record)) {
+          saved.push(existing);
+          continue;
+        }
+        changed = true;
         records = upsert(records, record);
         saved.push(record);
       }
-      await saveStore(spec, records);
+      if (changed) await saveStore(spec, records);
       return saved;
     });
   }
@@ -915,7 +928,8 @@ export class VscodeConfigurationMutations {
       if (!environment?.available) throw new Error(`工作环境不可用：${workEnvironmentId}`);
       const spec = conversationWorkEnvironmentLinkStore(paths);
       const records = await loadStore(spec);
-      const existing = latest(records.filter((record) => record.conversationId === conversationId && record.role === 'active'));
+      const active = records.filter((record) => record.conversationId === conversationId && record.role === 'active');
+      const existing = latest(active);
       const now = Date.now();
       const record: ConversationWorkEnvironmentLinkRecord = {
         id: existing?.id ?? `conversation-work-environment:${conversationId}`,
@@ -925,6 +939,7 @@ export class VscodeConfigurationMutations {
         createdAt: existing?.createdAt ?? now,
         updatedAt: now
       };
+      if (active.length === 1 && existing && sameSemanticRecord(existing, record)) return;
       await saveStore(
         spec,
         upsert(records.filter((candidate) => !(candidate.conversationId === conversationId && candidate.role === 'active')), record)
@@ -1182,11 +1197,21 @@ export class VscodeConfigurationMutations {
     const existingRecord = records.find((record) => record.id === recordId);
     const now = Date.now();
     const record = buildRecord(existingRecord, recordId, now);
-    guard();
-    await saveStore(recordStore, upsert(records, record));
     const link = buildLink(existingLink, record.id, now);
+    const recordUnchanged = existingRecord !== undefined && sameSemanticRecord(existingRecord, record);
+    const linkUnchanged = matching.length === 1 && existingLink !== undefined && sameSemanticRecord(existingLink, link);
+    if (recordUnchanged && linkUnchanged) {
+      guard();
+      return;
+    }
     guard();
-    await saveStore(linkStore, upsert(links.filter((candidate) => !scopeMatches(candidate, scope)), link));
+    if (!recordUnchanged) {
+      await saveStore(recordStore, upsert(records, record));
+    }
+    guard();
+    if (!linkUnchanged) {
+      await saveStore(linkStore, upsert(links.filter((candidate) => !scopeMatches(candidate, scope)), link));
+    }
   }
 
   private async clearScoped<
@@ -1467,8 +1492,31 @@ function defaultPolicyName(domain: string, scopeKind: ScopeKind): string {
   return `${prefix}${domain}策略`;
 }
 
+function withoutUpdatedAt<T>(value: T): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const { updatedAt: _ignored, ...rest } = value as Record<string, unknown>;
+  return rest;
+}
+
+function sameSemanticRecord(left: unknown, right: unknown): boolean {
+  return sameStorageContent(withoutUpdatedAt(left), withoutUpdatedAt(right));
+}
+
 function upsert<T extends { id: string }>(records: T[], record: T): T[] {
-  return [...records.filter((candidate) => candidate.id !== record.id), record];
+  let replaced = false;
+  const next: T[] = [];
+  for (const candidate of records) {
+    if (candidate.id === record.id) {
+      if (!replaced) {
+        next.push(record);
+        replaced = true;
+      }
+      continue;
+    }
+    next.push(candidate);
+  }
+  if (!replaced) next.push(record);
+  return next;
 }
 
 function latest<T extends { id: string; createdAt: number; updatedAt: number }>(records: T[]): T | undefined {

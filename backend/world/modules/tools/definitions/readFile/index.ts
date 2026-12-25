@@ -5,10 +5,13 @@ import type { ToolDefinition, ToolDeps, ToolExecutionContext, ToolResultOut } fr
 import { staticToolScheduling } from '../../schedulingContract';
 import { defineToolDefinitionModule } from '../types';
 import { allowOutsideProjectPathsDefaultConfig, allowOutsideProjectPathsField, allowOutsideProjectPathsFromConfig, filePathPolicyDescription } from '../filePathPolicy';
-import { compactReadPagesArgument, parseReadPageRange, resolveReadPageRange } from './pageRange';
+import { parseReadPageRange, resolveReadPageRange } from './pageRange';
 import { readTextPages } from './textPages';
 import { normalizeDisplayPath } from '../../../../../../shared/displayPath';
-import { ToolArgumentError, toolArgumentRecord, isEmptyToolArgument } from '../../../../../../shared/toolArgumentUtils';
+import { compactReadFileToolArguments } from '../../../../../../shared/compactReadFileToolArguments';
+import { ToolArgumentError, isEmptyToolArgument } from '../../../../../../shared/toolArgumentUtils';
+
+export { compactReadFileToolArguments } from '../../../../../../shared/compactReadFileToolArguments';
 
 export type ReadFileMode = 'text' | 'attachment';
 
@@ -96,23 +99,6 @@ export function readFileToolParameters(
     };
   }
   return { type: 'object', properties };
-}
-
-/** An execution-only copy. Provider facts must retain the original arguments. */
-export function compactReadFileToolArguments(value: unknown): Record<string, unknown> {
-  const source = toolArgumentRecord(value, 'read arguments');
-  const result = { ...source };
-  for (const key of ['path', 'attachmentId', 'attachmentRef', 'mode', 'startLine', 'endLine', 'pages']) {
-    const field = result[key];
-    if (isEmptyToolArgument(field) || typeof field === 'string' && !field.trim()) delete result[key];
-  }
-  if (typeof result.path === 'string') result.path = normalizeDisplayPath(result.path);
-  for (const key of ['attachmentId', 'attachmentRef', 'mode']) {
-    if (typeof result[key] === 'string') result[key] = (result[key] as string).trim();
-  }
-  if (isEmptyToolArgument(result.items) || isSyntheticEmptyReadItems(result.items)) delete result.items;
-  if (result.pages !== undefined) result.pages = compactReadPagesArgument(result.pages);
-  return result;
 }
 
 /** Public priority: path, then managed attachment, then items. Validate only the chosen target. */
@@ -445,16 +431,6 @@ function pageRangeOutput(range: {
 function pagedPdfName(name: string, pages: string): string {
   const base = name.replace(/\.pdf$/i, '') || 'attachment';
   return `${base}.pages-${pages}.pdf`;
-}
-
-function isSyntheticEmptyReadItems(value: unknown): boolean {
-  return Array.isArray(value) && value.every((candidate) => {
-    if (isEmptyToolArgument(candidate)) return true;
-    if (typeof candidate !== 'object' || Array.isArray(candidate)) return false;
-    const item = candidate as Record<string, unknown>;
-    return ['path', 'startLine', 'endLine', 'attachmentId', 'attachmentRef', 'mode', 'pages'].every((key) =>
-      isEmptyToolArgument(item[key]) || typeof item[key] === 'string' && !(item[key] as string).trim());
-  });
 }
 
 function normalizeReadItems(value: unknown): ReadFileItem[] | string {

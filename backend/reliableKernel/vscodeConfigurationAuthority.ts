@@ -1052,27 +1052,38 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     };
   }
 
+  public async loadRequestGenerationAndCompressionSettings(
+    model: ChatModelOverrideRecord,
+    conversationId: string
+  ): Promise<{
+    generation: RequestGenerationSettings;
+    compression: RequestCompressionSettings;
+  }> {
+    const paths = this.getPaths();
+    const [records, providerConfigs, compressionConfigs, selection] = await Promise.all([
+      loadScopedModelProfiles(paths, [{ scopeKind: 'conversation', scopeId: conversationId }]),
+      loadLlmProviderConfigs(paths),
+      loadLlmCompressionConfigs(paths),
+      loadGlobalSettingsFile(paths.settingsRootUri, 'llmCompression')
+    ]);
+    const generation = deriveRequestGenerationSettings(model, conversationId, records, providerConfigs);
+    const compression = deriveRequestCompressionSettings(
+      model,
+      providerConfigs,
+      compressionConfigs,
+      selection.settings as Partial<LlmCompressionSettingsRecord>,
+      generation.generationConfig
+    );
+    return { generation, compression };
+  }
+
   public async loadRequestGenerationSettings(model: ChatModelOverrideRecord, conversationId: string): Promise<RequestGenerationSettings> {
     const paths = this.getPaths();
     const [records, providerConfigs] = await Promise.all([
       loadScopedModelProfiles(paths, [{ scopeKind: 'conversation', scopeId: conversationId }]),
       loadLlmProviderConfigs(paths)
     ]);
-    const provider = providerConfigs.find((item) => item.id === model.providerConfigId);
-    if (!provider || provider.provider !== canonicalLlmProviderKind(model.provider) || !providerContainsModel(provider, model.model)) throw new Error('当前请求渠道或模型已改变，请重新选择。');
-    // Resolve only this conversation. Agent/workflow/global profiles and parent Turn fallbacks
-    // select model identity, never a parent's session-only override.
-    const profile = resolveRecordAtScope(records.modelProfileScopeLinks, records.modelProfiles,
-      { scopeKind: 'conversation', scopeId: conversationId }, (link) => link.modelProfileId);
-    const modelConfig = provider.modelConfigs.find((item) => item.modelId === model.model);
-    const defaults = modelConfig ? modelConfig.generationConfig : provider.generationConfig;
-    const requestBody = (modelConfig ? modelConfig.requestBody : provider.requestBody) ?? {};
-    const saved = profile?.providerConfigId === provider.id && profile.provider === provider.provider && profile.model === model.model
-      ? profile.thinkingOverride : undefined;
-    // 升级前保存的覆盖可能已不适用：容错解析，不适用时按渠道设置发送（界面显示“当前不生效”），不让每轮请求失败。
-    const resolved = saved ? resolveSavedSessionThinkingOverride(saved, provider.provider, model.model, defaults, requestBody, provider) : undefined;
-    const override = resolved?.status === 'applied' ? resolved.override : undefined;
-    return { model: { ...model }, generationConfig: applySessionThinkingOverride(defaults, override), requestBody: clonePlain(requestBody), thinkingControlledByBody: hasThinkingBodyConflict(provider.provider, requestBody) };
+    return deriveRequestGenerationSettings(model, conversationId, records, providerConfigs);
   }
 
   public async loadRequestCompressionSettings(
@@ -1085,27 +1096,13 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
       loadLlmCompressionConfigs(paths),
       loadGlobalSettingsFile(paths.settingsRootUri, 'llmCompression')
     ]);
-    const provider = providerConfigs.find((candidate) => candidate.id === model.providerConfigId);
-    if (!provider || provider.provider !== canonicalLlmProviderKind(model.provider) || !providerContainsModel(provider, model.model)) {
-      throw new Error('当前对话使用的模型渠道已删除或改变，请重新选择模型。');
-    }
-    const contextWindowTokens = resolveContextWindow(provider, model.model);
-    const resolved = resolveFrozenCompression({
+    return deriveRequestCompressionSettings(
+      model,
+      providerConfigs,
       compressionConfigs,
-      compressionSettings: normalizeLlmCompressionSettings(
-        selection.settings as Partial<LlmCompressionSettingsRecord>, compressionConfigs
-      ),
-      providerConfigs
-    }, provider, model.model, contextWindowTokens, generationConfig);
-    return {
-      model: { ...model },
-      modelProfile: {
-        contextWindowTokens,
-        compressionThresholdTokens: resolved.thresholdTokens,
-        tokenEstimator: { kind: 'utf8-bytes-ceil', bytesPerToken: 4 }
-      },
-      compression: normalizePlainJson(resolved.snapshot, '请求压缩配置')
-    };
+      selection.settings as Partial<LlmCompressionSettingsRecord>,
+      generationConfig
+    );
   }
 
   private async loadRecords(): Promise<ConfigurationRecords> {
@@ -1135,6 +1132,64 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     };
   }
 
+}
+
+function deriveRequestGenerationSettings(
+  model: ChatModelOverrideRecord,
+  conversationId: string,
+  records: Pick<ConfigurationRecords, 'modelProfiles' | 'modelProfileScopeLinks'>,
+  providerConfigs: readonly LlmProviderConfigRecord[]
+): RequestGenerationSettings {
+  const provider = providerConfigs.find((item) => item.id === model.providerConfigId);
+  if (!provider || provider.provider !== canonicalLlmProviderKind(model.provider) || !providerContainsModel(provider, model.model)) {
+    throw new Error('当前请求渠道或模型已改变，请重新选择。');
+  }
+  // Resolve only this conversation. Agent/workflow/global profiles and parent Turn fallbacks
+  // select model identity, never a parent's session-only override.
+  const profile = resolveRecordAtScope(records.modelProfileScopeLinks, records.modelProfiles,
+    { scopeKind: 'conversation', scopeId: conversationId }, (link) => link.modelProfileId);
+  const modelConfig = provider.modelConfigs.find((item) => item.modelId === model.model);
+  const defaults = modelConfig ? modelConfig.generationConfig : provider.generationConfig;
+  const requestBody = (modelConfig ? modelConfig.requestBody : provider.requestBody) ?? {};
+  const saved = profile?.providerConfigId === provider.id && profile.provider === provider.provider && profile.model === model.model
+    ? profile.thinkingOverride : undefined;
+  // 升级前保存的覆盖可能已不适用：容错解析，不适用时按渠道设置发送（界面显示“当前不生效”），不让每轮请求失败。
+  const resolved = saved ? resolveSavedSessionThinkingOverride(saved, provider.provider, model.model, defaults, requestBody, provider) : undefined;
+  const override = resolved?.status === 'applied' ? resolved.override : undefined;
+  return {
+    model: { ...model },
+    generationConfig: applySessionThinkingOverride(defaults, override),
+    requestBody: clonePlain(requestBody),
+    thinkingControlledByBody: hasThinkingBodyConflict(provider.provider, requestBody)
+  };
+}
+
+function deriveRequestCompressionSettings(
+  model: ChatModelOverrideRecord,
+  providerConfigs: LlmProviderConfigRecord[],
+  compressionConfigs: LlmCompressionConfigRecord[],
+  compressionSelectionSettings: Partial<LlmCompressionSettingsRecord>,
+  generationConfig?: LlmGenerationConfigRecord
+): RequestCompressionSettings {
+  const provider = providerConfigs.find((candidate) => candidate.id === model.providerConfigId);
+  if (!provider || provider.provider !== canonicalLlmProviderKind(model.provider) || !providerContainsModel(provider, model.model)) {
+    throw new Error('当前对话使用的模型渠道已删除或改变，请重新选择模型。');
+  }
+  const contextWindowTokens = resolveContextWindow(provider, model.model);
+  const resolved = resolveFrozenCompression({
+    compressionConfigs,
+    compressionSettings: normalizeLlmCompressionSettings(compressionSelectionSettings, compressionConfigs),
+    providerConfigs
+  }, provider, model.model, contextWindowTokens, generationConfig);
+  return {
+    model: { ...model },
+    modelProfile: {
+      contextWindowTokens,
+      compressionThresholdTokens: resolved.thresholdTokens,
+      tokenEstimator: { kind: 'utf8-bytes-ceil', bytesPerToken: 4 }
+    },
+    compression: normalizePlainJson(resolved.snapshot, '请求压缩配置')
+  };
 }
 
 function conversationWorkflowSelectionIdMatches(id: string, conversationId: string): boolean {

@@ -38,6 +38,8 @@ type RecordFile<TKey extends string, TRecord> = {
 
 export interface SaveRecordStoreOptions {
   pruneMissing?: boolean;
+  /** Force directory enumeration for orphan cleanup even on pure updates of existing ids. */
+  forcePrune?: boolean;
 }
 
 export interface LoadRecordStoreSnapshotOptions {
@@ -417,7 +419,6 @@ async function saveRecordStoreUnlocked<TRecord extends { id: string }, TKey exte
 ): Promise<boolean> {
   const savedAt = new Date().toISOString();
   const recordsRoot = vscode.Uri.joinPath(root, RECORDS_DIR);
-  await vscode.workspace.fs.createDirectory(recordsRoot);
   // Compare stored content, not just ids or timestamps. Existing callers may submit a full
   // catalog; unchanged files and index entries must not generate writes or watcher events.
   // Missing/invalid files still get rebuilt by this explicit full-catalog save.
@@ -480,6 +481,9 @@ async function saveRecordStoreUnlocked<TRecord extends { id: string }, TKey exte
   }
 
   try {
+    if (!previousIndex || unchanged.size < records.length) {
+      await vscode.workspace.fs.createDirectory(recordsRoot);
+    }
     const nextIndexRecords: RecordIndexRecord[] = [];
     for (const record of records) {
       if (unchanged.has(record.id)) {
@@ -514,10 +518,17 @@ async function saveRecordStoreUnlocked<TRecord extends { id: string }, TKey exte
 
     if (options.pruneMissing) {
       const nextFiles = new Set(nextIndexRecords.map((record) => record.file));
-      const existingFiles = await listRecordFiles(root);
-      await Promise.all(existingFiles
-        .filter((file) => !nextFiles.has(file))
-        .map((file) => deleteRecordFile(root, file)));
+      const isPureExistingUpdate = !options.forcePrune
+        && previousIndex !== undefined
+        && previousRecords.length === nextIndexRecords.length
+        && nextFiles.size === previousRecords.length
+        && nextIndexRecords.every((next) => previousById.get(next.id)?.file === next.file);
+      if (!isPureExistingUpdate) {
+        const existingFiles = await listRecordFiles(root);
+        await Promise.all(existingFiles
+          .filter((file) => !nextFiles.has(file))
+          .map((file) => deleteRecordFile(root, file)));
+      }
     }
 
     const changed = !previousIndex || unchanged.size !== records.length || previousRecords.length !== records.length

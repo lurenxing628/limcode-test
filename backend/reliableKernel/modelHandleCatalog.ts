@@ -3,7 +3,7 @@ import { isCrossConversationTool } from '../world/modules/tools/definitions/cros
 import { createModelHandleTextProjection } from './modelHandleTextProjection';
 import { commandToolMode } from '../../shared/commandToolArguments';
 import { isEmptyToolArgument, ToolArgumentError } from '../../shared/toolArgumentUtils';
-import { compactReadFileToolArguments } from '../world/modules/tools/definitions/readFile';
+import { compactReadFileToolArguments } from '../../shared/compactReadFileToolArguments';
 import { selectCollaborationToolArguments } from './collaborationToolDispatcher';
 
 export type ModelHandleKind = 'attachment' | 'process' | 'cursor' | 'child' | 'workEnvironment'
@@ -424,6 +424,12 @@ export function scanImmutableModelHandleValue(value: unknown): ModelHandleScanFa
   return facts;
 }
 
+export interface ContextSegmentModelHandleScanItem {
+  readonly segmentId: string;
+  readonly contentObjectId: string;
+  readonly content: string | (() => string);
+}
+
 /** Memoizes single-pass handle scanning per immutable (segmentId, contentObjectId) scoped to a RuntimeDatabase. */
 export function scanContextSegmentModelHandles(
   scope: object,
@@ -451,6 +457,62 @@ export function scanContextSegmentModelHandles(
     cache.delete(oldest);
   }
   return facts;
+}
+
+/**
+ * Hit-first batch variant of `scanContextSegmentModelHandles`.
+ *
+ * A chronological scan over more than `CONTEXT_SEGMENT_SCAN_CACHE_MAX_ENTRIES` unique segments
+ * otherwise evicts each upcoming hit before reaching it. Collect and promote all already-cached
+ * hits first, then scan only misses, returning facts in exact original item order.
+ */
+export function scanContextSegmentModelHandlesBatch(
+  scope: object,
+  items: readonly ContextSegmentModelHandleScanItem[]
+): ModelHandleScanFacts[] {
+  if (items.length === 0) return [];
+  let cache = contextSegmentScanCaches.get(scope);
+  if (!cache) {
+    cache = new Map();
+    contextSegmentScanCaches.set(scope, cache);
+  }
+  const results = new Array<ModelHandleScanFacts>(items.length);
+  const keys = new Array<string>(items.length);
+  const missIndices: number[] = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index]!;
+    const key = `${item.segmentId}\u0000${item.contentObjectId}`;
+    keys[index] = key;
+    const cached = cache.get(key);
+    if (cached) {
+      cache.delete(key);
+      cache.set(key, cached);
+      results[index] = cached;
+    } else {
+      missIndices.push(index);
+    }
+  }
+  if (missIndices.length === 0) return results;
+  const scannedInBatch = new Map<string, ModelHandleScanFacts>();
+  for (const index of missIndices) {
+    const key = keys[index]!;
+    let facts = scannedInBatch.get(key);
+    if (!facts) {
+      const item = items[index]!;
+      const text = typeof item.content === 'function' ? item.content() : item.content;
+      facts = extractModelHandleScanFacts(text);
+      scannedInBatch.set(key, facts);
+    }
+    results[index] = facts;
+    cache.delete(key);
+    cache.set(key, facts);
+    while (cache.size > CONTEXT_SEGMENT_SCAN_CACHE_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+  return results;
 }
 
 /**
