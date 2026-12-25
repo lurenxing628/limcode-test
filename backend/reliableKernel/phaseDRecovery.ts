@@ -134,17 +134,14 @@ export class PhaseDRecoveryScanner {
       // Close receipts already durable at the scan boundary before dispatched-effect recovery can
       // classify them as missing. A second candidate read below closes receipts racing this pass.
       const initialReceipts = await this.reconcileReceiptCandidates(signal, conversationId, gate);
-      const [dispatchedIntents, pendingFileChanges, activeTurns] = await batchListAll(this.database, [
-        { domain: 'EffectIntent', where: { dispatch_state: 'dispatched' } },
-        { domain: 'FileChangeSet', where: { status: 'pending' } },
-        {
-          domain: 'Turn',
-          where: {
-            status: 'active',
-            ...(conversationId === undefined ? {} : { conversation_id: conversationId })
-          }
-        }
-      ]);
+      const inventory = (await this.database.coldRecoveryInventory({
+        scope: 'phase_d',
+        includeReceiptCandidates: false,
+        ...(conversationId === undefined ? {} : { conversationId })
+      })).snapshot.phaseD!;
+      const dispatchedIntents = inventory.dispatchedEffectIntents;
+      const pendingFileChanges = inventory.pendingFileChangeSets;
+      const activeTurns = inventory.activeTurns;
       const hangingResult = await this.scanHangingEffects(signal, context, dispatchedIntents);
       const hangingRan = dispatchedIntents.length > 0;
       const fileResult = await this.scanUnresolvedFileChanges(

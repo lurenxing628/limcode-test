@@ -104,13 +104,22 @@ export interface ContextMaterializationSnapshot {
   records: ContextMaterializationRecord[];
 }
 
+export interface ContextContentMaterializationOptions {
+  /** Immutable ContentObject IDs already cached by the caller; ordinary segment bytes may be omitted. */
+  knownBodyContentObjectIds?: readonly string[];
+}
+
 export interface ContextContentMaterializationRecord extends ContextMaterializationRecord {
   content: Uint8Array;
+  /** True when ordinary segment bytes were omitted because `contentObject.id` was supplied in `knownBodyContentObjectIds`. */
+  contentOmitted?: true;
 }
 
 export interface ContextContentMaterializationSnapshot {
   root: DomainRow;
   records: ContextContentMaterializationRecord[];
+  /** Deduplicated immutable ContentObject IDs whose raw bytes were omitted from the packed transfer buffer. */
+  omittedBodyContentObjectIds?: string[];
 }
 
 export interface ModelStreamEventCommitInput {
@@ -168,6 +177,119 @@ export interface ModelRequestCancelResult {
   attemptSeq: string;
   socketGeneration: string;
   commit?: RuntimeCommitResult;
+}
+
+export interface ModelRequestOpenSocketGenerationExpectedStats {
+  attemptSeq: string;
+  socketGeneration: string;
+  retryReason: string | null;
+  retryMaxAttempts?: number;
+  retryDelayMs?: number;
+  retryNotBeforeAt?: number;
+  retryConfiguredDelayMs?: number;
+  retryProviderDelayMs?: number;
+  retryForced?: boolean;
+}
+
+export interface ModelRequestOpenSocketGenerationInput {
+  modelRequestId: string;
+  attemptSeq: bigint;
+  expectedStats: ModelRequestOpenSocketGenerationExpectedStats;
+  now: string;
+  executionFence?: ExecutionLeaseFencePayload;
+}
+
+export type ModelRequestOpenSocketGenerationResult =
+  | {
+      opened: true;
+      attemptSeq: string;
+      socketGeneration: string;
+      stats: Record<string, unknown>;
+      commit: RuntimeCommitResult;
+    }
+  | {
+      opened: false;
+      reason: 'terminal' | 'turn_not_active' | 'identity_changed';
+    };
+
+export interface FinalOutputFenceReadInput {
+  turnId: string;
+  modelRequestId: string;
+}
+
+export interface FinalOutputFenceReadBundle {
+  fences: DomainRow[];
+  turn: DomainRow | null;
+  modelRequest: DomainRow | null;
+  toolCallSourceLinks: DomainRow[];
+  pendingDeliveries: DomainRow[];
+}
+
+export interface ColdRecoveryInventoryInput {
+  scope: 'phase_d' | 'phase_f' | 'all';
+  conversationId?: string;
+  /** Phase D option: skip the receipt anti-join when the caller already ran it right before. */
+  includeReceiptCandidates?: boolean;
+}
+
+export interface ColdRecoveryPhaseDInventory {
+  effectReceiptCandidates: EffectReceiptReconciliationCandidate[];
+  dispatchedEffectIntents: DomainRow[];
+  pendingFileChangeSets: DomainRow[];
+  activeTurns: DomainRow[];
+}
+
+export interface ColdRecoveryPhaseFInventory {
+  childConversationOriginCandidates: ChildConversationOriginCandidate[];
+  activeChildTurnLinks: DomainRow[];
+  waitingOperations: DomainRow[];
+  availableInbox: DomainRow[];
+  pendingDeliveries: DomainRow[];
+  waitingToolExecutions: DomainRow[];
+  interruptingChildren: DomainRow[];
+  interruptedEmptyBridges: DomainRow[];
+}
+
+export interface ColdRecoveryInventory {
+  phaseD?: ColdRecoveryPhaseDInventory;
+  phaseF?: ColdRecoveryPhaseFInventory;
+}
+
+export interface ConversationSubtreeInspectionSnapshot {
+  conversations: DomainRow[];
+  childExecutions: DomainRow[];
+  childOrigins: DomainRow[];
+  sourceOrigins: DomainRow[];
+  turns: DomainRow[];
+  leases: DomainRow[];
+  activeChildTurnLinks: DomainRow[];
+  pendingIntentLinks: DomainRow[];
+  childTurnLinks: DomainRow[];
+  parentLinks: DomainRow[];
+  parentWaits: DomainRow[];
+  continuationWaits: Array<{ operation: DomainRow; childExecutionId: string }>;
+  executingToolCalls: DomainRow[];
+  queuedIntents: Array<{ intent: DomainRow; revisionSeq: string }>;
+  deliveries: DomainRow[];
+  answerBridges: DomainRow[];
+  answerSubmissions: DomainRow[];
+  answerInboxItems: DomainRow[];
+  answerDeliveries: DomainRow[];
+  parentNotices: Array<{
+    delivery: DomainRow;
+    submission: DomainRow;
+    bridge: DomainRow;
+    title: string | null;
+    childConversationId: string | null;
+    pendingInput?: { link: DomainRow; input: DomainRow };
+  }>;
+  continuationsByDelivery: Array<[string, { intent: DomainRow; childLinks: DomainRow[] }]>;
+  rootChildDetached: boolean;
+  wakesByDelivery: Array<[string, DomainRow[]]>;
+  processSources: DomainRow[];
+  processes: DomainRow[];
+  processReceipts: DomainRow[];
+  processDispatches: DomainRow[];
 }
 
 export interface ClientProjectionSnapshot {
@@ -378,10 +500,14 @@ export type DatabaseWorkerRequestPayload =
   | { kind: 'relocatedWorkInventory' }
   | { kind: 'conversationRuntimeWork'; conversationId: string }
   | { kind: 'contextMaterialization'; rootId: string }
-  | { kind: 'contextContentMaterialization'; rootId: string }
+  | { kind: 'contextContentMaterialization'; rootId: string; knownBodyContentObjectIds?: string[] }
   | { kind: 'modelStreamEvent'; input: ModelStreamEventCommitInput }
   | { kind: 'modelStreamActivity'; input: ModelStreamActivityInput }
   | { kind: 'cancelCurrentModelRequest'; input: ModelRequestCancelInput }
+  | { kind: 'openSocketGeneration'; input: ModelRequestOpenSocketGenerationInput }
+  | { kind: 'finalOutputFenceRead'; input: FinalOutputFenceReadInput }
+  | { kind: 'coldRecoveryInventory'; input: ColdRecoveryInventoryInput }
+  | { kind: 'inspectConversationSubtree'; conversationId: string }
   | { kind: 'singleResponseMeasurement'; requestId: string; expectedIdentity: string }
   | { kind: 'clientProjectionSnapshot'; activeConversationId: string | null }
   | { kind: 'clientKeysetPage'; input: ClientKeysetPageInput }
@@ -392,8 +518,6 @@ export type DatabaseWorkerRequestPayload =
   | { kind: 'clientNavigationChanges' }
   /** Rows over every Runtime domain table, counted in one read transaction of the reader connection. */
   | { kind: 'countDomainRows' }
-  /** Consistent SQLite Backup API copy of the live database into its own control root. */
-  | { kind: 'backupDatabase'; destinationPath: string }
   /**
    * One write transaction over several requests, only on a maintenance instance (see
    * DatabaseWorkerData.maintenance): begun with synchronous = FULL, steps appended in chunks under
@@ -479,7 +603,7 @@ export interface DatabaseWorkerDiagnostics extends DatabaseFoundationInspection 
 
 export type DatabaseWorkerResponse =
   | { type: 'ready'; workerThreadId: number; mode: DatabaseWorkerData['mode'] }
-  | ({ type: 'response'; id: number; ok: true; result: SnapshotBarrier<DomainRow[] | import('./conversationCurrentWorkSnapshot').CurrentConversationTurns | import('./conversationCurrentWorkSnapshot').NativeSteeringReceiptFacts | import('./modelRequestWorkSnapshot').ModelRequestStopCandidates | import('./childExecutionFactsSnapshot').ChildExecutionSnapshot | import('./childExecutionFactsSnapshot').ChildExecutionSnapshot[] | import('./childExecutionFactsSnapshot').ChildExecutionSubtreeFacts | import('./childExecutionFactsSnapshot').ChildContinuationWaitFacts> | SingleResponseMeasurement | SnapshotBarrier<CurrentTurnTaskSnapshot> | SnapshotBarrier<ContextHandleEvidenceFrontier> | SnapshotBarrier<SelectedContextAuthoritySource> | SnapshotBarrier<NativePendingToolCall[] | NativeSteeringInFlightEntry[] | string[]> | SnapshotBarrier<AttachmentProjectionSegmentSnapshot | AttachmentProjectionLinksSnapshot> | ExecutionLeaseRenewalResult | RuntimeHistoryRepairResult | MergeModelAggregate[] | RuntimeCommitResult | ModelStreamEventCommitResult | ModelStreamActivityResult | ModelRequestCancelResult | ClientKeysetPageResult | ClientVisibleMessageHistoryPageResult | ClientCollaborationHistoryPageResult | ConversationHistoryProjectionResult | ConversationRuntimeWorkStatusResult | ProcessOutputRegistrationMismatch[] | EffectReceiptReconciliationCandidate[] | ChildConversationOriginCandidate[] | ChildProcessCleanupMaterializationCandidate[] | RuntimeContentUsageRow[] | RelocatedWorkInventory | SnapshotBarrier<ToolFactsSnapshot> | SnapshotBarrier<ConversationChildTaskFacts> | SnapshotBarrier<ClientProjectionSnapshot> | SnapshotBarrier<Array<DomainRow | DomainRow[] | null>> | SnapshotBarrier<DomainRow[]> | SnapshotBarrier<ContextMaterializationSnapshot> | SnapshotBarrier<ContextContentMaterializationSnapshot> | DatabaseWorkerDiagnostics | RuntimeMaintenanceCommitResult | RuntimeMaintenanceRollbackResult | RuntimeWalCheckpointResult | boolean | string | null;
+  | ({ type: 'response'; id: number; ok: true; result: SnapshotBarrier<DomainRow[] | import('./conversationCurrentWorkSnapshot').CurrentConversationTurns | import('./conversationCurrentWorkSnapshot').NativeSteeringReceiptFacts | import('./modelRequestWorkSnapshot').ModelRequestStopCandidates | import('./childExecutionFactsSnapshot').ChildExecutionSnapshot | import('./childExecutionFactsSnapshot').ChildExecutionSnapshot[] | import('./childExecutionFactsSnapshot').ChildExecutionSubtreeFacts | import('./childExecutionFactsSnapshot').ChildContinuationWaitFacts> | SingleResponseMeasurement | SnapshotBarrier<CurrentTurnTaskSnapshot> | SnapshotBarrier<ContextHandleEvidenceFrontier> | SnapshotBarrier<SelectedContextAuthoritySource> | SnapshotBarrier<NativePendingToolCall[] | NativeSteeringInFlightEntry[] | string[]> | SnapshotBarrier<AttachmentProjectionSegmentSnapshot | AttachmentProjectionLinksSnapshot> | SnapshotBarrier<FinalOutputFenceReadBundle> | SnapshotBarrier<ColdRecoveryInventory> | SnapshotBarrier<ConversationSubtreeInspectionSnapshot | null> | ExecutionLeaseRenewalResult | RuntimeHistoryRepairResult | MergeModelAggregate[] | RuntimeCommitResult | ModelStreamEventCommitResult | ModelStreamActivityResult | ModelRequestCancelResult | ModelRequestOpenSocketGenerationResult | ClientKeysetPageResult | ClientVisibleMessageHistoryPageResult | ClientCollaborationHistoryPageResult | ConversationHistoryProjectionResult | ConversationRuntimeWorkStatusResult | ProcessOutputRegistrationMismatch[] | EffectReceiptReconciliationCandidate[] | ChildConversationOriginCandidate[] | ChildProcessCleanupMaterializationCandidate[] | RuntimeContentUsageRow[] | RelocatedWorkInventory | SnapshotBarrier<ToolFactsSnapshot> | SnapshotBarrier<ConversationChildTaskFacts> | SnapshotBarrier<ClientProjectionSnapshot> | SnapshotBarrier<Array<DomainRow | DomainRow[] | null>> | SnapshotBarrier<DomainRow[]> | SnapshotBarrier<ContextMaterializationSnapshot> | SnapshotBarrier<ContextContentMaterializationSnapshot> | DatabaseWorkerDiagnostics | RuntimeMaintenanceCommitResult | RuntimeMaintenanceRollbackResult | RuntimeWalCheckpointResult | boolean | string | null;
       /**
        * Answer of a committed `transaction`: its RuntimeCommitResult is the `commit` message posted
        * right before this response (with this commitSeq) and `result` is null, so a large commit is

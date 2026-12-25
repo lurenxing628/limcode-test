@@ -102,11 +102,19 @@ export class PhaseFRecoveryScanner {
     const gate = new ConversationOwnershipGate(this.database, 'claim');
     const context: PhaseFScanContext = { ...(conversationId === undefined ? {} : { conversationId }), gate };
     try {
-      await this.reconcileChildConversationOrigins(signal, context);
-      // Batch all independent candidate queries at one consistent SQLite read snapshot. If a step
-      // finds any work to inspect or mutate, later steps drop the prefetch and read fresh rows.
-      let prefetched: PhaseFRunAllPrefetch | undefined = await this.readRunAllPrefetch();
-      let ranAnyWork = false;
+      // Read origin candidates and all 7 independent recovery candidate sets in one consistent
+      // reader transaction. If origin reconciliation or any scan mutates rows, later steps drop
+      // the prefetch and read fresh rows.
+      const initialInventory = (await this.database.coldRecoveryInventory({ scope: 'phase_f' })).snapshot.phaseF!;
+      const reconciledOrigins = await this.reconcileChildConversationOrigins(
+        signal,
+        context,
+        initialInventory.childConversationOriginCandidates
+      );
+      let prefetched: PhaseFRunAllPrefetch | undefined = reconciledOrigins
+        ? await this.readRunAllPrefetch()
+        : { ...initialInventory, activeTurnLinks: initialInventory.activeChildTurnLinks };
+      let ranAnyWork = reconciledOrigins;
       // A Host may die after the child Turn commits terminal but before the process-local
       // coordinator clears ChildExecutionActiveTurnLink. Reconcile that durable half-transition
       // before the registered scans so history/runtime state cannot remain falsely active forever.
@@ -164,32 +172,8 @@ export class PhaseFRecoveryScanner {
   }
 
   private async readRunAllPrefetch(): Promise<PhaseFRunAllPrefetch> {
-    const [
-      activeTurnLinks,
-      waitingOperations,
-      availableInbox,
-      pendingDeliveries,
-      waitingToolExecutions,
-      interruptingChildren,
-      interruptedEmptyBridges
-    ] = await batchListAll(this.database, [
-      { domain: 'ChildExecutionActiveTurnLink' },
-      { domain: 'Operation', where: { status: 'waiting_answer' } },
-      { domain: 'RuntimeInboxItem', where: { state: 'available' } },
-      { domain: 'RuntimeDelivery', where: { state: 'pending' } },
-      { domain: 'ToolExecution', where: { status: 'waiting_answer' } },
-      { domain: 'ChildExecution', where: { status: 'interrupting' } },
-      { domain: 'AnswerBridge', where: { status: 'interrupted', current_submission_id: null } }
-    ]);
-    return {
-      activeTurnLinks,
-      waitingOperations,
-      availableInbox,
-      pendingDeliveries,
-      waitingToolExecutions,
-      interruptingChildren,
-      interruptedEmptyBridges
-    };
+    const inventory = (await this.database.coldRecoveryInventory({ scope: 'phase_f' })).snapshot.phaseF!;
+    return { ...inventory, activeTurnLinks: inventory.activeChildTurnLinks };
   }
 
   /** Local/peer commits converge only live child waits whose parent this Host already serves. */
@@ -238,10 +222,14 @@ export class PhaseFRecoveryScanner {
   }
 
   /** Deterministic lineage migration for pre-atomic child records; it adds no fifth scan ID. */
-  private async reconcileChildConversationOrigins(signal: AbortSignal | undefined, context: PhaseFScanContext): Promise<void> {
+  private async reconcileChildConversationOrigins(
+    signal: AbortSignal | undefined,
+    context: PhaseFScanContext,
+    prefetchedCandidates?: readonly { childExecutionId: string }[]
+  ): Promise<boolean> {
     signal?.throwIfAborted();
-    const candidates = await this.database.childConversationOriginCandidates();
-    if (candidates.length === 0) return;
+    const candidates = prefetchedCandidates ?? await this.database.childConversationOriginCandidates();
+    if (candidates.length === 0) return false;
     let scopedCandidates = candidates;
     if (context.conversationId !== undefined) {
       const childSnapshot = (await this.database.snapshot(candidates.map((candidate) =>
@@ -257,6 +245,7 @@ export class PhaseFRecoveryScanner {
       // The origin fact is immutable and idempotent; any Host may materialize the missing fact.
       await this.children.ensureConversationOrigin(candidate.childExecutionId);
     }
+    return scopedCandidates.length > 0;
   }
 
   /** Deterministic DB-only closure; it adds no fifth registered recovery policy. */

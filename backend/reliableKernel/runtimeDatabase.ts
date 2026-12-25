@@ -26,12 +26,18 @@ import type {
   ClientKeysetPageResult,
   ClientVisibleMessageHistoryPageInput,
   ClientVisibleMessageHistoryPageResult,
+  ColdRecoveryInventory,
+  ColdRecoveryInventoryInput,
   ConversationHistoryProjectionInput,
   ConversationHistoryProjectionResult,
   ConversationRuntimeWorkStatusResult,
+  ConversationSubtreeInspectionSnapshot,
   ClientProjectionSnapshot,
+  ContextContentMaterializationOptions,
   ContextContentMaterializationSnapshot,
   ContextMaterializationSnapshot,
+  FinalOutputFenceReadBundle,
+  FinalOutputFenceReadInput,
   SelectedContextAuthoritySourceInput,
   SelectedContextAuthoritySource,
   ChildConversationOriginCandidate,
@@ -47,6 +53,8 @@ import type {
   ModelStreamEventCommitResult,
   ModelRequestCancelInput,
   ModelRequestCancelResult,
+  ModelRequestOpenSocketGenerationInput,
+  ModelRequestOpenSocketGenerationResult,
   EffectReceiptReconciliationCandidate,
   ProcessOutputRegistrationMismatch,
   DatabaseWorkerRequestPayload,
@@ -57,6 +65,11 @@ import type {
   SerializedWorkerError,
   ToolFactsSnapshot
 } from './databaseWorkerProtocol';
+import {
+  requireBackupDestination,
+  type RuntimeBackupWorkerData,
+  type RuntimeBackupWorkerResponse
+} from './runtimeBackupWorker';
 import type { ConversationChildTaskFacts } from './childTaskFactsSnapshot';
 import type { ContextHandleEvidenceFrontier } from './contextHandleEvidenceFrontier';
 import type { RuntimeContentUsageRow } from './runtimeContentUsage';
@@ -115,12 +128,24 @@ export class RuntimeDatabaseWorkerError extends Error {
 
 export interface ExternalDataVersionSubscribeOptions {
   pollIntervalMs?: number;
+  /** Slower polling interval used while this subscriber is marked idle. */
+  idlePollIntervalMs?: number;
+  /** Initial idle state; any active subscriber still drives the shared poller at its fast interval. */
+  idle?: boolean;
   onError?: (error: unknown) => void;
+}
+
+export interface ExternalDataVersionSubscription {
+  (): void;
+  setIdle(idle: boolean): void;
+  setPollIntervalMs(pollIntervalMs: number): void;
 }
 
 interface ExternalDataVersionSubscriber {
   listener: (version: string) => void;
   pollIntervalMs: number;
+  idlePollIntervalMs?: number;
+  idle: boolean;
   onError?: (error: unknown) => void;
 }
 
@@ -206,7 +231,9 @@ export class RuntimeDatabase {
     }
   };
   private nextRequestId = 1;
+  private closing = false;
   private closed = false;
+  private readonly inFlightBackups = new Set<Promise<void>>();
   private readonly closeListeners = new Set<(failure?: Error) => void>();
   private failure: Error | undefined;
   private closePromise: Promise<void> | undefined;
@@ -236,6 +263,8 @@ export class RuntimeDatabase {
   private externalDataVersionPollTimer: NodeJS.Timeout | undefined;
   private externalDataVersionPollIntervalMs: number | undefined;
   private externalDataVersionPollDispatching = false;
+  private externalDataVersionWakeupScheduled = false;
+  private externalDataVersionWakeupAgain = false;
 
   private constructor(
     private readonly authority: RootAuthority,
@@ -729,13 +758,14 @@ export class RuntimeDatabase {
 
   /**
    * Subscribes to the single shared external `data_version` poller on this RuntimeDatabase.
-   * Multiple watchers and feeds share one timer (at the minimum requested interval) and one worker
-   * round-trip per tick.
+   * Multiple watchers and feeds share one timer (at the minimum effective interval) and one worker
+   * round-trip per tick. Callers may toggle `setIdle(true/false)` or `setPollIntervalMs(ms)` on
+   * the returned handle; the handle itself remains directly callable as an unsubscribe function.
    */
   public subscribeExternalDataVersion(
     listener: (version: string) => void,
     options: ExternalDataVersionSubscribeOptions = {}
-  ): () => void {
+  ): ExternalDataVersionSubscription {
     if (typeof listener !== 'function') {
       throw new TypeError('External data-version listener must be a function.');
     }
@@ -743,18 +773,81 @@ export class RuntimeDatabase {
     if (!Number.isSafeInteger(pollIntervalMs) || pollIntervalMs <= 0) {
       throw new RangeError('External data-version poll interval must be a positive integer.');
     }
-    if (this.closed) return () => undefined;
+    const idlePollIntervalMs = options.idlePollIntervalMs;
+    if (idlePollIntervalMs !== undefined && (!Number.isSafeInteger(idlePollIntervalMs) || idlePollIntervalMs <= 0)) {
+      throw new RangeError('External data-version idle poll interval must be a positive integer.');
+    }
+    if (this.closed) {
+      const noop = (() => undefined) as ExternalDataVersionSubscription;
+      noop.setIdle = () => undefined;
+      noop.setPollIntervalMs = () => undefined;
+      return noop;
+    }
     const subscriber: ExternalDataVersionSubscriber = {
       listener,
       pollIntervalMs,
+      ...(idlePollIntervalMs !== undefined ? { idlePollIntervalMs } : {}),
+      idle: options.idle === true,
       onError: options.onError
     };
     this.externalDataVersionSubscribers.add(subscriber);
     this.reconcileExternalDataVersionPoller();
-    return () => {
+    const subscription = (() => {
       if (!this.externalDataVersionSubscribers.delete(subscriber)) return;
       this.reconcileExternalDataVersionPoller();
+    }) as ExternalDataVersionSubscription;
+    subscription.setIdle = (idle: boolean) => {
+      if (!this.externalDataVersionSubscribers.has(subscriber)) return;
+      const next = idle === true;
+      if (subscriber.idle === next) return;
+      subscriber.idle = next;
+      this.reconcileExternalDataVersionPoller();
     };
+    subscription.setPollIntervalMs = (nextIntervalMs: number) => {
+      if (!Number.isSafeInteger(nextIntervalMs) || nextIntervalMs <= 0) {
+        throw new RangeError('External data-version poll interval must be a positive integer.');
+      }
+      if (!this.externalDataVersionSubscribers.has(subscriber)) return;
+      if (subscriber.pollIntervalMs === nextIntervalMs) return;
+      subscriber.pollIntervalMs = nextIntervalMs;
+      this.reconcileExternalDataVersionPoller();
+    };
+    return subscription;
+  }
+
+  /**
+   * Coalesced zero-timer wakeup hook for loopback peer-commit notifications. Triggers an immediate
+   * single `externalDataVersion()` check across active subscribers; bursts coalesce into one check,
+   * and wakeups arriving during an in-flight check schedule at most one follow-up check.
+   */
+  public notifyExternalCommitWakeup(): void {
+    if (this.closed || this.externalDataVersionSubscribers.size === 0) return;
+    if (this.externalDataVersionPollDispatching) {
+      this.externalDataVersionWakeupAgain = true;
+      return;
+    }
+    this.scheduleExternalCommitWakeupMicrotask();
+  }
+
+  private scheduleExternalCommitWakeupMicrotask(): void {
+    if (this.externalDataVersionWakeupScheduled || this.closed || this.externalDataVersionSubscribers.size === 0) {
+      return;
+    }
+    this.externalDataVersionWakeupScheduled = true;
+    queueMicrotask(() => {
+      this.externalDataVersionWakeupScheduled = false;
+      if (this.closed || this.externalDataVersionSubscribers.size === 0) return;
+      if (this.externalDataVersionPollDispatching) {
+        this.externalDataVersionWakeupAgain = true;
+        return;
+      }
+      void this.pollExternalDataVersionSubscribers();
+    });
+  }
+
+  private effectiveSubscriberPollIntervalMs(subscriber: ExternalDataVersionSubscriber): number {
+    if (!subscriber.idle) return subscriber.pollIntervalMs;
+    return subscriber.idlePollIntervalMs ?? Math.max(subscriber.pollIntervalMs, subscriber.pollIntervalMs * 4);
   }
 
   private reconcileExternalDataVersionPoller(): void {
@@ -764,7 +857,8 @@ export class RuntimeDatabase {
     }
     let minIntervalMs = Number.POSITIVE_INFINITY;
     for (const subscriber of this.externalDataVersionSubscribers) {
-      if (subscriber.pollIntervalMs < minIntervalMs) minIntervalMs = subscriber.pollIntervalMs;
+      const effective = this.effectiveSubscriberPollIntervalMs(subscriber);
+      if (effective < minIntervalMs) minIntervalMs = effective;
     }
     if (this.externalDataVersionPollTimer && this.externalDataVersionPollIntervalMs === minIntervalMs) {
       return;
@@ -817,6 +911,10 @@ export class RuntimeDatabase {
       }
     } finally {
       this.externalDataVersionPollDispatching = false;
+      if (this.externalDataVersionWakeupAgain && !this.closed && this.externalDataVersionSubscribers.size > 0) {
+        this.externalDataVersionWakeupAgain = false;
+        this.scheduleExternalCommitWakeupMicrotask();
+      }
     }
   }
 
@@ -1036,10 +1134,13 @@ export class RuntimeDatabase {
   }
 
   private markClosed(failure?: unknown): void {
+    this.closing = true;
     if (this.closed) return;
     if (failure !== undefined) this.failure = failure instanceof Error ? failure : new Error(String(failure));
     this.stopHeartbeatTimer();
     this.stopExternalDataVersionPoller();
+    this.externalDataVersionWakeupScheduled = false;
+    this.externalDataVersionWakeupAgain = false;
     this.externalDataVersionSubscribers.clear();
     this.externalClientCommits.close();
     this.externalAttachmentCommits.close();
@@ -1109,11 +1210,17 @@ export class RuntimeDatabase {
 
   /** Fixed Context + CAS read executed off the Extension Host event loop. */
   public async materializeContextContent(
-    rootId: string
+    rootId: string,
+    options?: ContextContentMaterializationOptions
   ): Promise<SnapshotBarrier<ContextContentMaterializationSnapshot>> {
     if (typeof rootId !== 'string' || rootId.length === 0) throw new TypeError('Context rootId must be non-empty.');
+    const knownBodyContentObjectIds = options?.knownBodyContentObjectIds
+      ? [...new Set(options.knownBodyContentObjectIds.map((id) => requireNonEmptyText(id, 'knownBodyContentObjectIds[]')))]
+      : undefined;
     return this.request<SnapshotBarrier<ContextContentMaterializationSnapshot>>({
-      kind: 'contextContentMaterialization', rootId
+      kind: 'contextContentMaterialization',
+      rootId,
+      ...(knownBodyContentObjectIds !== undefined ? { knownBodyContentObjectIds } : {})
     });
   }
 
@@ -1146,6 +1253,61 @@ export class RuntimeDatabase {
     return this.requestWithExecutionFence(executionFence, {
       kind: 'cancelCurrentModelRequest',
       input: executionFence ? { ...input, executionFence } : input
+    });
+  }
+
+  /**
+   * Atomic read-modify-write advancing a ModelRequest's socket generation in a single fenced writer
+   * transaction, reusing the standard executeSteps + aggregate validation pipeline.
+   */
+  public async openSocketGeneration(
+    input: Omit<ModelRequestOpenSocketGenerationInput, 'executionFence'>
+  ): Promise<ModelRequestOpenSocketGenerationResult> {
+    const executionFence = currentExecutionLeaseFence();
+    return this.requestWithExecutionFence(executionFence, {
+      kind: 'openSocketGeneration',
+      input: executionFence ? { ...input, executionFence } : input
+    });
+  }
+
+  /**
+   * Consistent single-snapshot read for final-output fence evaluation: returns existing fences,
+   * Turn, ModelRequest, ToolCallSourceLinks, and all pending current_turn RuntimeDeliveries
+   * targeting this Turn without narrowing by target_conversation_id.
+   */
+  public async readFinalOutputFenceBundle(
+    input: FinalOutputFenceReadInput
+  ): Promise<SnapshotBarrier<FinalOutputFenceReadBundle>> {
+    return this.request<SnapshotBarrier<FinalOutputFenceReadBundle>>({
+      kind: 'finalOutputFenceRead',
+      input: {
+        turnId: requireNonEmptyText(input.turnId, 'turnId'),
+        modelRequestId: requireNonEmptyText(input.modelRequestId, 'modelRequestId')
+      }
+    });
+  }
+
+  /** Bounded consistent reader snapshot for Phase D / Phase F cold recovery scans. */
+  public async coldRecoveryInventory(
+    input: ColdRecoveryInventoryInput
+  ): Promise<SnapshotBarrier<ColdRecoveryInventory>> {
+    return this.request<SnapshotBarrier<ColdRecoveryInventory>>({
+      kind: 'coldRecoveryInventory',
+      input: {
+        scope: input.scope,
+        ...(input.conversationId === undefined ? {} : { conversationId: requireNonEmptyText(input.conversationId, 'conversationId') }),
+        ...(input.includeReceiptCandidates === undefined ? {} : { includeReceiptCandidates: input.includeReceiptCandidates })
+      }
+    });
+  }
+
+  /** Consistent reader snapshot of a Conversation and its Subagent-origin subtree for deletion inspection. */
+  public async inspectConversationSubtree(
+    conversationId: string
+  ): Promise<SnapshotBarrier<ConversationSubtreeInspectionSnapshot | null>> {
+    return this.request<SnapshotBarrier<ConversationSubtreeInspectionSnapshot | null>>({
+      kind: 'inspectConversationSubtree',
+      conversationId: requireNonEmptyText(conversationId, 'conversationId')
     });
   }
 
@@ -1207,21 +1369,69 @@ export class RuntimeDatabase {
   }
 
   /**
-   * Online, consistent copy of this database through the SQLite Backup API on a dedicated worker
-   * connection, so other Hosts keep writing meanwhile. The destination must be a new file inside
-   * this root's control directory; the caller verifies and publishes it.
+   * Online, consistent copy of this database through the SQLite Backup API in a dedicated
+   * short-lived backup worker thread, leaving the primary database worker free for concurrent
+   * reads, stops, and lease renewals. The destination must be a new file inside this root's
+   * control directory; the caller verifies and publishes it.
    */
-  public async backupTo(destinationPath: string): Promise<void> {
-    await this.request<null>({ kind: 'backupDatabase', destinationPath });
+  public backupTo(destinationPath: string): Promise<void> {
+    if (this.closing || this.closed) {
+      return Promise.reject(this.failure ?? new Error('RuntimeDatabase is closed.'));
+    }
+    const metrics = this.performanceMetrics;
+    const startedAtMs = metrics ? performance.now() : undefined;
+    if (metrics) {
+      recordRuntimePerformanceMetric(metrics, {
+        kind: 'database.request',
+        phase: 'started',
+        requestKind: 'backupDatabase'
+      });
+    }
+    const task = (async () => {
+      try {
+        await this.assertUsableBinding('backupDatabase');
+        if (this.closing || this.closed) {
+          throw this.failure ?? new Error('RuntimeDatabase is closed.');
+        }
+        const destination = requireBackupDestination(destinationPath, this.binding.paths.dataRootPath);
+        await runRuntimeBackupWorker(this.binding, destination);
+        if (metrics && startedAtMs !== undefined) {
+          recordRuntimePerformanceMetric(metrics, {
+            kind: 'database.request',
+            phase: 'finished',
+            requestKind: 'backupDatabase',
+            outcome: 'ok',
+            roundTripDurationMs: performance.now() - startedAtMs
+          });
+        }
+      } catch (error) {
+        if (metrics && startedAtMs !== undefined) {
+          recordRuntimePerformanceMetric(metrics, {
+            kind: 'database.request',
+            phase: 'finished',
+            requestKind: 'backupDatabase',
+            outcome: 'error',
+            roundTripDurationMs: performance.now() - startedAtMs
+          });
+        }
+        throw error;
+      }
+    })();
+    const tracked = task.then(() => undefined, () => undefined);
+    this.inFlightBackups.add(tracked);
+    void tracked.finally(() => {
+      this.inFlightBackups.delete(tracked);
+    });
+    return task;
   }
 
   /**
-   * Close ordering: sweep timers stop and any in-flight idle sweep (whose probe still reads the
-   * database) completes while the worker is open; the writer is fenced next, and only then are
-   * durable conversation owner records released — never before, and never after another Host
-   * could have registered this Host's liveness identity.
+   * Close ordering: reject new backups immediately, stop sweep timers, drain in-flight sweeps and
+   * backups while the root remains fenced, close the writer, and only then release
+   * registerInProcessSqliteDatabase, root locks, durable conversation owners, and host liveness.
    */
   public close(): Promise<void> {
+    this.closing = true;
     this.casAccess.fence();
     this.stopHistoryPreparation(new ExecutionHandoffError('RuntimeDatabase is closing.'));
     if (!this.closePromise) {
@@ -1236,6 +1446,7 @@ export class RuntimeDatabase {
   }
 
   private async closeRuntime(): Promise<void> {
+    this.closing = true;
     this.stopHeartbeatTimer();
     this.conversationOwnerSweepsStopped = true;
     if (this.conversationOwnerSweepTimer) {
@@ -1250,6 +1461,11 @@ export class RuntimeDatabase {
     } finally {
       this.markClosed();
       this.commitListeners.clear();
+      // Drain every admitted short-lived backup worker before terminating the primary worker and
+      // releasing root/Host/in-process-SQLite guards, so no backup connection can outlive host liveness.
+      while (this.inFlightBackups.size > 0) {
+        await Promise.allSettled([...this.inFlightBackups]);
+      }
       await this.worker.terminate();
       // Keep root/Host/conversation admission fenced until both workers and every sidecar handle
       // have closed. A failed resource close can be retried; it cannot release ownership early.
@@ -1648,6 +1864,53 @@ function createWorker(data: DatabaseWorkerData, resourceLimits?: ResourceLimits)
   }
 }
 
+function runRuntimeBackupWorker(binding: RootBinding, destinationPath: string): Promise<void> {
+  const releaseSource = registerInProcessSqliteDatabase(binding.paths.databasePath);
+  const releaseDestination = registerInProcessSqliteDatabase(destinationPath);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    releaseDestination();
+    releaseSource();
+  };
+  let worker: Worker;
+  try {
+    const data: RuntimeBackupWorkerData = { binding, destinationPath };
+    worker = new Worker(path.join(__dirname, 'runtimeBackupWorker.js'), { workerData: data });
+  } catch (error) {
+    release();
+    return Promise.reject(error);
+  }
+  return new Promise<void>((resolve, reject) => {
+    let response: RuntimeBackupWorkerResponse | undefined;
+    let workerError: Error | undefined;
+    worker.on('message', (message: RuntimeBackupWorkerResponse) => {
+      response = message;
+    });
+    worker.once('error', (error: Error) => {
+      workerError = error;
+    });
+    worker.once('exit', (code) => {
+      release();
+      if (workerError) {
+        reject(workerError);
+        return;
+      }
+      if (response) {
+        if (response.ok) {
+          if (code === 0) resolve();
+          else reject(new Error(`SQLite backup worker exited with code ${code}.`));
+        } else {
+          reject(new RuntimeDatabaseWorkerError(response.error));
+        }
+        return;
+      }
+      reject(new Error(`SQLite backup worker exited without a response (code ${code}).`));
+    });
+  });
+}
+
 function waitForReady(
   worker: Worker,
   expectedMode: DatabaseWorkerData['mode']
@@ -1695,6 +1958,8 @@ function databaseMetricRequestKind(
     || kind === 'currentConversationTurns' || kind === 'nativeSteeringReceipts') return 'snapshot';
   if (kind === 'childExecutionSnapshot' || kind === 'childExecutionList' || kind === 'childExecutionSubtreeSnapshot' || kind === 'childContinuationWaitFacts') return 'snapshot';
   if (kind === 'selectedContextAuthoritySource' || kind === 'singleResponseMeasurement') return 'snapshot';
+  if (kind === 'finalOutputFenceRead' || kind === 'coldRecoveryInventory' || kind === 'inspectConversationSubtree') return 'snapshot';
+  if (kind === 'openSocketGeneration') return 'transaction';
   // Historical Message pages are the backwards/keyset form of the existing bounded page metric.
   if (kind === 'clientVisibleMessageHistoryPage' || kind === 'clientCollaborationHistoryPage') return 'clientKeysetPage';
   // The conversation pending-work probe, the domain row count and the carried-work inventory are one

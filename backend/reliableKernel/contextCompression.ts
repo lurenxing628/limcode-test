@@ -321,12 +321,11 @@ export class ContextCompressionControlPlane {
           created_at: now
         })
       ]),
-      ...sourceSegments.map((segment, position) => compressionSourceInsert(
+      ...compressionSourceInserts(
         blockId,
-        requireId(segment.segment.id, 'ContextSegment.id'),
-        position,
+        sourceSegments.map((segment) => requireId(segment.segment.id, 'ContextSegment.id')),
         now
-      )),
+      ),
       DOMAIN_REPOSITORIES.domain('ContextSegment').insert({
         id: summarySegmentId,
         content_object_id: summaryContent.metadata.id,
@@ -513,12 +512,11 @@ export class ContextCompressionControlPlane {
           })
         ];
       }),
-      ...sourceRows.map((source, position) => compressionSourceInsert(
+      ...compressionSourceInserts(
         blockId,
-        requireId(source.segment_id, 'CompressionBlockSource.segment_id'),
-        position,
+        sourceRows.map((source) => requireId(source.segment_id, 'CompressionBlockSource.segment_id')),
         now
-      )),
+      ),
       DOMAIN_REPOSITORIES.domain('ContextSegment').insert({
         id: summarySegmentId,
         content_object_id: summaryContent.metadata.id,
@@ -830,19 +828,19 @@ function replacementProjectionPurpose(status: 'disabled' | 'soft_deleted'): stri
   return `compression-replacement-source:${status}`;
 }
 
-function compressionSourceInsert(
+/** Emits a contiguous CompressionBlockSource run so the worker executes chunked multi-row INSERTs. */
+function compressionSourceInserts(
   blockId: string,
-  segmentId: string,
-  position: number,
+  segmentIds: readonly string[],
   now: string
-): RepositoryTransactionStep {
-  return DOMAIN_REPOSITORIES.domain('CompressionBlockSource').insert({
+): RepositoryTransactionStep[] {
+  return segmentIds.map((segmentId, position) => DOMAIN_REPOSITORIES.domain('CompressionBlockSource').insert({
     id: stableId('compression_source', blockId, segmentId, String(position)),
     compression_block_id: blockId,
     segment_id: segmentId,
     position: BigInt(position),
     created_at: now
-  });
+  }));
 }
 
 function headAssertion(head: DomainRow, conversationId: string, rootId: string): RepositoryTransactionStep {

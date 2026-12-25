@@ -4,7 +4,12 @@ import { readNativePendingWork, readNativeSteeringInFlightSnapshot, readNativeAd
 import { readActiveModelRequests, readModelRequestStopCandidates } from './modelRequestWorkSnapshot';
 import { readCurrentConversationTurns, readNativeSteeringReceiptFacts } from './conversationCurrentWorkSnapshot';
 import { readChildExecutionSnapshot, readChildExecutionList, readChildExecutionSubtreeFacts, readChildContinuationWaitFacts } from './childExecutionFactsSnapshot';
-import { CHILD_INTENT_ANSWER_WAIT_OWNER_KIND } from './childSendLineage';
+import {
+  CHILD_INTENT_ANSWER_WAIT_OWNER_KIND,
+  CHILD_TURN_ANSWER_WAIT_OWNER_KIND,
+  LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND
+} from './childSendLineage';
+import { NATIVE_MESSAGE_COMPOSITION_CONTENT_TYPE } from './logicalMessageContent';
 import { ConversationDeletionBlockedError } from './conversationDeletionErrors';
 import { CurrentTurnTaskCardCache } from './currentTurnTaskSnapshot';
 import { assertConversationContextHandleState, assertConversationContextHandleStateUpdate, assertContextRootHandleCatalog } from './conversationContextHandleStateInvariant';
@@ -17,7 +22,6 @@ import { readAttachmentProjectionSegments, readAttachmentProjectionLinks } from 
 import { executeContextSequenceNodeBatch } from './contextSequenceNodeBatch';
 import { originalNativeMessageRevisionId, nativeMessageRevisionItemKey } from './contextNativeMessageProvenance';
 import { nativeItemRevisionId } from './turnOutput';
-import * as fs from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -31,7 +35,6 @@ import { decideExecutionLeaseRenewal, executionLeaseRenewalNow } from './executi
 import { readMergeModelAggregates } from './runtimeMergeAggregatePreflight';
 import { RuntimeDataInvariantError } from './runtimeDataInvariant';
 import { repairHistoryTransaction } from './runtimeHistoryRepairTransaction';
-import { isPathBelow } from '../capabilities/filesystem/pathContainment';
 import {
   assertModelRequestAggregate,
   assertNativeResponseUsageTransition,
@@ -98,11 +101,14 @@ import {
   MODEL_STREAM_TERMINAL_TAIL,
   type ChildConversationOriginCandidate,
   type ChildProcessCleanupMaterializationCandidate,
+  type ColdRecoveryInventory,
+  type ColdRecoveryInventoryInput,
   type ContextContentMaterializationSnapshot,
   type ContextMaterializationRecord,
   type ContextMaterializationSnapshot,
   type ContextModelSource,
   type ContextReminderAuthoritySource,
+  type ConversationSubtreeInspectionSnapshot,
   type DatabaseWorkerData,
   type DatabaseWorkerDiagnostics,
   type DatabaseWorkerRequest,
@@ -112,12 +118,16 @@ import {
   type ExecutionLeaseRenewalInput,
   type ExecutionLeaseRenewalResult,
   type EffectReceiptReconciliationCandidate,
+  type FinalOutputFenceReadBundle,
+  type FinalOutputFenceReadInput,
   type ModelStreamActivityInput,
   type ModelStreamActivityResult,
   type ModelStreamEventCommitInput,
   type ModelStreamEventCommitResult,
   type ModelRequestCancelInput,
   type ModelRequestCancelResult,
+  type ModelRequestOpenSocketGenerationInput,
+  type ModelRequestOpenSocketGenerationResult,
   type ProcessOutputRegistrationMismatch,
   type RuntimeMaintenanceCommitResult,
   type RuntimeWalCheckpointResult,
@@ -726,9 +736,16 @@ async function start(): Promise<void> {
         return;
       }
       if (request.kind === 'contextContentMaterialization') {
-        const content = { cache: contextCasCache, bytes: new Map<string, Buffer>() };
+        const knownIds = request.knownBodyContentObjectIds !== undefined
+          ? new Set(request.knownBodyContentObjectIds.map(requireRuntimeId))
+          : undefined;
+        const content: ContextMaterializationContent = {
+          cache: contextCasCache,
+          bytes: new Map<string, Buffer>(),
+          ...(knownIds !== undefined ? { knownIds, mustTransferIds: new Set<string>() } : {})
+        };
         const structure = executeContextMaterialization(reader, request.rootId, commitSeq, content);
-        const attached = attachContextContent(structure, content.bytes);
+        const attached = attachContextContent(structure, content);
         respond({ type: 'response', id: request.id, ok: true, result: attached.result }, attached.transferList);
         return;
       }
@@ -760,6 +777,40 @@ async function start(): Promise<void> {
           postCommit(result.commit);
         }
         respond({ type: 'response', id: request.id, ok: true, result });
+        return;
+      }
+      if (request.kind === 'openSocketGeneration') {
+        assertDatabaseBinding(writer, data.binding);
+        const result = executeOpenSocketGeneration(writer, request.input, commitSeq + 1n, attachmentScopeCache);
+        if (result.opened) {
+          commitSeq += 1n;
+          postCommit(result.commit);
+        }
+        respond({ type: 'response', id: request.id, ok: true, result });
+        return;
+      }
+      if (request.kind === 'finalOutputFenceRead') {
+        const snapshot = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeFinalOutputFenceRead(reader, request.input);
+        })();
+        respond({ type: 'response', id: request.id, ok: true, result: { snapshotCommitSeq: commitSeq.toString(), snapshot } });
+        return;
+      }
+      if (request.kind === 'coldRecoveryInventory') {
+        const snapshot = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeColdRecoveryInventory(reader, request.input);
+        })();
+        respond({ type: 'response', id: request.id, ok: true, result: { snapshotCommitSeq: commitSeq.toString(), snapshot } });
+        return;
+      }
+      if (request.kind === 'inspectConversationSubtree') {
+        const snapshot = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeInspectConversationSubtree(reader, request.conversationId);
+        })();
+        respond({ type: 'response', id: request.id, ok: true, result: { snapshotCommitSeq: commitSeq.toString(), snapshot } });
         return;
       }
       if (request.kind === 'singleResponseMeasurement') {
@@ -848,30 +899,6 @@ async function start(): Promise<void> {
           return executeConversationHistoryProjection(reader, request.input, historyMessageCounts, beforeDataVersion);
         })();
         respond({ type: 'response', id: request.id, ok: true, result });
-        return;
-      }
-      if (request.kind === 'backupDatabase') {
-        assertDatabaseBinding(reader, data.binding);
-        const destination = requireBackupDestination(request.destinationPath, data.binding.paths.dataRootPath);
-        // A separate read-only connection. The Backup API's first step copies no page and the
-        // progress callback then asks for all of them, so the whole database is copied in one
-        // synchronous call on this worker thread: this window's database requests queue until it
-        // returns (the cost is documented in runtime-diagnostics.md). That single step holds one
-        // read transaction, so a concurrent commit from another Host cannot restart a partially
-        // copied backup.
-        const source = new Database(toSqliteFilePath(data.binding.paths.databasePath), { readonly: true, fileMustExist: true });
-        // Answered after later requests ran; `respond` reports only this request's own measurement,
-        // and a backup never takes this worker's writer lock, so its response has no writeLock.
-        void source.backup(toSqliteFilePath(destination), { progress: () => 0x7fffffff }).then(
-          () => {
-            source.close();
-            respond({ type: 'response', id: request.id, ok: true, result: null });
-          },
-          (error: unknown) => {
-            source.close();
-            respond({ type: 'response', id: request.id, ok: false, error: serializeError(error) });
-          }
-        );
         return;
       }
       if (request.kind === 'countDomainRows') {
@@ -1436,7 +1463,7 @@ function executeExecutionLeaseRenewal(
 
 /** Requests refused while a maintenance transaction is open: every other writer entry point, the durability checkpoint too. */
 const MAINTENANCE_EXCLUSIVE_WRITES: ReadonlySet<string> = new Set([
-  'renewExecutionLease', 'transaction', 'modelStreamEvent', 'modelStreamActivity', 'cancelCurrentModelRequest', 'maintenanceBegin', 'maintenanceRepairHistory', 'durabilityCheckpoint'
+  'renewExecutionLease', 'transaction', 'modelStreamEvent', 'modelStreamActivity', 'cancelCurrentModelRequest', 'openSocketGeneration', 'maintenanceBegin', 'maintenanceRepairHistory', 'durabilityCheckpoint'
 ]);
 
 /** Ids per page of a maintenance commit's aggregate check. */
@@ -1903,6 +1930,111 @@ function executeCancelCurrentModelRequest(
   }
 }
 
+function executeOpenSocketGeneration(
+  database: Database.Database,
+  input: ModelRequestOpenSocketGenerationInput,
+  nextCommitSeq: bigint,
+  attachmentScopeCache: AttachmentProjectionScopeCache
+): ModelRequestOpenSocketGenerationResult {
+  const modelRequestId = requireRuntimeId(input.modelRequestId);
+  const attemptSeq = requirePositiveInteger(input.attemptSeq, 'ModelRequestOpenSocketGeneration.attemptSeq');
+  if (typeof input.now !== 'string' || input.now.length === 0) {
+    throw new TypeError('ModelRequestOpenSocketGeneration.now must be non-empty.');
+  }
+  if (!input.expectedStats || typeof input.expectedStats !== 'object' || Array.isArray(input.expectedStats)) {
+    throw new TypeError('ModelRequestOpenSocketGeneration.expectedStats must be an object.');
+  }
+  beginMeasuredWrite(database);
+  try {
+    clearTransactionChangeCapture(database);
+    assertExecutionLeaseFence(database, input.executionFence);
+    const requestRaw = prepareCached(database, 'SELECT * FROM model_request WHERE id = ?').get(modelRequestId);
+    if (!requestRaw) throw new Error(`ModelRequest ${modelRequestId} does not exist.`);
+    const request = DOMAIN_REPOSITORIES.codec('ModelRequest').decode(requestRaw as Record<string, unknown>);
+    const fence = prepareCached(database,
+      'SELECT id FROM model_stream_fence WHERE model_request_id = ? LIMIT 1'
+    ).get(modelRequestId);
+    if (request.status === 'terminal' || fence) {
+      database.exec('ROLLBACK');
+      return { opened: false, reason: 'terminal' };
+    }
+    const turnId = requireRuntimeId(request.turn_id);
+    const turn = prepareCached(database, 'SELECT status FROM turn WHERE id = ?').get(turnId) as { status?: unknown } | undefined;
+    if (!turn) throw new Error(`Turn ${turnId} does not exist.`);
+    if (turn.status !== 'active') {
+      database.exec('ROLLBACK');
+      return { opened: false, reason: 'turn_not_active' };
+    }
+    const identity = decodeModelStreamIdentity(request.stream_stats_json);
+    const currentStats = request.stream_stats_json as Record<string, unknown>;
+    const expected = input.expectedStats;
+    const matchesExpected = identity.attemptSeq === attemptSeq
+      && currentStats.attemptSeq === expected.attemptSeq
+      && currentStats.socketGeneration === expected.socketGeneration
+      && currentStats.retryReason === expected.retryReason
+      && currentStats.retryMaxAttempts === expected.retryMaxAttempts
+      && currentStats.retryDelayMs === expected.retryDelayMs
+      && currentStats.retryNotBeforeAt === expected.retryNotBeforeAt
+      && currentStats.retryConfiguredDelayMs === expected.retryConfiguredDelayMs
+      && currentStats.retryProviderDelayMs === expected.retryProviderDelayMs
+      && currentStats.retryForced === expected.retryForced;
+    if (!matchesExpected) {
+      database.exec('ROLLBACK');
+      return { opened: false, reason: 'identity_changed' };
+    }
+    const nextSocketGeneration = identity.socketGeneration + 1n;
+    const nextStats: Record<string, unknown> = {
+      ...currentStats,
+      socketGeneration: nextSocketGeneration.toString()
+    };
+    delete nextStats.retryNotBeforeAt;
+    delete nextStats.retryDelayMs;
+    delete nextStats.retryConfiguredDelayMs;
+    delete nextStats.retryProviderDelayMs;
+    delete nextStats.retryForced;
+    delete nextStats.lastStreamSeq;
+    delete nextStats.lastStreamEventAt;
+    const nextIdentity = decodeModelStreamIdentity(nextStats);
+    const { operation, attempt } = readCurrentModelRequestOperation(database, modelRequestId, attemptSeq);
+    const allocatedSequences: RuntimeAllocatedSequence[] = [];
+    const steps: RepositoryTransactionStep[] = [
+      DOMAIN_REPOSITORIES.domain('Attempt').update(String(attempt.id), {
+        status: 'running',
+        updated_at: input.now
+      }),
+      DOMAIN_REPOSITORIES.domain('Operation').update(String(operation.id), {
+        status: 'running',
+        updated_at: input.now
+      }),
+      DOMAIN_REPOSITORIES.domain('ModelRequest').update(modelRequestId, {
+        status: 'streaming',
+        stream_stats_json: nextStats,
+        updated_at: input.now
+      })
+    ];
+    executeSteps(database, steps, allocatedSequences, attachmentScopeCache);
+    const changes = readTransactionChanges(database);
+    assertChangedModelRequestAggregates(database, changes, { modelRequestId, identity: nextIdentity });
+    const internalChangedDomains = readInternalChangedDomains(database);
+    commitMeasuredWrite(database);
+    return {
+      opened: true,
+      attemptSeq: attemptSeq.toString(),
+      socketGeneration: nextSocketGeneration.toString(),
+      stats: nextStats,
+      commit: {
+        commitSeq: nextCommitSeq.toString(),
+        changes,
+        allocatedSequences,
+        internalChangedDomains
+      }
+    };
+  } catch (error) {
+    database.exec('ROLLBACK');
+    throw error;
+  }
+}
+
 /** Locate the two mutable rows once; their states belong to this fixed writer transaction. */
 function readCurrentModelRequestOperation(
   database: Database.Database,
@@ -1958,6 +2090,69 @@ function requirePositiveInteger(value: unknown, label: string): bigint {
   return value;
 }
 
+const COMPRESSION_SOURCE_CHUNK_SIZES = [64, 32, 16, 8, 4, 2, 1] as const;
+const COMPRESSION_SOURCE_CHUNK_SQL: ReadonlyMap<number, string> = new Map(
+  COMPRESSION_SOURCE_CHUNK_SIZES.map((size) => [
+    size,
+    `INSERT INTO "compression_block_source" ("id", "compression_block_id", "segment_id", "position", "created_at") VALUES ${Array(size).fill('(?, ?, ?, ?, ?)').join(', ')}`
+  ])
+);
+
+function isChunkableCompressionSourceInsert(step: RepositoryTransactionStep): step is RepositoryInsertMutation {
+  return step.kind === 'insert'
+    && step.domain === 'CompressionBlockSource'
+    && !step.allocateSequence
+    && !step.allocateTimelinePosition
+    && !step.allocateImportedTimelineSequence
+    && !step.messageRevisionSequenceReferenceId
+    && !step.initialExecutionLeaseDuration;
+}
+
+function executeCompressionBlockSourceInsertBatch(
+  database: Database.Database,
+  mutations: readonly RepositoryInsertMutation[],
+  attachmentScopeCache: AttachmentProjectionScopeCache
+): void {
+  const repository = DOMAIN_REPOSITORIES.domain('CompressionBlockSource');
+  if (!repository.schema.mutations.includes('insert')) {
+    throw new Error(`${repository.name} does not allow insert.`);
+  }
+  const encodedRows: Array<{ mutation: RepositoryInsertMutation; encoded: EncodedRow }> = [];
+  let encodeFailure: { error: unknown } | undefined;
+  for (const mutation of mutations) {
+    try {
+      const encoded = repository.codec.encodeInsert(mutation.row);
+      requireEncodedId(encoded.id, repository.schema.codec);
+      encodedRows.push({ mutation, encoded });
+    } catch (error) {
+      encodeFailure = { error };
+      break;
+    }
+  }
+  let offset = 0;
+  while (offset < encodedRows.length) {
+    const remaining = encodedRows.length - offset;
+    const chunkSize = COMPRESSION_SOURCE_CHUNK_SIZES.find((size) => size <= remaining) ?? 1;
+    const params: unknown[] = [];
+    for (let index = 0; index < chunkSize; index += 1) {
+      const entry = encodedRows[offset + index]!;
+      historyMessageCounts.beforeMutation(entry.mutation);
+      clientProjectionCaches.beforeMutation(entry.mutation);
+      attachmentScopeCache.beforeMutation(entry.mutation, entry.encoded);
+      params.push(
+        entry.encoded.id,
+        entry.encoded.compression_block_id,
+        entry.encoded.segment_id,
+        entry.encoded.position,
+        entry.encoded.created_at
+      );
+    }
+    prepareCached(database, COMPRESSION_SOURCE_CHUNK_SQL.get(chunkSize)!).run(...params);
+    offset += chunkSize;
+  }
+  if (encodeFailure) throw encodeFailure.error;
+}
+
 function executeSteps(
   database: Database.Database,
   steps: RepositoryTransactionStep[],
@@ -1965,7 +2160,19 @@ function executeSteps(
   attachmentScopeCache: AttachmentProjectionScopeCache,
   pendingCasObjects?: CasObjectIdentity[]
 ): void {
-  for (const step of steps) {
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index]!;
+    if (isChunkableCompressionSourceInsert(step) && index + 1 < steps.length && isChunkableCompressionSourceInsert(steps[index + 1]!)) {
+      let end = index + 2;
+      while (end < steps.length && isChunkableCompressionSourceInsert(steps[end]!)) end += 1;
+      executeCompressionBlockSourceInsertBatch(
+        database,
+        steps.slice(index, end) as RepositoryInsertMutation[],
+        attachmentScopeCache
+      );
+      index = end - 1;
+      continue;
+    }
     if (step.kind === 'assertForkMessageCopies') {
       visitForkMessageCopyAssertions(step, assertion =>
         executeAssertion(database, assertion.domain, assertion.id, assertion.where));
@@ -3133,6 +3340,8 @@ function whereClause(encoded: EncodedRow): { predicates: string[]; parameters: E
 interface ContextMaterializationContent {
   cache: VerifiedContextCasCache;
   bytes: Map<string, Buffer>;
+  knownIds?: ReadonlySet<string>;
+  mustTransferIds?: Set<string>;
 }
 
 function executeContextMaterialization(
@@ -3183,7 +3392,20 @@ function executeContextMaterialization(
         }
       }
     }
-    if (content) collectContextContent(rows.map(contextRecordContentMetadata), content, casByteAccess);
+    if (content) {
+      const metadataToCollect: DomainRow[] = [];
+      for (const row of rows) {
+        const contentId = requireRuntimeId(row.content_id);
+        const isNativeComposition = row.content_type === NATIVE_MESSAGE_COMPOSITION_CONTENT_TYPE;
+        if (isNativeComposition) content.mustTransferIds?.add(contentId);
+        if (!content.knownIds || isNativeComposition || !content.knownIds.has(contentId)) {
+          metadataToCollect.push(contextRecordContentMetadata(row));
+        }
+      }
+      if (metadataToCollect.length > 0) {
+        collectContextContent(metadataToCollect, content, casByteAccess);
+      }
+    }
     const records = decodeContextRecords(database, rows, conversationId, content);
     database.exec('COMMIT');
     return { snapshotCommitSeq: commitSeq.toString(), snapshot: { root, records } };
@@ -3227,11 +3449,12 @@ function collectContextContent(
 
 function attachContextContent(
   barrier: SnapshotBarrier<ContextMaterializationSnapshot>,
-  unique: ReadonlyMap<string, Buffer>
+  content: ContextMaterializationContent
 ): {
   result: SnapshotBarrier<ContextContentMaterializationSnapshot>;
   transferList: ArrayBuffer[];
 } {
+  const { bytes: unique, knownIds, mustTransferIds } = content;
   let totalBytes = 0;
   for (const bytes of unique.values()) totalBytes += bytes.length;
   if (!Number.isSafeInteger(totalBytes)) throw new RangeError('Materialized Context bytes exceed the safe packed-buffer range.');
@@ -3243,15 +3466,26 @@ function attachContextContent(
     views.set(id, packed.subarray(offset, offset + bytes.length));
     offset += bytes.length;
   }
+  const omittedSet = knownIds ? new Set<string>() : undefined;
+  const records = barrier.snapshot.records.map((record) => {
+    const id = requireRuntimeId(record.contentObject.id);
+    const view = views.get(id);
+    if (view !== undefined) {
+      return { ...record, content: view };
+    }
+    if (knownIds && knownIds.has(id) && !mustTransferIds?.has(id)) {
+      omittedSet!.add(id);
+      return { ...record, content: new Uint8Array(0), contentOmitted: true as const };
+    }
+    throw new Error(`Materialized Context bytes missing for ContentObject ${id}.`);
+  });
   return {
     result: {
       snapshotCommitSeq: barrier.snapshotCommitSeq,
       snapshot: {
         root: barrier.snapshot.root,
-        records: barrier.snapshot.records.map((record) => ({
-          ...record,
-          content: views.get(requireRuntimeId(record.contentObject.id)) as Uint8Array
-        }))
+        records,
+        ...(omittedSet !== undefined ? { omittedBodyContentObjectIds: [...omittedSet] } : {})
       }
     },
     transferList: packed.byteLength > 0 ? [packed.buffer] : []
@@ -3447,6 +3681,21 @@ function decodeContextRecords(
     // loaded as one selected batch when the first copied item is encountered.
     const nativeSources = sourceRows.filter(source => source.source_conversation_id === conversationId
       && source.role === 'model' && source.revision_seq !== 1n && source.source_model_request_id);
+    if (content && nativeSources.length > 0) {
+      const missingNativeMetadata: DomainRow[] = [];
+      for (const source of nativeSources) {
+        const row = rowsBySegment.get(requireRuntimeId(source.segment_id));
+        if (!row) continue;
+        const contentId = requireRuntimeId(row.content_id);
+        content.mustTransferIds?.add(contentId);
+        if (!content.bytes.has(contentId)) {
+          missingNativeMetadata.push(contextRecordContentMetadata(row));
+        }
+      }
+      if (missingNativeMetadata.length > 0) {
+        collectContextContent(missingNativeMetadata, content, casByteAccess);
+      }
+    }
     let frozenContent: Map<string, DomainRow> | undefined;
     let nativeSelectors: Map<string, Set<string>> | undefined;
     for (const source of sourceRows) {
@@ -4044,16 +4293,408 @@ function hasSelectiveParentFilter(encodedWhere: EncodedRow, hasToolConversationS
     && encodedWhere.owner_id !== undefined && encodedWhere.owner_id !== null;
 }
 
-function requireBackupDestination(value: unknown, dataRootPath: string): string {
-  if (typeof value !== 'string' || !path.isAbsolute(value)) throw new TypeError('Backup destination must be an absolute path.');
-  const destination = path.resolve(value);
-  const controlRoot = path.dirname(path.resolve(dataRootPath));
-  if (!isPathBelow(controlRoot, destination) || isPathBelow(path.resolve(dataRootPath), destination)
-    || destination === path.resolve(dataRootPath)) {
-    throw new Error('Backup destination must stay inside the control root, outside the active data root.');
+function readAllDomainRowsOnConnection(
+  database: Database.Database,
+  domain: string,
+  where: DomainRow = {}
+): DomainRow[] {
+  const repository = DOMAIN_REPOSITORIES.domain(domain);
+  const rows: DomainRow[] = [];
+  let afterId: string | undefined;
+  const hasWhere = Object.keys(where).length > 0;
+  for (;;) {
+    const page = executeRead(database, repository.list({
+      ...(hasWhere ? { where } : {}),
+      orderBy: { column: 'id', direction: 'asc' },
+      ...(afterId ? { afterId } : {}),
+      limit: 1000
+    }));
+    if (!Array.isArray(page)) throw new TypeError(`${domain} list did not return rows.`);
+    rows.push(...page);
+    if (page.length < 1000) break;
+    const lastId = page[page.length - 1]?.id;
+    if (typeof lastId !== 'string' || lastId.length === 0 || lastId === afterId) {
+      throw new Error(`${domain} pagination did not advance.`);
+    }
+    afterId = lastId;
   }
-  if (fs.existsSync(destination)) throw new Error('Backup destination already exists.');
-  return destination;
+  return rows;
+}
+
+function readSingleRowOnConnection(
+  database: Database.Database,
+  domain: string,
+  id: string
+): DomainRow | null {
+  const row = executeRead(database, DOMAIN_REPOSITORIES.domain(domain).get(id));
+  return row && !Array.isArray(row) ? row : null;
+}
+
+function executeFinalOutputFenceRead(
+  database: Database.Database,
+  input: FinalOutputFenceReadInput
+): FinalOutputFenceReadBundle {
+  const turnId = requireRuntimeId(input.turnId);
+  const modelRequestId = requireRuntimeId(input.modelRequestId);
+  const fences = executeRead(database, DOMAIN_REPOSITORIES.domain('TurnFinalOutputFence').list({
+    where: { turn_id: turnId },
+    orderBy: { column: 'id', direction: 'asc' },
+    limit: 2
+  }));
+  if (!Array.isArray(fences)) throw new TypeError('TurnFinalOutputFence list did not return rows.');
+  const turn = readSingleRowOnConnection(database, 'Turn', turnId);
+  const modelRequest = readSingleRowOnConnection(database, 'ModelRequest', modelRequestId);
+  const toolCallSourceLinks = executeRead(database, DOMAIN_REPOSITORIES.domain('ToolCallSourceLink').list({
+    where: { model_request_id: modelRequestId },
+    orderBy: { column: 'id', direction: 'asc' },
+    limit: 500
+  }));
+  if (!Array.isArray(toolCallSourceLinks)) throw new TypeError('ToolCallSourceLink list did not return rows.');
+  // Deliberately do NOT narrow by target_conversation_id so any anomalous delivery targeting this
+  // Turn is still observed by the fail-closed fence check.
+  const pendingDeliveries = readAllDomainRowsOnConnection(database, 'RuntimeDelivery', {
+    target_turn_id: turnId,
+    phase: 'current_turn',
+    state: 'pending'
+  });
+  return { fences, turn, modelRequest, toolCallSourceLinks, pendingDeliveries };
+}
+
+function executeColdRecoveryInventory(
+  database: Database.Database,
+  input: ColdRecoveryInventoryInput
+): ColdRecoveryInventory {
+  if (input.scope !== 'phase_d' && input.scope !== 'phase_f' && input.scope !== 'all') {
+    throw new TypeError(`Unsupported cold recovery inventory scope: ${String(input.scope)}`);
+  }
+  const conversationId = input.conversationId === undefined ? undefined : requireRuntimeId(input.conversationId);
+  const result: ColdRecoveryInventory = {};
+  if (input.scope === 'phase_d' || input.scope === 'all') {
+    result.phaseD = {
+      effectReceiptCandidates: input.includeReceiptCandidates === false
+        ? []
+        : executeEffectReceiptReconciliationCandidates(database),
+      dispatchedEffectIntents: readAllDomainRowsOnConnection(database, 'EffectIntent', { dispatch_state: 'dispatched' }),
+      pendingFileChangeSets: readAllDomainRowsOnConnection(database, 'FileChangeSet', { status: 'pending' }),
+      activeTurns: readAllDomainRowsOnConnection(database, 'Turn', {
+        status: 'active',
+        ...(conversationId === undefined ? {} : { conversation_id: conversationId })
+      })
+    };
+  }
+  if (input.scope === 'phase_f' || input.scope === 'all') {
+    result.phaseF = {
+      childConversationOriginCandidates: executeChildConversationOriginCandidates(database),
+      activeChildTurnLinks: readAllDomainRowsOnConnection(database, 'ChildExecutionActiveTurnLink'),
+      waitingOperations: readAllDomainRowsOnConnection(database, 'Operation', { status: 'waiting_answer' }),
+      availableInbox: readAllDomainRowsOnConnection(database, 'RuntimeInboxItem', { state: 'available' }),
+      pendingDeliveries: readAllDomainRowsOnConnection(database, 'RuntimeDelivery', { state: 'pending' }),
+      waitingToolExecutions: readAllDomainRowsOnConnection(database, 'ToolExecution', { status: 'waiting_answer' }),
+      interruptingChildren: readAllDomainRowsOnConnection(database, 'ChildExecution', { status: 'interrupting' }),
+      interruptedEmptyBridges: readAllDomainRowsOnConnection(database, 'AnswerBridge', {
+        status: 'interrupted',
+        current_submission_id: null
+      })
+    };
+  }
+  return result;
+}
+
+function executeInspectConversationSubtree(
+  database: Database.Database,
+  rootConversationIdInput: string
+): ConversationSubtreeInspectionSnapshot | null {
+  const rootConversationId = requireRuntimeId(rootConversationIdInput);
+  const readEntry = (id: string) => ({
+    conversation: readSingleRowOnConnection(database, 'Conversation', id),
+    childExecutions: readAllDomainRowsOnConnection(database, 'ChildExecution', { child_conversation_id: id }),
+    origins: readAllDomainRowsOnConnection(database, 'ConversationOriginLink', { source_conversation_id: id })
+  });
+
+  const rootEntry = readEntry(rootConversationId);
+  if (!rootEntry.conversation) return null;
+
+  const conversations: DomainRow[] = [];
+  const targetChildExecutions: DomainRow[] = [];
+  const agentOrigins: DomainRow[] = [];
+  const sourceOrigins: DomainRow[] = [];
+  const targetConversationIds = new Set<string>();
+  const hasChildExecutionByConversation = new Map<string, boolean>();
+
+  const admitConversation = (
+    id: string,
+    entry: { conversation: DomainRow; childExecutions: DomainRow[]; origins: DomainRow[] }
+  ): void => {
+    targetConversationIds.add(id);
+    conversations.push(entry.conversation);
+    targetChildExecutions.push(...entry.childExecutions);
+    sourceOrigins.push(...entry.origins);
+    hasChildExecutionByConversation.set(id, entry.childExecutions.length > 0);
+  };
+
+  admitConversation(rootConversationId, {
+    conversation: rootEntry.conversation,
+    childExecutions: rootEntry.childExecutions,
+    origins: rootEntry.origins
+  });
+
+  let currentOrigins: Array<{ sourceId: string; origins: DomainRow[] }> = [
+    { sourceId: rootConversationId, origins: rootEntry.origins }
+  ];
+  while (currentOrigins.length > 0) {
+    const fetched = new Map<string, ReturnType<typeof readEntry>>();
+    for (const { sourceId, origins } of currentOrigins) {
+      for (const origin of origins) {
+        const childConversationId = String(origin.conversation_id);
+        if (childConversationId === sourceId) continue;
+        if (!hasChildExecutionByConversation.has(childConversationId) && !fetched.has(childConversationId)) {
+          const entry = readEntry(childConversationId);
+          fetched.set(childConversationId, entry);
+          hasChildExecutionByConversation.set(childConversationId, entry.childExecutions.length > 0);
+        }
+      }
+    }
+    const nextOrigins: Array<{ sourceId: string; origins: DomainRow[] }> = [];
+    for (const { sourceId, origins } of currentOrigins) {
+      for (const origin of origins) {
+        const childConversationId = String(origin.conversation_id);
+        if (childConversationId === sourceId) continue;
+        if (!hasChildExecutionByConversation.get(childConversationId)) continue;
+        agentOrigins.push(origin);
+        if (targetConversationIds.has(childConversationId)) continue;
+        const childEntry = fetched.get(childConversationId);
+        if (!childEntry?.conversation) continue;
+        admitConversation(childConversationId, {
+          conversation: childEntry.conversation,
+          childExecutions: childEntry.childExecutions,
+          origins: childEntry.origins
+        });
+        if (childEntry.origins.length > 0) {
+          nextOrigins.push({ sourceId: childConversationId, origins: childEntry.origins });
+        }
+      }
+    }
+    currentOrigins = nextOrigins;
+  }
+
+  const scopeConversationIds = [...targetConversationIds];
+  const scopeChildExecutionIds = [...new Set(targetChildExecutions.map((row) => String(row.id)))];
+  const targetChildExecutionIds = new Set(scopeChildExecutionIds);
+
+  const targetTurns = scopeConversationIds.flatMap((id) =>
+    readAllDomainRowsOnConnection(database, 'Turn', { conversation_id: id, status: 'active' })
+  );
+  const targetLeases = scopeConversationIds.flatMap((id) =>
+    readAllDomainRowsOnConnection(database, 'ExecutionLease', { conversation_id: id })
+  );
+  const activeChildTurnLinks = scopeChildExecutionIds.flatMap((id) =>
+    readAllDomainRowsOnConnection(database, 'ChildExecutionActiveTurnLink', { child_execution_id: id })
+  );
+  const targetPendingIntentLinks = scopeChildExecutionIds.flatMap((id) =>
+    readAllDomainRowsOnConnection(database, 'ChildExecutionIntentLink', { child_execution_id: id, state: 'pending' })
+  );
+  const childTurnLinks = scopeChildExecutionIds.flatMap((id) =>
+    readAllDomainRowsOnConnection(database, 'ChildExecutionTurnLink', { child_execution_id: id })
+  );
+  const parentLinks = scopeChildExecutionIds.flatMap((id) =>
+    readAllDomainRowsOnConnection(database, 'ChildExecutionParentLink', { child_execution_id: id })
+  );
+  const answerBridges = scopeChildExecutionIds.flatMap((id) =>
+    readAllDomainRowsOnConnection(database, 'AnswerBridge', { child_execution_id: id })
+  );
+  const targetDeliveries = scopeConversationIds.flatMap((id) =>
+    readAllDomainRowsOnConnection(database, 'RuntimeDelivery', { target_conversation_id: id })
+  );
+  const targetProcessSources = scopeConversationIds.flatMap((id) =>
+    readAllDomainRowsOnConnection(database, 'ProcessCompletionSourceLink', { conversation_id: id })
+  );
+  const allQueuedUnassignedIntents = readAllDomainRowsOnConnection(database, 'TurnIntent', { turn_id: null, state: 'queued' });
+  const allWaitingAnswerOperations = readAllDomainRowsOnConnection(database, 'Operation', { status: 'waiting_answer' });
+
+  const queued = allQueuedUnassignedIntents.filter((intent) =>
+    targetConversationIds.has(String(intent.conversation_id))
+  );
+  const bridgeIds = new Set(answerBridges.map((bridge) => String(bridge.id)));
+  const directParentWaits = allWaitingAnswerOperations.filter((operation) =>
+    (operation.owner_kind === 'child_execution' && targetChildExecutionIds.has(String(operation.owner_id)))
+    || (operation.owner_kind === LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND && bridgeIds.has(String(operation.owner_id)))
+  );
+  const hasAnyContinuationWaitingOp = scopeChildExecutionIds.length > 0 && allWaitingAnswerOperations.some((operation) =>
+    operation.owner_kind === CHILD_INTENT_ANSWER_WAIT_OWNER_KIND
+    || operation.owner_kind === CHILD_TURN_ANSWER_WAIT_OWNER_KIND
+  );
+  const continuationWaits: Array<{ operation: DomainRow; childExecutionId: string }> = hasAnyContinuationWaitingOp
+    ? scopeChildExecutionIds.flatMap((childExecutionId) =>
+        readChildContinuationWaitFacts(database, { childExecutionId, status: 'waiting_answer' })
+          .operations.map((operation) => ({ operation, childExecutionId }))
+      )
+    : [];
+  const parentWaits = [...directParentWaits, ...continuationWaits.map(({ operation }) => operation)];
+
+  const activeTurnIds = targetTurns.filter((row) => row.status === 'active').map((row) => String(row.id));
+  const executingToolCalls = activeTurnIds.flatMap((turnId) =>
+    readAllDomainRowsOnConnection(database, 'ToolCall', { turn_id: turnId, status: 'executing' })
+  );
+  const answerSubmissions = answerBridges.flatMap((bridge) =>
+    readAllDomainRowsOnConnection(database, 'AnswerSubmission', { answer_bridge_id: String(bridge.id) })
+  );
+  const queuedIntents: Array<{ intent: DomainRow; revisionSeq: string }> = [];
+  for (const intent of queued) {
+    const childLinks = readAllDomainRowsOnConnection(database, 'ChildExecutionIntentLink', {
+      turn_intent_id: String(intent.id)
+    });
+    if (childLinks.length > 0) continue;
+    const revisions = readAllDomainRowsOnConnection(database, 'TurnIntentRevision', {
+      intent_id: String(intent.id)
+    });
+    const revisionSeq = revisions.reduce((maximum, revision) => {
+      const seq = BigInt(revision.revision_seq as bigint);
+      return seq > maximum ? seq : maximum;
+    }, 0n);
+    queuedIntents.push({ intent, revisionSeq: revisionSeq.toString() });
+  }
+
+  const rootChild = targetChildExecutions.find((row) => row.child_conversation_id === rootConversationId);
+  const rootParentLink = rootChild ? parentLinks.find((row) => row.child_execution_id === rootChild.id) : undefined;
+  const rootParentTurn = rootParentLink
+    ? readSingleRowOnConnection(database, 'Turn', String(rootParentLink.parent_turn_id))
+    : null;
+  const rootParentTerminations = rootParentTurn?.status === 'terminated'
+    ? readAllDomainRowsOnConnection(database, 'TurnTermination', { turn_id: String(rootParentTurn.id) })
+    : [];
+  const rootChildDetached = rootParentTurn?.status === 'terminated'
+    && rootParentTerminations[0]?.terminal_status === 'completed';
+
+  const processIds = [...new Set(targetProcessSources.map((row) => String(row.process_id)))];
+  const processes: DomainRow[] = [];
+  for (const processId of processIds) {
+    const row = readSingleRowOnConnection(database, 'Process', processId);
+    if (row) processes.push(row);
+  }
+  const processReceipts = processIds.flatMap((processId) =>
+    readAllDomainRowsOnConnection(database, 'ProcessReceipt', { process_id: processId })
+  );
+  const processDispatches = processReceipts.flatMap((receipt) =>
+    readAllDomainRowsOnConnection(database, 'ProcessCompletionDispatch', { process_receipt_id: String(receipt.id) })
+  );
+
+  const answerInboxItems = answerSubmissions.flatMap((submission) =>
+    readAllDomainRowsOnConnection(database, 'RuntimeInboxItem', {
+      source_kind: 'answer_submission',
+      source_id: String(submission.id)
+    })
+  );
+  const answerDeliveries = answerInboxItems.flatMap((inbox) =>
+    readAllDomainRowsOnConnection(database, 'RuntimeDelivery', { inbox_item_id: String(inbox.id) })
+  );
+
+  const wakesByDeliveryMap = new Map<string, DomainRow[]>();
+  const pendingDeliveryIds = new Set<string>();
+  for (const row of targetDeliveries) {
+    if (row.state === 'pending') pendingDeliveryIds.add(String(row.id));
+  }
+  for (const row of answerDeliveries) {
+    if (row.state === 'pending') pendingDeliveryIds.add(String(row.id));
+  }
+  for (const deliveryId of pendingDeliveryIds) {
+    wakesByDeliveryMap.set(
+      deliveryId,
+      readAllDomainRowsOnConnection(database, 'RuntimeDeliveryWake', { delivery_id: deliveryId })
+    );
+  }
+
+  const parentNotices: ConversationSubtreeInspectionSnapshot['parentNotices'] = [];
+  const continuationsByDeliveryMap = new Map<string, { intent: DomainRow; childLinks: DomainRow[] }>();
+  for (const delivery of answerDeliveries) {
+    if (targetConversationIds.has(String(delivery.target_conversation_id))) continue;
+    let pendingInput: { link: DomainRow; input: DomainRow } | undefined;
+    if (delivery.state === 'consumed') {
+      const [link] = readAllDomainRowsOnConnection(database, 'RuntimeDeliveryInputLink', {
+        delivery_id: String(delivery.id)
+      });
+      if (!link || link.handled_at !== null) continue;
+      const input = readSingleRowOnConnection(database, 'PendingTurnInput', String(link.pending_turn_input_id));
+      if (input?.state !== 'pending' || input.turn_id !== delivery.target_turn_id) continue;
+      const occurrence = readAllDomainRowsOnConnection(database, 'ContextSegmentSource', {
+        source_kind: 'runtime_context',
+        source_id: String(input.id),
+        source_revision: 0n
+      });
+      if (occurrence.length > 0) continue;
+      pendingInput = { link, input };
+    } else if (delivery.state === 'pending' && delivery.target_turn_id === null) {
+      const [intentLink] = readAllDomainRowsOnConnection(database, 'RuntimeDeliveryIntentLink', {
+        delivery_id: String(delivery.id)
+      });
+      const intent = intentLink
+        ? readSingleRowOnConnection(database, 'TurnIntent', String(intentLink.turn_intent_id))
+        : null;
+      if (intent?.state === 'queued' && intent.turn_id === null) {
+        const childLinks = readAllDomainRowsOnConnection(database, 'ChildExecutionIntentLink', {
+          turn_intent_id: String(intent.id)
+        }).filter((link) => link.state === 'pending');
+        continuationsByDeliveryMap.set(String(delivery.id), { intent, childLinks });
+      }
+      continue;
+    } else if (delivery.state !== 'pending' || delivery.phase !== 'current_turn' || typeof delivery.target_turn_id !== 'string') {
+      continue;
+    }
+    const targetTurn = readSingleRowOnConnection(database, 'Turn', String(delivery.target_turn_id));
+    if (targetTurn?.status !== 'active') continue;
+    if (
+      !pendingInput
+      && readAllDomainRowsOnConnection(database, 'TurnFinalOutputFence', { turn_id: String(targetTurn.id) }).length > 0
+    ) continue;
+    const inbox = answerInboxItems.find((row) => row.id === delivery.inbox_item_id);
+    const submission = answerSubmissions.find((row) => row.id === inbox?.source_id);
+    const bridge = answerBridges.find((row) => row.id === submission?.answer_bridge_id);
+    if (!submission || !bridge) continue;
+    const execution = targetChildExecutions.find((row) => row.id === bridge.child_execution_id);
+    const child = conversations.find((row) => row.id === execution?.child_conversation_id);
+    parentNotices.push({
+      delivery,
+      submission,
+      bridge,
+      title: typeof child?.title === 'string' && child.title.trim() ? child.title : null,
+      childConversationId: typeof child?.id === 'string' ? child.id : null,
+      ...(pendingInput ? { pendingInput } : {})
+    });
+  }
+
+  return {
+    conversations,
+    childExecutions: targetChildExecutions,
+    childOrigins: agentOrigins.filter((row) =>
+      targetConversationIds.has(String(row.conversation_id))
+      && targetConversationIds.has(String(row.source_conversation_id))
+    ),
+    sourceOrigins,
+    turns: targetTurns,
+    leases: targetLeases,
+    activeChildTurnLinks: activeChildTurnLinks.filter((row) =>
+      targetChildExecutionIds.has(String(row.child_execution_id))
+    ),
+    pendingIntentLinks: targetPendingIntentLinks,
+    childTurnLinks,
+    parentLinks,
+    parentWaits,
+    continuationWaits,
+    executingToolCalls,
+    queuedIntents,
+    deliveries: targetDeliveries,
+    answerBridges,
+    answerSubmissions,
+    answerInboxItems,
+    answerDeliveries,
+    parentNotices,
+    continuationsByDelivery: [...continuationsByDeliveryMap.entries()],
+    rootChildDetached,
+    wakesByDelivery: [...wakesByDeliveryMap.entries()],
+    processSources: targetProcessSources,
+    processes,
+    processReceipts,
+    processDispatches
+  };
 }
 
 function beginMeasuredWrite(database: Database.Database): void {
