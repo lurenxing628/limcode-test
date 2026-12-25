@@ -105,6 +105,7 @@ export interface UpsertRecordOptions {
 }
 
 const LOAD_RECORD_BATCH_SIZE = 32;
+const WRITE_RECORD_BATCH_SIZE = 16;
 const RECORD_STORE_CACHE_MAX_STORES = 64;
 const RECORD_STORE_LOCK_STALE_MS = 30_000;
 // A full-store generation save can legitimately exceed a couple of seconds on remote or busy
@@ -485,19 +486,41 @@ async function saveRecordStoreUnlocked<TRecord extends { id: string }, TKey exte
       await vscode.workspace.fs.createDirectory(recordsRoot);
     }
     const nextIndexRecords: RecordIndexRecord[] = [];
+    const writes: Array<{ file: string; record: TRecord }> = [];
     for (const record of records) {
       if (unchanged.has(record.id)) {
         nextIndexRecords.push(previousById.get(record.id)!);
         continue;
       }
       const file = previousById.get(record.id)?.file ?? `${RECORDS_DIR}/${sortableName(record.id, labelForRecord(record))}.json`;
-      await writeJson(vscode.Uri.joinPath(root, ...file.split('/')), {
-        schemaVersion: STORAGE_VERSION,
-        savedAt,
-        [recordKey]: record
-      } as RecordFile<TKey, TRecord>);
+      writes.push({ file, record });
       nextIndexRecords.push({ id: record.id, file, updatedAt: savedAt });
     }
+
+    let writeBatch: Array<{ file: string; record: TRecord }> = [];
+    let writeBatchFiles = new Set<string>();
+    const flushWriteBatch = async (): Promise<void> => {
+      if (writeBatch.length === 0) return;
+      const batch = writeBatch;
+      writeBatch = [];
+      writeBatchFiles = new Set<string>();
+      await Promise.all(batch.map(({ file, record }) =>
+        writeJson(vscode.Uri.joinPath(root, ...file.split('/')), {
+          schemaVersion: STORAGE_VERSION,
+          savedAt,
+          [recordKey]: record
+        } as RecordFile<TKey, TRecord>)
+      ));
+    };
+    for (const write of writes) {
+      const normalizedFile = write.file.toLowerCase();
+      if (writeBatch.length >= WRITE_RECORD_BATCH_SIZE || writeBatchFiles.has(normalizedFile)) {
+        await flushWriteBatch();
+      }
+      writeBatch.push(write);
+      writeBatchFiles.add(normalizedFile);
+    }
+    await flushWriteBatch();
 
     const indexChanged = !previousIndex || previousRecords.length !== nextIndexRecords.length || previousRecords.some((record, index) => {
       const next = nextIndexRecords[index];

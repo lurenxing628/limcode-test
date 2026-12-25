@@ -606,3 +606,327 @@ test('readPendingInteractionAttention：按宿主租约短路径过滤并批量 
     await database.close();
   }
 });
+
+async function seedConfigAuthority(prefix) {
+  const dir = await makeTempRoot(prefix);
+  const paths = pathsMod.createVscodeStoragePaths(FileUri.file(dir));
+  const authority = new authorityMod.VscodeConfigurationAuthority(() => paths);
+  const providers = await authority.loadGlobalSettings('llmProviderConfigs');
+  const p = {
+    ...providers.settings.configs[0],
+    id: 'p-1',
+    model: 'm-1',
+    models: [
+      { id: 'm-1', name: 'm-1' },
+      { id: 'm-2', name: 'm-2' },
+      { id: 'm-3', name: 'm-3' },
+      { id: 'm-4', name: 'm-4' }
+    ]
+  };
+  await authority.saveGlobalSettings('llmProviderConfigs', { configs: [p] }, providers.revision);
+  const llm = await authority.loadGlobalSettings('llm');
+  await authority.saveGlobalSettings('llm', { activeProviderConfigId: p.id }, llm.revision);
+  return { dir, paths, authority, p };
+}
+
+test('initializeConversationModelProfile：6 并发合批落盘，锁与索引写入收敛为单次且全量可读', async () => {
+  const { paths, authority, p } = await seedConfigAuthority('init-batch-6');
+  const profileIndexPath = path.resolve(paths.modelProfilesIndexUri.fsPath);
+  const linkIndexPath = path.resolve(paths.modelProfileScopeLinksIndexUri.fsPath);
+  const profileRecordsDir = path.resolve(paths.modelProfilesRootUri.fsPath, 'records');
+  const linkRecordsDir = path.resolve(paths.modelProfileScopeLinksRootUri.fsPath, 'records');
+
+  const origRename = fsp.rename;
+  let configLockAcquires = 0;
+  let profileIndexWrites = 0;
+  let linkIndexWrites = 0;
+  let recordFileWrites = 0;
+  fsp.rename = async (src, dst) => {
+    const target = path.resolve(String(dst));
+    if (target.endsWith('.configuration-authority.lock')) configLockAcquires++;
+    if (target === profileIndexPath) profileIndexWrites++;
+    if (target === linkIndexPath) linkIndexWrites++;
+    if (target.startsWith(`${profileRecordsDir}${path.sep}`) || target.startsWith(`${linkRecordsDir}${path.sep}`)) {
+      recordFileWrites++;
+    }
+    return origRename(src, dst);
+  };
+  try {
+    const childIds = Array.from({ length: 6 }, (_, i) => `child-${i}`);
+    const results = await Promise.all(childIds.map((conversationId) =>
+      authority.mutations.initializeConversationModelProfile({
+        conversationId,
+        providerConfigId: p.id,
+        provider: p.provider,
+        model: 'm-1'
+      })
+    ));
+    assert.deepEqual(results, childIds.map(() => ({ created: true })));
+    assert.equal(configLockAcquires, 1, '6 并发初始化应收敛为 1 次配置锁获取');
+    assert.equal(profileIndexWrites, 1, '6 并发初始化应仅写 1 次 model-profiles index.json');
+    assert.equal(linkIndexWrites, 1, '6 并发初始化应仅写 1 次 model-profile-scope-links index.json');
+    assert.equal(recordFileWrites, 12, '应落盘 6 条 profile 记录与 6 条 link 记录');
+
+    const scopes = childIds.map((scopeId) => ({ scopeKind: 'conversation', scopeId }));
+    const loaded = await scopedProfiles.loadScopedModelProfiles(paths, scopes);
+    assert.equal(loaded.modelProfileScopeLinks.length, 6);
+    assert.equal(loaded.modelProfiles.length, 6);
+    for (const conversationId of childIds) {
+      const link = loaded.modelProfileScopeLinks.find((item) => item.scopeId === conversationId);
+      assert.ok(link, `应存在 ${conversationId} 的 active link`);
+      const profile = loaded.modelProfiles.find((item) => item.id === link.modelProfileId);
+      assert.equal(profile?.model, 'm-1');
+      assert.equal(profile?.providerConfigId, p.id);
+    }
+
+    // Re-running all 6 concurrently when already persisted must take 1 lock and 0 store writes.
+    configLockAcquires = 0;
+    profileIndexWrites = 0;
+    linkIndexWrites = 0;
+    recordFileWrites = 0;
+    const second = await Promise.all(childIds.map((conversationId) =>
+      authority.mutations.initializeConversationModelProfile({
+        conversationId,
+        providerConfigId: p.id,
+        provider: p.provider,
+        model: 'm-2'
+      })
+    ));
+    assert.deepEqual(second, childIds.map(() => ({ created: false })));
+    assert.equal(configLockAcquires, 1);
+    assert.equal(profileIndexWrites, 0);
+    assert.equal(linkIndexWrites, 0);
+    assert.equal(recordFileWrites, 0);
+  } finally {
+    fsp.rename = origRename;
+  }
+});
+
+test('initializeConversationModelProfile：同批重复 id 首条创建后续 created=false，写失败时同批写依赖项均 reject', async () => {
+  const { paths, authority, p } = await seedConfigAuthority('init-batch-dup');
+  const firstResults = await Promise.all([
+    authority.mutations.initializeConversationModelProfile({
+      conversationId: 'conv-dup',
+      providerConfigId: p.id,
+      provider: p.provider,
+      model: 'm-1'
+    }),
+    authority.mutations.initializeConversationModelProfile({
+      conversationId: 'conv-dup',
+      providerConfigId: p.id,
+      provider: p.provider,
+      model: 'm-2'
+    }),
+    authority.mutations.initializeConversationModelProfile({
+      conversationId: 'conv-other',
+      providerConfigId: p.id,
+      provider: p.provider,
+      model: 'm-2'
+    })
+  ]);
+  assert.deepEqual(firstResults, [{ created: true }, { created: false }, { created: true }]);
+  const loaded = await scopedProfiles.loadScopedModelProfiles(paths, [
+    { scopeKind: 'conversation', scopeId: 'conv-dup' },
+    { scopeKind: 'conversation', scopeId: 'conv-other' }
+  ]);
+  assert.equal(loaded.modelProfiles.find((item) => item.id === 'model-profile:conversation:conv-dup')?.model, 'm-1');
+  assert.equal(loaded.modelProfiles.find((item) => item.id === 'model-profile:conversation:conv-other')?.model, 'm-2');
+
+  // Inject an index publish failure: both the creator and the same-batch duplicate must reject,
+  // while an already-persisted conversation in the same batch still resolves { created: false }
+  // and an earlier per-item validation failure preserves its own error.
+  const profileIndexPath = path.resolve(paths.modelProfilesIndexUri.fsPath);
+  const origRename = fsp.rename;
+  fsp.rename = async (src, dst) => {
+    if (path.resolve(String(dst)) === profileIndexPath) {
+      throw Object.assign(new Error('simulated index publish EIO'), { code: 'EIO' });
+    }
+    return origRename(src, dst);
+  };
+  try {
+    const failed = await Promise.allSettled([
+      authority.mutations.initializeConversationModelProfile({
+        conversationId: 'conv-dup',
+        providerConfigId: p.id,
+        provider: p.provider,
+        model: 'm-3'
+      }),
+      authority.mutations.initializeConversationModelProfile({
+        conversationId: 'conv-bad-thinking',
+        providerConfigId: 'missing-provider',
+        provider: p.provider,
+        model: 'm-1',
+        thinkingOverride: { kind: 'openai-effort', value: 'high' }
+      }),
+      authority.mutations.initializeConversationModelProfile({
+        conversationId: 'conv-dup-fail',
+        providerConfigId: p.id,
+        provider: p.provider,
+        model: 'm-1'
+      }),
+      authority.mutations.initializeConversationModelProfile({
+        conversationId: 'conv-dup-fail',
+        providerConfigId: p.id,
+        provider: p.provider,
+        model: 'm-2'
+      })
+    ]);
+    assert.deepEqual(failed[0], { status: 'fulfilled', value: { created: false } }, '同批已存在项不受 saveStore 失败连累');
+    assert.equal(failed[1].status, 'rejected');
+    assert.match(String(failed[1].reason), /渠道或模型不存在/, '同批前面已判定的单条校验失败保留原错误');
+    assert.equal(failed[2].status, 'rejected');
+    assert.equal(failed[3].status, 'rejected');
+    assert.match(String(failed[2].reason), /simulated index publish EIO/);
+    assert.match(String(failed[3].reason), /simulated index publish EIO/);
+  } finally {
+    fsp.rename = origRename;
+  }
+  const afterFail = await scopedProfiles.loadScopedModelProfiles(paths, [{ scopeKind: 'conversation', scopeId: 'conv-dup-fail' }]);
+  assert.equal(afterFail.modelProfileScopeLinks.length, 0);
+});
+
+test('initializeConversationModelProfile：同批单条校验失败隔离，不影响有效项提交', async () => {
+  const { paths, authority, p } = await seedConfigAuthority('init-batch-isolate');
+
+  // Seed a dangling active link for conv-dangling pointing to a missing profile record.
+  await recordStore.saveRecordStore(
+    paths.modelProfileScopeLinksRootUri,
+    paths.modelProfileScopeLinksIndexUri,
+    [{
+      id: 'model-profile-scope:conversation:conv-dangling',
+      scopeKind: 'conversation',
+      scopeId: 'conv-dangling',
+      modelProfileId: 'model-profile:conversation:missing-record',
+      role: 'active',
+      createdAt: 1,
+      updatedAt: 1
+    }],
+    'link',
+    (record) => record.id,
+    { pruneMissing: true }
+  );
+
+  const settled = await Promise.allSettled([
+    authority.mutations.initializeConversationModelProfile({
+      conversationId: 'conv-ok-1',
+      providerConfigId: p.id,
+      provider: p.provider,
+      model: 'm-1'
+    }),
+    authority.mutations.initializeConversationModelProfile({
+      conversationId: 'conv-bad-thinking',
+      providerConfigId: 'missing-provider',
+      provider: p.provider,
+      model: 'm-1',
+      thinkingOverride: { kind: 'openai-effort', value: 'high' }
+    }),
+    authority.mutations.initializeConversationModelProfile({
+      conversationId: 'conv-dangling',
+      providerConfigId: p.id,
+      provider: p.provider,
+      model: 'm-1'
+    }),
+    authority.mutations.initializeConversationModelProfile({
+      conversationId: 'conv-ok-2',
+      providerConfigId: p.id,
+      provider: p.provider,
+      model: 'm-2'
+    })
+  ]);
+
+  assert.deepEqual(settled[0], { status: 'fulfilled', value: { created: true } });
+  assert.equal(settled[1].status, 'rejected');
+  assert.match(String(settled[1].reason), /渠道或模型不存在/);
+  assert.equal(settled[2].status, 'rejected');
+  assert.match(String(settled[2].reason), /指向不存在的记录/);
+  assert.deepEqual(settled[3], { status: 'fulfilled', value: { created: true } });
+
+  const loaded = await scopedProfiles.loadScopedModelProfiles(paths, [
+    { scopeKind: 'conversation', scopeId: 'conv-ok-1' },
+    { scopeKind: 'conversation', scopeId: 'conv-bad-thinking' },
+    { scopeKind: 'conversation', scopeId: 'conv-ok-2' }
+  ]);
+  assert.equal(loaded.modelProfiles.find((item) => item.id === 'model-profile:conversation:conv-ok-1')?.model, 'm-1');
+  assert.equal(loaded.modelProfiles.find((item) => item.id === 'model-profile:conversation:conv-ok-2')?.model, 'm-2');
+  assert.equal(loaded.modelProfileScopeLinks.some((item) => item.scopeId === 'conv-bad-thinking'), false);
+});
+
+test('initializeConversationModelProfile：跨越 setModelProfile / clearModelProfile / writeModelProfileScope 严格 FIFO 封口', async () => {
+  const { paths, authority, p } = await seedConfigAuthority('init-batch-fifo');
+
+  // (a) Interleaving through mutate(): init(m-1) -> set(m-2) -> init(m-3) -> clear -> init(m-4).
+  const p1 = authority.mutations.initializeConversationModelProfile({
+    conversationId: 'conv-fifo',
+    providerConfigId: p.id,
+    provider: p.provider,
+    model: 'm-1'
+  });
+  const p2 = authority.mutations.setModelProfile({
+    scopeKind: 'conversation',
+    scopeId: 'conv-fifo',
+    providerConfigId: p.id,
+    provider: p.provider,
+    model: 'm-2'
+  });
+  const p3 = authority.mutations.initializeConversationModelProfile({
+    conversationId: 'conv-fifo',
+    providerConfigId: p.id,
+    provider: p.provider,
+    model: 'm-3'
+  });
+  const p4 = authority.mutations.clearModelProfile('conversation', 'conv-fifo');
+  const p5 = authority.mutations.initializeConversationModelProfile({
+    conversationId: 'conv-fifo',
+    providerConfigId: p.id,
+    provider: p.provider,
+    model: 'm-4'
+  });
+  const [r1, , r3, , r5] = await Promise.all([p1, p2, p3, p4, p5]);
+  assert.deepEqual(r1, { created: true });
+  assert.deepEqual(r3, { created: false }, 'setModelProfile 之后的 init 不得越过 setModelProfile');
+  assert.deepEqual(r5, { created: true }, 'clearModelProfile 之后的 init 不得合并进前批并被 clear 抹掉');
+  const fifoLoaded = await scopedProfiles.loadScopedModelProfiles(paths, [{ scopeKind: 'conversation', scopeId: 'conv-fifo' }]);
+  assert.equal(fifoLoaded.modelProfiles.find((item) => item.id === 'model-profile:conversation:conv-fifo')?.model, 'm-4');
+
+  // (b) Interleaving through writeModelProfileScope(): init(other) -> writeModelProfileScope(clear conv-ui) -> init(conv-ui, m-3).
+  await authority.mutations.setModelProfile({
+    scopeKind: 'conversation',
+    scopeId: 'conv-ui-fifo',
+    providerConfigId: p.id,
+    provider: p.provider,
+    model: 'm-1'
+  });
+  const capture = authority.mutations.captureModelProfileRoot();
+  const observed = await authority.mutations.readModelProfileScope(
+    capture,
+    { scopeKind: 'conversation', scopeId: 'conv-ui-fifo' }
+  );
+  const u1 = authority.mutations.initializeConversationModelProfile({
+    conversationId: 'conv-ui-other',
+    providerConfigId: p.id,
+    provider: p.provider,
+    model: 'm-1'
+  });
+  const u2 = authority.mutations.writeModelProfileScope(
+    capture,
+    {
+      scopeKind: 'conversation',
+      scopeId: 'conv-ui-fifo',
+      authorityId: capture.authorityId,
+      expectedRevision: observed.revision
+    },
+    true
+  );
+  const u3 = authority.mutations.initializeConversationModelProfile({
+    conversationId: 'conv-ui-fifo',
+    providerConfigId: p.id,
+    provider: p.provider,
+    model: 'm-3'
+  });
+  const [ur1, ur2, ur3] = await Promise.all([u1, u2, u3]);
+  assert.deepEqual(ur1, { created: true });
+  assert.equal(ur2.profile, undefined);
+  assert.deepEqual(ur3, { created: true }, 'writeModelProfileScope 之后的 init 不得越过 clear 合并进前批');
+  const uiLoaded = await scopedProfiles.loadScopedModelProfiles(paths, [{ scopeKind: 'conversation', scopeId: 'conv-ui-fifo' }]);
+  assert.equal(uiLoaded.modelProfiles.find((item) => item.id === 'model-profile:conversation:conv-ui-fifo')?.model, 'm-3');
+});

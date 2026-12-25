@@ -89,6 +89,31 @@ interface ScopeRef {
   scopeId?: string;
 }
 
+interface ConversationScopeRef {
+  scopeKind: 'conversation';
+  scopeId: string;
+}
+
+interface ConversationModelProfileInitItem {
+  scope: ConversationScopeRef;
+  providerConfigId?: string;
+  provider?: ModelProfileScopeSetPayload['provider'];
+  model: string;
+  thinkingOverride?: SessionThinkingOverride;
+  resolve: (value: { created: boolean }) => void;
+  reject: (error: unknown) => void;
+}
+
+interface ConversationModelProfileInitBatch {
+  rootKey: string;
+  paths: StoragePaths;
+  items: ConversationModelProfileInitItem[];
+}
+
+type ConversationModelProfileInitOutcome =
+  | { status: 'fulfilled'; value: { created: boolean } }
+  | { status: 'rejected'; error: unknown };
+
 interface ScopeLinkBase {
   id: string;
   scopeKind: string;
@@ -126,6 +151,7 @@ export class VscodeConfigurationMutations {
   private modelProfileAuthorityId = randomUUID();
   private modelProfileSequence = 0;
   private modelProfileRetired = false;
+  private readonly openConversationModelProfileInitBatches = new Map<string, ConversationModelProfileInitBatch>();
   public constructor(private readonly getPaths: () => StoragePaths) {}
 
   /** Captured synchronously on message receipt; queued work can never resolve a new root later. */
@@ -224,6 +250,7 @@ export class VscodeConfigurationMutations {
   public writeModelProfileScope(capture: ModelProfileRootCapture, payload: ModelProfileScopeSetPayload | { scopeKind: ConfigScopeKind; scopeId?: string; authorityId?: string; expectedRevision?: string }, clear: boolean, effective?: () => Promise<ChatModelOverrideRecord | undefined>, externalFence?: () => void): Promise<ModelProfileScopeSnapshotPayload> {
     const scope = normalizeScope(payload.scopeKind, payload.scopeId);
     if (!payload.expectedRevision || payload.authorityId !== capture.authorityId) return Promise.reject(new Error('ModelProfile 保存缺少已确认的 scope revision/authority。请先读取。'));
+    this.sealConversationModelProfileInitBatch(capture.paths);
     return withRecordStoreTransaction(vscode.Uri.joinPath(capture.paths.settingsRootUri, CONFIGURATION_MUTATION_LOCK), async () => {
       const guard = () => { this.assertModelProfileRoot(capture); externalFence?.(); };
       guard();
@@ -542,6 +569,8 @@ export class VscodeConfigurationMutations {
   /**
    * Seeds a newly-created child Conversation with its first frozen effective model. Existing
    * conversation selection is authoritative, so a user switch racing this initializer is retained.
+   * Concurrent initializations for the same settings root naturally coalesce while waiting for the
+   * lock; any non-init mutation seals the open batch to preserve strict FIFO ordering.
    */
   public initializeConversationModelProfile(input: {
     conversationId: string;
@@ -550,68 +579,220 @@ export class VscodeConfigurationMutations {
     model: string;
     thinkingOverride?: SessionThinkingOverride;
   }): Promise<{ created: boolean }> {
-    const scope = normalizeScope('conversation', input.conversationId);
+    const scope = normalizeScope('conversation', input.conversationId) as ConversationScopeRef;
     const model = requireId(input.model, 'model');
-    return this.mutate(async (paths) => {
-      const recordStore = modelProfileStore(paths);
-      const linkStore = modelProfileLinkStore(paths);
-      const matching = await loadMatchingScopeLinks(linkStore, scope);
-      if (matching.length > 1) {
-        throw new Error(`Conversation ${scope.scopeId} 存在多个 active ModelProfileScopeLink。`);
-      }
-      if (matching.length === 1) {
-        const recordId = matching[0].modelProfileId;
-        const found = await loadRecordStoreByIds(recordStore.root, recordStore.index, recordStore.key, [recordId]);
-        if (found.length === 0) {
-          throw new Error(`Conversation ${scope.scopeId} 的 ModelProfileScopeLink 指向不存在的记录。`);
-        }
-        return { created: false };
-      }
-
-      const [records, links] = await Promise.all([loadStore(recordStore), loadStore(linkStore)]);
-      const now = Date.now();
-      const providerConfigId = normalizedOptionalText(input.providerConfigId);
-      let thinkingOverride: SessionThinkingOverride | undefined;
-      if (input.thinkingOverride) {
-        const providerConfigs = await loadLlmProviderConfigs(paths);
-        const provider = providerConfigs.find((item) => item.id === providerConfigId);
-         if (!provider || provider.provider !== canonicalLlmProviderKind(input.provider) || !(provider.model === model || provider.models.some((item) => item.id === model))) {
-           throw new Error('子会话思维覆盖的渠道或模型不存在。');
-         }
-         const modelConfig = provider.modelConfigs.find((item) => item.modelId === model);
-         const body = modelConfig ? modelConfig.requestBody : provider.requestBody;
-         thinkingOverride = compatibleChildThinkingOverride(
-           input.thinkingOverride,
-           provider.provider,
-           model,
-           modelConfig ? modelConfig.generationConfig : provider.generationConfig,
-           body,
-           provider
-         );
-       }
-
-      const record: ModelProfileRecord = {
-        id: scopeRecordId(recordStore.idPrefix, scope),
-        name: '子对话继承 LLM',
+    const providerConfigId = normalizedOptionalText(input.providerConfigId);
+    const paths = this.getPaths();
+    const rootKey = paths.settingsRootUri.toString(true);
+    return new Promise<{ created: boolean }>((resolve, reject) => {
+      const item: ConversationModelProfileInitItem = {
+        scope,
         ...(providerConfigId ? { providerConfigId } : {}),
         ...(input.provider ? { provider: input.provider } : {}),
         model,
-        // 只有父对话开着“派出的子 Agent 也用这个思考强度”时才会带来思考强度；继承标记一起写进子对话，
-        // 这个子 Agent 再派出的孙 Agent 也按同一强度。
-        ...(thinkingOverride ? { thinkingOverride, inheritThinkingToChildren: true } : {})
+        ...(input.thinkingOverride ? { thinkingOverride: input.thinkingOverride } : {}),
+        resolve,
+        reject
       };
-      const link: ModelProfileScopeLinkRecord = {
-        id: scopeLinkId('model-profile', scope),
-        ...scope,
-        modelProfileId: record.id,
-        role: 'active',
-        createdAt: now,
-        updatedAt: now
+      const existingBatch = this.openConversationModelProfileInitBatches.get(rootKey);
+      if (existingBatch) {
+        existingBatch.items.push(item);
+        return;
+      }
+      const batch: ConversationModelProfileInitBatch = {
+        rootKey,
+        paths,
+        items: [item]
       };
-      await saveStore(recordStore, upsert(records, record));
-      await saveStore(linkStore, upsert(links, link));
-      return { created: true };
+      this.openConversationModelProfileInitBatches.set(rootKey, batch);
+      this.scheduleConversationModelProfileInitBatch(batch);
     });
+  }
+
+  private sealConversationModelProfileInitBatch(paths: StoragePaths): void {
+    this.openConversationModelProfileInitBatches.delete(paths.settingsRootUri.toString(true));
+  }
+
+  private scheduleConversationModelProfileInitBatch(batch: ConversationModelProfileInitBatch): void {
+    const lockUri = vscode.Uri.joinPath(batch.paths.settingsRootUri, CONFIGURATION_MUTATION_LOCK);
+    const detach = () => {
+      if (this.openConversationModelProfileInitBatches.get(batch.rootKey) === batch) {
+        this.openConversationModelProfileInitBatches.delete(batch.rootKey);
+      }
+    };
+    void withRecordStoreTransaction(lockUri, async () => {
+      detach();
+      return this.executeConversationModelProfileInitBatch(batch);
+    }).then(
+      (outcomes) => {
+        for (let index = 0; index < batch.items.length; index++) {
+          const item = batch.items[index];
+          const outcome = outcomes[index];
+          if (outcome.status === 'fulfilled') item.resolve(outcome.value);
+          else item.reject(outcome.error);
+        }
+      },
+      (error) => {
+        detach();
+        for (const item of batch.items) item.reject(error);
+      }
+    );
+  }
+
+  private async executeConversationModelProfileInitBatch(
+    batch: ConversationModelProfileInitBatch
+  ): Promise<ConversationModelProfileInitOutcome[]> {
+    const recordStore = modelProfileStore(batch.paths);
+    const linkStore = modelProfileLinkStore(batch.paths);
+    const uniqueScopes: ConversationScopeRef[] = [];
+    const seenScopeIds = new Set<string>();
+    for (const item of batch.items) {
+      if (seenScopeIds.has(item.scope.scopeId)) continue;
+      seenScopeIds.add(item.scope.scopeId);
+      uniqueScopes.push(item.scope);
+    }
+
+    const matchingLinks = await loadMatchingScopeLinks(linkStore, ...uniqueScopes);
+    const linksByConversationId = new Map<string, ModelProfileScopeLinkRecord[]>();
+    for (const link of matchingLinks) {
+      if (link.scopeKind !== 'conversation' || !link.scopeId) continue;
+      const list = linksByConversationId.get(link.scopeId);
+      if (list) list.push(link);
+      else linksByConversationId.set(link.scopeId, [link]);
+    }
+
+    const existingRecordIds: string[] = [];
+    for (const links of linksByConversationId.values()) {
+      if (links.length === 1) existingRecordIds.push(links[0].modelProfileId);
+    }
+    const foundExistingRecordIds = existingRecordIds.length > 0
+      ? new Set(
+          (await loadRecordStoreByIds(recordStore.root, recordStore.index, recordStore.key, existingRecordIds))
+            .map((record) => record.id)
+        )
+      : new Set<string>();
+
+    const outcomes: ConversationModelProfileInitOutcome[] = new Array(batch.items.length);
+    const pendingCreates: Array<{
+      scope: ConversationScopeRef;
+      providerConfigId?: string;
+      provider?: ModelProfileScopeSetPayload['provider'];
+      model: string;
+      thinkingOverride?: SessionThinkingOverride;
+    }> = [];
+    const createdConversationIds = new Set<string>();
+    const writeDependentIndices: number[] = [];
+    let providerConfigs: Awaited<ReturnType<typeof loadLlmProviderConfigs>> | undefined;
+
+    for (let index = 0; index < batch.items.length; index++) {
+      const item = batch.items[index];
+      const existing = linksByConversationId.get(item.scope.scopeId);
+      if (existing && existing.length > 1) {
+        outcomes[index] = {
+          status: 'rejected',
+          error: new Error(`Conversation ${item.scope.scopeId} 存在多个 active ModelProfileScopeLink。`)
+        };
+        continue;
+      }
+      if (existing && existing.length === 1) {
+        if (!foundExistingRecordIds.has(existing[0].modelProfileId)) {
+          outcomes[index] = {
+            status: 'rejected',
+            error: new Error(`Conversation ${item.scope.scopeId} 的 ModelProfileScopeLink 指向不存在的记录。`)
+          };
+          continue;
+        }
+        outcomes[index] = { status: 'fulfilled', value: { created: false } };
+        continue;
+      }
+      if (createdConversationIds.has(item.scope.scopeId)) {
+        writeDependentIndices.push(index);
+        outcomes[index] = { status: 'fulfilled', value: { created: false } };
+        continue;
+      }
+
+      let thinkingOverride: SessionThinkingOverride | undefined;
+      if (item.thinkingOverride) {
+        providerConfigs ??= await loadLlmProviderConfigs(batch.paths);
+        const provider = providerConfigs.find((candidate) => candidate.id === item.providerConfigId);
+        if (
+          !provider
+          || provider.provider !== canonicalLlmProviderKind(item.provider)
+          || !(provider.model === item.model || provider.models.some((candidate) => candidate.id === item.model))
+        ) {
+          outcomes[index] = {
+            status: 'rejected',
+            error: new Error('子会话思维覆盖的渠道或模型不存在。')
+          };
+          continue;
+        }
+        const modelConfig = provider.modelConfigs.find((candidate) => candidate.modelId === item.model);
+        const body = modelConfig ? modelConfig.requestBody : provider.requestBody;
+        try {
+          thinkingOverride = compatibleChildThinkingOverride(
+            item.thinkingOverride,
+            provider.provider,
+            item.model,
+            modelConfig ? modelConfig.generationConfig : provider.generationConfig,
+            body,
+            provider
+          );
+        } catch (error) {
+          outcomes[index] = { status: 'rejected', error };
+          continue;
+        }
+      }
+
+      createdConversationIds.add(item.scope.scopeId);
+      writeDependentIndices.push(index);
+      pendingCreates.push({
+        scope: item.scope,
+        ...(item.providerConfigId ? { providerConfigId: item.providerConfigId } : {}),
+        ...(item.provider ? { provider: item.provider } : {}),
+        model: item.model,
+        ...(thinkingOverride ? { thinkingOverride } : {})
+      });
+      outcomes[index] = { status: 'fulfilled', value: { created: true } };
+    }
+
+    if (pendingCreates.length === 0) return outcomes;
+
+    try {
+      const [records, links] = await Promise.all([loadStore(recordStore), loadStore(linkStore)]);
+      const now = Date.now();
+      const nextRecords: ModelProfileRecord[] = [];
+      const nextLinks: ModelProfileScopeLinkRecord[] = [];
+      for (const create of pendingCreates) {
+        const record: ModelProfileRecord = {
+          id: scopeRecordId(recordStore.idPrefix, create.scope),
+          name: '子对话继承 LLM',
+          ...(create.providerConfigId ? { providerConfigId: create.providerConfigId } : {}),
+          ...(create.provider ? { provider: create.provider } : {}),
+          model: create.model,
+          // 只有父对话开着“派出的子 Agent 也用这个思考强度”时才会带来思考强度；继承标记一起写进子对话，
+          // 这个子 Agent 再派出的孙 Agent 也按同一强度。
+          ...(create.thinkingOverride ? { thinkingOverride: create.thinkingOverride, inheritThinkingToChildren: true } : {})
+        };
+        const link: ModelProfileScopeLinkRecord = {
+          id: scopeLinkId('model-profile', create.scope),
+          ...create.scope,
+          modelProfileId: record.id,
+          role: 'active',
+          createdAt: now,
+          updatedAt: now
+        };
+        nextRecords.push(record);
+        nextLinks.push(link);
+      }
+
+      await saveStore(recordStore, upsertMany(records, nextRecords));
+      await saveStore(linkStore, upsertMany(links, nextLinks));
+    } catch (writeError) {
+      for (const idx of writeDependentIndices) {
+        outcomes[idx] = { status: 'rejected', error: writeError };
+      }
+    }
+    return outcomes;
   }
 
   public clearModelProfile(scopeKind: ScopeKind, scopeId?: string): Promise<void> {
@@ -1130,6 +1311,7 @@ export class VscodeConfigurationMutations {
 
   private mutate<T>(action: (paths: StoragePaths) => Promise<T>): Promise<T> {
     const paths = this.getPaths();
+    this.sealConversationModelProfileInitBatch(paths);
     const lockUri = vscode.Uri.joinPath(paths.settingsRootUri, CONFIGURATION_MUTATION_LOCK);
     return withRecordStoreTransaction(lockUri, () => action(paths));
   }
@@ -1516,6 +1698,29 @@ function upsert<T extends { id: string }>(records: T[], record: T): T[] {
     next.push(candidate);
   }
   if (!replaced) next.push(record);
+  return next;
+}
+
+function upsertMany<T extends { id: string }>(records: T[], additions: readonly T[]): T[] {
+  if (additions.length === 0) return records;
+  const byId = new Map<string, T>();
+  for (const item of additions) byId.set(item.id, item);
+  const replaced = new Set<string>();
+  const next: T[] = [];
+  for (const candidate of records) {
+    const replacement = byId.get(candidate.id);
+    if (replacement !== undefined) {
+      if (!replaced.has(candidate.id)) {
+        next.push(replacement);
+        replaced.add(candidate.id);
+      }
+      continue;
+    }
+    next.push(candidate);
+  }
+  for (const item of additions) {
+    if (!replaced.has(item.id)) next.push(item);
+  }
   return next;
 }
 
