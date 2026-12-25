@@ -242,7 +242,7 @@ export class ReliableConversationRunner {
   private readonly localAdmissionRecoveryFailures = new Map<string, number>();
   private readonly interruptCancellationSignaled = new Set<string>();
   private externalWakeTimer: NodeJS.Timeout | undefined;
-  private unsubscribeExternalVersion: (() => void) | undefined;
+  private unsubscribeExternalVersion: ((() => void) & { setIdle?(idle: boolean): void }) | undefined;
   private observedExternalDataVersion: string | undefined;
   private externalWakePollInFlight = false;
   private externalWakeTask: Promise<void> | undefined;
@@ -641,6 +641,7 @@ export class ReliableConversationRunner {
    */
   private async failUnstartedManualCompression(conversationId: string, turnId: string): Promise<void> {
     this.forgetRecoveryCandidate(turnId);
+    this.ensureExternalWakePolling();
     const fence = await this.application.turns.executionLeaseFence({
       turnId,
       leaseOwnerId: this.leaseOwnerId,
@@ -1081,6 +1082,7 @@ export class ReliableConversationRunner {
         this.ensureExternalWakePolling();
       } else {
         this.pendingLeaseHandBacks.delete(turnId);
+        this.ensureExternalWakePolling();
       }
       return result;
     }).finally(() => {
@@ -2276,6 +2278,7 @@ export class ReliableConversationRunner {
           },
           {
             pollIntervalMs: EXTERNAL_WAKE_POLL_MS,
+            idle: false,
             onError: (error) => {
               if (this.disposed) return;
               const waiting = this.waitingOwned.values().next().value as WaitingOwnedTurn | undefined;
@@ -2289,6 +2292,8 @@ export class ReliableConversationRunner {
             }
           }
         );
+      } else {
+        this.unsubscribeExternalVersion.setIdle?.(false);
       }
       return;
     }

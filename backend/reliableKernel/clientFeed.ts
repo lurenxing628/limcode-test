@@ -68,7 +68,7 @@ import { compressionResultSizeCounted } from './contextTokenEstimator';
 import { answerSubmissionClientOutcome } from './answerSubmissionOutcome';
 import { requirePhaseFId, requirePhaseFText } from './phaseFIdentity';
 import { DOMAIN_REPOSITORIES, type DomainRow } from './repositories';
-import { RuntimeDatabase } from './runtimeDatabase';
+import { RuntimeDatabase, type ExternalDataVersionSubscription } from './runtimeDatabase';
 import type { ClientFeedSnapshotReason } from './runtimePerformanceMetrics';
 import {
   RUNTIME_DOMAIN_SCHEMA_BY_KEY,
@@ -96,6 +96,14 @@ export interface ClientFeedConnection {
   sessionId: string;
   hostBootId: string;
 }
+
+export interface BoundedClientFeedOptions {
+  activePollIntervalMs?: number;
+  idlePollIntervalMs?: number;
+}
+
+const CLIENT_FEED_ACTIVE_POLL_INTERVAL_MS = 1_000;
+const CLIENT_FEED_IDLE_POLL_INTERVAL_MS = 15_000;
 
 interface QueuedDataMessage {
   message: ReliableKernelDataMessage;
@@ -160,6 +168,8 @@ interface ClientFeedSession {
   primaryTurnIds: Set<string>;
   visibleMessageIds: Set<string>;
   projectedToolCallIds: Set<string>;
+  /** Materialized active Turn/Process/ChildExecution keys that warrant fast external polling. */
+  activeRuntimeWorkKeys: Set<string>;
   paused: boolean;
   closed: boolean;
 }
@@ -178,15 +188,31 @@ export class BoundedClientFeed {
   private readonly sessions = new Map<string, ClientFeedSession>();
   private readonly sharedSnapshotReads = new Map<string, Promise<Awaited<ReturnType<RuntimeDatabase['clientProjectionSnapshot']>>>>();
   private externalDataVersion: string | null = null;
-  private externalPollUnsubscribe: (() => void) | null = null;
+  private externalPollUnsubscribe: (ExternalDataVersionSubscription | (() => void)) | null = null;
   private externalPollInitialization: Promise<void> | null = null;
   private externalPollInFlight = false;
+  private externalPollPromise: Promise<void> | null = null;
   private pendingExternalDataVersion: string | null = null;
+  private readonly activePollIntervalMs: number;
+  private readonly idlePollIntervalMs: number;
 
-  public constructor(private readonly database: RuntimeDatabase) {
+  public constructor(
+    private readonly database: RuntimeDatabase,
+    options: BoundedClientFeedOptions = {}
+  ) {
     if (CLIENT_MAX_INFLIGHT_DATA_MESSAGES !== 1) {
       throw new Error('BoundedClientFeed implementation requires maxInflightDataMessages=1.');
     }
+    const activePollIntervalMs = options.activePollIntervalMs ?? CLIENT_FEED_ACTIVE_POLL_INTERVAL_MS;
+    const idlePollIntervalMs = options.idlePollIntervalMs ?? CLIENT_FEED_IDLE_POLL_INTERVAL_MS;
+    if (!Number.isSafeInteger(activePollIntervalMs) || activePollIntervalMs <= 0) {
+      throw new RangeError('BoundedClientFeed activePollIntervalMs must be a positive integer.');
+    }
+    if (!Number.isSafeInteger(idlePollIntervalMs) || idlePollIntervalMs <= 0) {
+      throw new RangeError('BoundedClientFeed idlePollIntervalMs must be a positive integer.');
+    }
+    this.activePollIntervalMs = activePollIntervalMs;
+    this.idlePollIntervalMs = idlePollIntervalMs;
   }
 
   public async connect(input: {
@@ -236,6 +262,7 @@ export class BoundedClientFeed {
       primaryTurnIds: new Set<string>(),
       visibleMessageIds: new Set<string>(),
       projectedToolCallIds: new Set<string>(),
+      activeRuntimeWorkKeys: new Set<string>(),
       paused: false,
       closed: false
     };
@@ -257,6 +284,7 @@ export class BoundedClientFeed {
       const buffered = session.handoffCommits;
       session.handoffCommits = [];
       for (const commit of buffered) this.enqueueCommit(session, commit);
+      this.reconcileExternalCommitPollingIdle();
       return { sessionId: session.sessionId, hostBootId: session.hostBootId };
     } catch (error) {
       session.unsubscribe?.();
@@ -285,6 +313,7 @@ export class BoundedClientFeed {
       return;
     }
     this.flushNext(session);
+    this.reconcileExternalCommitPollingIdle();
   }
 
   public pause(sessionIdInput: string): void {
@@ -292,6 +321,7 @@ export class BoundedClientFeed {
     const session = this.sessions.get(sessionId);
     if (!session || session.closed) return;
     session.paused = true;
+    this.reconcileExternalCommitPollingIdle();
   }
 
   public resume(sessionIdInput: string): boolean {
@@ -300,6 +330,7 @@ export class BoundedClientFeed {
     if (!session || session.closed) return false;
     if (!session.paused) return true;
     session.paused = false;
+    this.reconcileExternalCommitPollingIdle();
     if (session.inflight || session.refreshing || session.initializing) return true;
     if (session.snapshotRequired) {
       void this.refreshSnapshot(session).catch((error) => this.closeFailedSession(session, error));
@@ -379,6 +410,7 @@ export class BoundedClientFeed {
   private enqueueCommit(session: ClientFeedSession, commit: RuntimeCommitResult): void {
     if (session.closed || session.snapshotRequired) return;
     const scoped = this.scopeCommit(session, commit);
+    this.reconcileExternalCommitPollingIdle();
     // Imported terminal rows may carry the erroneous single-response chain label. Interpret
     // them at the bounded snapshot boundary, not by doing CAS I/O inside this sync commit listener.
     if (scoped.changes.some(change => change.domain === 'ModelRequest' && change.record
@@ -425,6 +457,7 @@ export class BoundedClientFeed {
     session.queuedBytes = 0;
     session.snapshotRequired = true;
     session.snapshotRequestGeneration += 1;
+    this.reconcileExternalCommitPollingIdle();
     if (!session.paused && !session.inflight && !session.refreshing && !session.initializing) {
       void this.refreshSnapshot(session).catch((error) => this.closeFailedSession(session, error));
     }
@@ -468,6 +501,7 @@ export class BoundedClientFeed {
       session.nextSnapshotReason = null;
       session.collectingRefresh = false;
       session.refreshing = false;
+      this.reconcileExternalCommitPollingIdle();
     }
   }
 
@@ -695,6 +729,7 @@ export class BoundedClientFeed {
         }
         session.materializedRecordKeys.add(ownKey);
         session.materializedRecords.set(ownKey, record);
+        syncActiveRuntimeWorkKey(session, change.domain, ownKey, record);
         indexMaterializedRecordFields(session.materializedByDomainFieldValue, change.domain, ownKey, record);
         session.materializedRecordTemporal.set(ownKey, recordTemporalKey(change.domain, record, change.id));
         retainMaterializedRecordReferences(session, change.domain, change.id, record);
@@ -956,6 +991,7 @@ export class BoundedClientFeed {
     session.primaryTurnIds.clear();
     session.visibleMessageIds.clear();
     session.projectedToolCallIds.clear();
+    session.activeRuntimeWorkKeys.clear();
     const navigation = projections.navigationSummary;
     if (isPlainRecord(navigation) && Array.isArray(navigation.conversations)) {
       for (const conversation of navigation.conversations) {
@@ -981,6 +1017,9 @@ export class BoundedClientFeed {
       );
     }
     for (const key of countedRecords) session.materializedRecordKeys.add(key);
+    for (const [ownKey, record] of session.materializedRecords) {
+      syncActiveRuntimeWorkKey(session, recordDomainFromKey(ownKey), ownKey, record);
+    }
     for (const [domain, count] of session.activeRecordCounts) {
       if (domain === 'Message' || !LIVE_SNAPSHOT_WINDOW_ROOT_DOMAINS.has(domain)) continue;
       if (count > liveSnapshotRootLimit(domain)) {
@@ -1044,8 +1083,35 @@ export class BoundedClientFeed {
     return read;
   }
 
+  private shouldIdleExternalPoll(): boolean {
+    if (this.sessions.size === 0) return true;
+    for (const session of this.sessions.values()) {
+      if (session.closed || session.paused) continue;
+      if (
+        session.initializing
+        || session.refreshing
+        || session.snapshotRequired
+        || session.activeRuntimeWorkKeys.size > 0
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private reconcileExternalCommitPollingIdle(): void {
+    const subscription = this.externalPollUnsubscribe;
+    if (!subscription || this.sessions.size === 0) return;
+    if ('setIdle' in subscription && typeof subscription.setIdle === 'function') {
+      subscription.setIdle(this.shouldIdleExternalPoll());
+    }
+  }
+
   private async ensureExternalCommitPolling(): Promise<void> {
-    if (this.externalPollUnsubscribe) return;
+    if (this.externalPollUnsubscribe) {
+      this.reconcileExternalCommitPollingIdle();
+      return;
+    }
     if (!this.externalPollInitialization) {
       this.externalPollInitialization = (async () => {
         this.externalDataVersion = await this.database.externalDataVersion();
@@ -1057,16 +1123,21 @@ export class BoundedClientFeed {
               void this.handleExternalDataVersion(version);
             },
             {
-              pollIntervalMs: 1_000,
+              pollIntervalMs: this.activePollIntervalMs,
+              idlePollIntervalMs: this.idlePollIntervalMs,
+              // Start idle during initial connect handoff; connect() reconciles immediately after
+              // seeding the initial snapshot, and loopback wakeup bells still wake instantly.
+              idle: true,
               onError: (error) => {
                 for (const session of [...this.sessions.values()]) this.closeFailedSession(session, error);
               }
             }
           );
+          this.reconcileExternalCommitPollingIdle();
         } else {
           const timer = setInterval(() => {
             void this.pollExternalCommits();
-          }, 1_000);
+          }, this.activePollIntervalMs);
           timer.unref();
           this.externalPollUnsubscribe = () => clearInterval(timer);
         }
@@ -1078,7 +1149,9 @@ export class BoundedClientFeed {
   }
 
   private async pollExternalCommits(): Promise<void> {
-    if (this.externalPollInFlight || this.sessions.size === 0) return;
+    if (this.sessions.size === 0) return;
+    if (this.externalPollPromise) await this.externalPollPromise;
+    if (this.sessions.size === 0) return;
     try {
       const nextVersion = await this.database.externalDataVersion();
       await this.handleExternalDataVersion(nextVersion);
@@ -1087,75 +1160,91 @@ export class BoundedClientFeed {
     }
   }
 
-  private async handleExternalDataVersion(nextVersion: string): Promise<void> {
-    if (this.sessions.size === 0) return;
+  private handleExternalDataVersion(nextVersion: string): Promise<void> {
+    if (this.sessions.size === 0) return Promise.resolve();
     if (this.externalPollInFlight) {
       this.pendingExternalDataVersion = nextVersion;
-      return;
+      return this.externalPollPromise ?? Promise.resolve();
     }
     if (this.externalDataVersion === null) {
       this.externalDataVersion = nextVersion;
-      return;
+      return Promise.resolve();
     }
-    if (nextVersion === this.externalDataVersion) return;
+    if (nextVersion === this.externalDataVersion) return Promise.resolve();
+    const task = this.runExternalDataVersionSync(nextVersion);
+    this.externalPollPromise = task;
+    return task;
+  }
+
+  private async runExternalDataVersionSync(initialVersion: string): Promise<void> {
+    let nextVersion: string | null = initialVersion;
     this.externalPollInFlight = true;
     try {
-      this.externalDataVersion = nextVersion;
-      if (this.database.performanceMetrics) {
-        this.database.recordPerformanceMetric({ kind: 'client_feed.external_change', sessionCount: this.sessions.size });
-      }
-      const changes = await this.database.externalClientChanges();
-      if (changes === null) {
-        for (const session of this.sessions.values()) this.enterSnapshotRequired(session, 'external_commit');
-        return;
-      }
-      if (changes.some(change => change.domain === 'Conversation')
-        && !await this.database.refreshExternalClientNavigation()) {
-        for (const session of this.sessions.values()) this.enterSnapshotRequired(session, 'external_commit');
-        return;
-      }
-      const scopedChanges = changes.filter(change => change.domain !== 'Conversation');
-      for (const session of this.sessions.values()) {
-        // Navigation-only deltas do not include snapshot-only peers outside the bounded list.
-        if (changes.some(change => change.domain === 'Conversation'
-          && !session.navigationConversationIds.has(change.id)
-          && (change.id === session.activeConversationId
-            || session.activeRecordKeys.has(recordKey('Conversation', change.id))))) {
-          this.enterSnapshotRequired(session, 'external_commit');
-          continue;
+      while (nextVersion !== null && nextVersion !== this.externalDataVersion && this.sessions.size > 0) {
+        this.externalDataVersion = nextVersion;
+        if (this.database.performanceMetrics) {
+          this.database.recordPerformanceMetric({ kind: 'client_feed.external_change', sessionCount: this.sessions.size });
         }
-        if (scopedChanges.length === 0) continue;
-        if (session.initializing || session.refreshing || session.snapshotRequired) {
-          this.enterSnapshotRequired(session, 'external_commit');
-          continue;
+        const changes = await this.database.externalClientChanges();
+        if (changes === null) {
+          for (const session of this.sessions.values()) this.enterSnapshotRequired(session, 'external_commit');
+        } else if (
+          changes.some(change => change.domain === 'Conversation')
+          && !await this.database.refreshExternalClientNavigation()
+        ) {
+          for (const session of this.sessions.values()) this.enterSnapshotRequired(session, 'external_commit');
+        } else {
+          const scopedChanges = changes.filter(change => change.domain !== 'Conversation');
+          for (const session of this.sessions.values()) {
+            // Navigation-only deltas do not include snapshot-only peers outside the bounded list.
+            if (changes.some(change => change.domain === 'Conversation'
+              && !session.navigationConversationIds.has(change.id)
+              && (change.id === session.activeConversationId
+                || session.activeRecordKeys.has(recordKey('Conversation', change.id))))) {
+              this.enterSnapshotRequired(session, 'external_commit');
+              continue;
+            }
+            if (scopedChanges.length === 0) continue;
+            if (session.initializing || session.refreshing || session.snapshotRequired) {
+              this.enterSnapshotRequired(session, 'external_commit');
+              continue;
+            }
+            // These notifications only select a scope. Relevant records are read from the current
+            // SQLite snapshot, never applied from another Host's potentially superseded row payload.
+            const relevant = scopedChanges.some(change => {
+              if (['ContextSequenceRoot', 'ConversationContextHeadLink', 'ProcessOutputChunk'].includes(change.domain)) return false;
+              if (change.kind === 'remove') return clientRemovalAffectsSession(change, session.activeConversationId,
+                (domain, id) => domain === 'Conversation' ? id === session.activeConversationId
+                  || session.activeRecordKeys.has(recordKey(domain, id)) : session.materializedRecordKeys.has(recordKey(domain, id)));
+              return Boolean(change.record && this.recordVisibleToSession(session, change.domain, change.id, change.record));
+            });
+            if (relevant) {
+              this.enterSnapshotRequired(session, 'external_commit');
+            }
+          }
         }
-        // These notifications only select a scope. Relevant records are read from the current
-        // SQLite snapshot, never applied from another Host's potentially superseded row payload.
-        const relevant = scopedChanges.some(change => {
-          if (['ContextSequenceRoot', 'ConversationContextHeadLink', 'ProcessOutputChunk'].includes(change.domain)) return false;
-          if (change.kind === 'remove') return clientRemovalAffectsSession(change, session.activeConversationId,
-            (domain, id) => domain === 'Conversation' ? id === session.activeConversationId
-              || session.activeRecordKeys.has(recordKey(domain, id)) : session.materializedRecordKeys.has(recordKey(domain, id)));
-          return Boolean(change.record && this.recordVisibleToSession(session, change.domain, change.id, change.record));
-        });
-        if (relevant) {
-          this.enterSnapshotRequired(session, 'external_commit');
-        }
+        const pending = this.pendingExternalDataVersion;
+        this.pendingExternalDataVersion = null;
+        nextVersion = pending;
       }
     } catch (error) {
       for (const session of [...this.sessions.values()]) this.closeFailedSession(session, error);
     } finally {
       this.externalPollInFlight = false;
-      const pending = this.pendingExternalDataVersion;
+      this.externalPollPromise = null;
+      const trailing = this.pendingExternalDataVersion;
       this.pendingExternalDataVersion = null;
-      if (pending !== null && pending !== this.externalDataVersion && this.sessions.size > 0) {
-        void this.handleExternalDataVersion(pending);
+      if (trailing !== null && trailing !== this.externalDataVersion && this.sessions.size > 0) {
+        void this.handleExternalDataVersion(trailing);
       }
     }
   }
 
   private stopExternalCommitPollingIfIdle(): void {
-    if (this.sessions.size > 0) return;
+    if (this.sessions.size > 0) {
+      this.reconcileExternalCommitPollingIdle();
+      return;
+    }
     if (this.externalPollUnsubscribe) this.externalPollUnsubscribe();
     this.externalPollUnsubscribe = null;
     this.externalDataVersion = null;
@@ -2879,7 +2968,31 @@ function removeMaterializedRecord(session: ClientFeedSession, ownKey: string): v
   session.materializedRecordKeys.delete(ownKey);
   session.materializedRecords.delete(ownKey);
   session.materializedRecordTemporal.delete(ownKey);
+  session.activeRuntimeWorkKeys.delete(ownKey);
   decrementRecordCount(session.activeRecordCounts, domain);
+}
+
+function isActiveRuntimeWorkRecord(domain: string, record: Record<string, unknown>): boolean {
+  if (domain === 'Turn') return record.status === 'active';
+  if (domain === 'Process') return record.status === 'running';
+  if (domain === 'ChildExecution') {
+    const status = record.status;
+    return typeof status === 'string' && status !== 'idle' && status !== 'closed' && status !== 'needs_human';
+  }
+  return false;
+}
+
+function syncActiveRuntimeWorkKey(
+  session: ClientFeedSession,
+  domain: string,
+  ownKey: string,
+  record: Record<string, unknown>
+): void {
+  if (isActiveRuntimeWorkRecord(domain, record)) {
+    session.activeRuntimeWorkKeys.add(ownKey);
+  } else {
+    session.activeRuntimeWorkKeys.delete(ownKey);
+  }
 }
 
 function retainActiveRecordKey(session: ClientFeedSession, key: string): void {

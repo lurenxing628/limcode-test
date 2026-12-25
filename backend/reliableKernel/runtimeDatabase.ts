@@ -185,6 +185,9 @@ const CONVERSATION_OWNER_SWEEP_DELAY_MS = 50;
 /** How long a matching process-identity comparison is reused by isHostAliveCached. */
 const HOST_IDENTITY_RECHECK_MS = 60_000;
 const HOST_IDENTITY_CACHE_ENTRIES = 1_000;
+/** Coalesced host-liveness peer discovery bounds for fire-and-forget commit wakeup bells. */
+const PEER_WAKEUP_MIN_DISCOVERY_MS = 25;
+const PEER_WAKEUP_DISCOVERY_TTL_MS = 2_000;
 
 interface RuntimeHostLivenessRecord {
   kind: 'limcode-runtime-host-liveness';
@@ -265,6 +268,17 @@ export class RuntimeDatabase {
   private externalDataVersionPollDispatching = false;
   private externalDataVersionWakeupScheduled = false;
   private externalDataVersionWakeupAgain = false;
+  /** Cached live peers for non-blocking loopback commit wakeup bells. */
+  private wakeupPeersCache: {
+    peers: ClientCommitPeer[];
+    membership: string;
+    dirMtimeMs: number;
+    checkedAt: number;
+    lastProbeAt: number;
+  } | undefined;
+  private wakeupDispatchScheduled = false;
+  private wakeupDispatchInFlight = false;
+  private wakeupDispatchAgain = false;
 
   private constructor(
     private readonly authority: RootAuthority,
@@ -380,7 +394,12 @@ export class RuntimeDatabase {
           options.maintenance === true,
           options.historyPreparationConcurrency
         );
-        if (!database.maintenance) await database.externalClientCommits.start(database.livenessId, () => database!.snapshot([]));
+        if (!database.maintenance) {
+          await database.externalClientCommits.start(database.livenessId, () => database!.snapshot([]), {
+            hostBootId: database.hostBootId,
+            onWakeup: () => database!.notifyExternalCommitWakeup()
+          });
+        }
         await database.registerHostLiveness();
         database.assertUsable();
         return database;
@@ -953,8 +972,26 @@ export class RuntimeDatabase {
 
   private async externalCommitPeers(): Promise<{ peers: ClientCommitPeer[]; membership: string }> {
     await this.assertUsableBinding('externalDataVersion');
+    const result = await this.readExternalCommitPeersDirectory();
+    const now = Date.now();
+    this.wakeupPeersCache = {
+      peers: result.peers,
+      membership: result.membership,
+      dirMtimeMs: result.dirMtimeMs,
+      checkedAt: now,
+      lastProbeAt: now
+    };
+    return { peers: result.peers, membership: result.membership };
+  }
+
+  private async readExternalCommitPeersDirectory(): Promise<{
+    peers: ClientCommitPeer[];
+    membership: string;
+    dirMtimeMs: number;
+  }> {
     const peers: ClientCommitPeer[] = [];
     const directory = runtimeHostLivenessDirectory(this.binding.paths);
+    const dirStat = await fs.stat(directory).catch(error => { if (isNotFoundError(error)) return undefined; throw error; });
     const membership = await fs.readFile(path.join(directory, '.client-membership'), 'utf8')
       .catch(error => { if (isNotFoundError(error)) return ''; throw error; });
     const files = await fs.readdir(directory).catch(error => { if (isNotFoundError(error)) return []; throw error; });
@@ -990,7 +1027,81 @@ export class RuntimeDatabase {
       if (!record || record.hostBootId === this.hostBootId || !sameLivenessRoot(record, this.binding)) continue;
       peers.push({ ...record, retired: recordedProcessVanished(record.processId) });
     }
-    return { peers, membership };
+    return { peers, membership, dirMtimeMs: dirStat?.mtimeMs ?? 0 };
+  }
+
+  private schedulePeerCommitWakeup(): void {
+    if (this.maintenance || this.closed || this.closing) return;
+    if (this.wakeupDispatchInFlight) {
+      this.wakeupDispatchAgain = true;
+      return;
+    }
+    if (this.wakeupDispatchScheduled) return;
+    this.wakeupDispatchScheduled = true;
+    queueMicrotask(() => {
+      this.wakeupDispatchScheduled = false;
+      if (this.maintenance || this.closed || this.closing) return;
+      if (this.wakeupDispatchInFlight) {
+        this.wakeupDispatchAgain = true;
+        return;
+      }
+      this.wakeupDispatchInFlight = true;
+      void this.dispatchPeerCommitWakeup();
+    });
+  }
+
+  private async dispatchPeerCommitWakeup(): Promise<void> {
+    try {
+      const peers = await this.discoverWakeupPeers();
+      if (!this.closed && !this.closing && peers.length > 0) {
+        this.externalClientCommits.notifyPeers(peers);
+      }
+    } catch {
+      // Best-effort loopback wakeup bell; never stall or fail local commits.
+    } finally {
+      this.wakeupDispatchInFlight = false;
+      if (this.wakeupDispatchAgain && !this.closed && !this.closing && !this.maintenance) {
+        this.wakeupDispatchAgain = false;
+        this.schedulePeerCommitWakeup();
+      }
+    }
+  }
+
+  private async discoverWakeupPeers(): Promise<ClientCommitPeer[]> {
+    if (this.maintenance || this.closed || this.closing) return [];
+    const now = Date.now();
+    const cached = this.wakeupPeersCache;
+    if (cached && now - cached.lastProbeAt < PEER_WAKEUP_MIN_DISCOVERY_MS) {
+      return cached.peers;
+    }
+    const directory = runtimeHostLivenessDirectory(this.binding.paths);
+    const [dirStat, membership] = await Promise.all([
+      fs.stat(directory).catch(error => (isNotFoundError(error) ? undefined : Promise.reject(error))),
+      fs.readFile(path.join(directory, '.client-membership'), 'utf8')
+        .catch(error => (isNotFoundError(error) ? '' : Promise.reject(error)))
+    ]);
+    if (this.closed || this.closing) return [];
+    const dirMtimeMs = dirStat?.mtimeMs ?? 0;
+    if (
+      cached
+      && cached.membership === membership
+      && cached.dirMtimeMs === dirMtimeMs
+      && now - cached.checkedAt < PEER_WAKEUP_DISCOVERY_TTL_MS
+    ) {
+      cached.lastProbeAt = now;
+      return cached.peers;
+    }
+    const refreshed = await this.readExternalCommitPeersDirectory();
+    if (this.closed || this.closing) return [];
+    const refreshedAt = Date.now();
+    this.wakeupPeersCache = {
+      peers: refreshed.peers,
+      membership: refreshed.membership,
+      dirMtimeMs: refreshed.dirMtimeMs,
+      checkedAt: refreshedAt,
+      lastProbeAt: refreshedAt
+    };
+    return refreshed.peers;
   }
 
   public resetExternalClientChanges(): void {
@@ -1142,6 +1253,9 @@ export class RuntimeDatabase {
     this.externalDataVersionWakeupScheduled = false;
     this.externalDataVersionWakeupAgain = false;
     this.externalDataVersionSubscribers.clear();
+    this.wakeupDispatchScheduled = false;
+    this.wakeupDispatchAgain = false;
+    this.wakeupPeersCache = undefined;
     this.externalClientCommits.close();
     this.externalAttachmentCommits.close();
     this.closed = true;
@@ -1721,7 +1835,10 @@ export class RuntimeDatabase {
 
   private onMessage(message: DatabaseWorkerResponse): void {
     if (message.type === 'commit') {
-      if (!message.result.observedExternal) this.externalClientCommits.record(message.result);
+      if (!message.result.observedExternal) {
+        this.externalClientCommits.record(message.result);
+        this.schedulePeerCommitWakeup();
+      }
       this.lastCommit = message.result;
       const metrics = this.performanceMetrics;
       const startedAtMs = metrics ? performance.now() : undefined;

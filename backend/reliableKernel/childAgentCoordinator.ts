@@ -255,7 +255,7 @@ export class ReliableChildAgentCoordinator {
   private conversationRecovery: ((conversationId: string) => Promise<void>) | undefined;
   private recoveryPollInFlight = false;
   private recoveryPollTask: Promise<void> | undefined;
-  private unsubscribeExternalVersion: (() => void) | undefined;
+  private unsubscribeExternalVersion: ((() => void) & { setIdle?(idle: boolean): void }) | undefined;
   private observedExternalDataVersion: string | undefined;
   private localCancellationCheckNeeded = false;
   private cancellationCheckExternalDataVersion: string | undefined;
@@ -1822,7 +1822,8 @@ export class ReliableChildAgentCoordinator {
   }
 
   private ensureRecoveryPolling(): void {
-    const needsPolling = this.recoveryPollingNeeded || this.activeTurns.size > 0 || this.waitingOwned.size > 0;
+    const hasActiveOrWaiting = this.activeTurns.size > 0 || this.waitingOwned.size > 0;
+    const needsPolling = this.recoveryPollingNeeded || hasActiveOrWaiting;
     if (this.disposing || this.handoff || !needsPolling) {
       this.releaseExternalVersionSubscription();
       if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
@@ -1834,6 +1835,7 @@ export class ReliableChildAgentCoordinator {
         clearTimeout(this.recoveryTimer);
         this.recoveryTimer = undefined;
       }
+      const idle = !hasActiveOrWaiting;
       if (!this.unsubscribeExternalVersion) {
         this.unsubscribeExternalVersion = this.dependencies.database.subscribeExternalDataVersion(
           (version) => {
@@ -1841,6 +1843,8 @@ export class ReliableChildAgentCoordinator {
           },
           {
             pollIntervalMs: CHILD_WAKE_POLL_MS,
+            idlePollIntervalMs: CHILD_RECOVERY_CHANGE_SCAN_MS,
+            idle,
             onError: (error) => {
               if (this.disposing || this.handoff) return;
               this.reportError(error, 'wake-poll');
@@ -1848,6 +1852,8 @@ export class ReliableChildAgentCoordinator {
             }
           }
         );
+      } else {
+        this.unsubscribeExternalVersion.setIdle?.(idle);
       }
       return;
     }
@@ -1855,7 +1861,7 @@ export class ReliableChildAgentCoordinator {
     this.recoveryTimer = setTimeout(() => {
       this.recoveryTimer = undefined;
       this.triggerChildWakePoll(undefined);
-    }, CHILD_WAKE_POLL_MS);
+    }, hasActiveOrWaiting ? CHILD_WAKE_POLL_MS : CHILD_RECOVERY_CHANGE_SCAN_MS);
     this.recoveryTimer.unref?.();
   }
 
@@ -2184,6 +2190,7 @@ export class ReliableChildAgentCoordinator {
     const turn = await this.get('Turn', turnId);
     if (turn?.status !== 'active') {
       this.waitingOwned.delete(turnId);
+      this.ensureRecoveryPolling();
       return;
     }
     await this.resume(turnId);
