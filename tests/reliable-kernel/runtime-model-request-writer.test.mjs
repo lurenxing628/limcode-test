@@ -45,9 +45,20 @@ globalThis.__finishWriterObservation = () => {
 };
 const originalJs = Module._extensions['.js'];
 const replaceOne = (source, before, after) => {
+  if (before instanceof RegExp) {
+    const matches = [...source.matchAll(new RegExp(before.source, before.flags.includes('g') ? before.flags : before.flags + 'g'))];
+    if (matches.length !== 1) throw new Error('Writer observation hook changed: ' + before);
+    return source.replace(before, after);
+  }
   if (source.split(before).length !== 2) throw new Error('Writer observation hook changed: ' + before);
   return source.replace(before, after);
 };
+const hookModelRequestDecode = source => replaceOne(source, /\bdecode\([a-zA-Z_$][\w$]*\)\s*\{/, match => match + '\n'
+  + 'if (this.schema.key === "ModelRequest" && globalThis.__writerObservation) '
+  + 'globalThis.__writerObservation.modelRequestDecodes += 1;');
+const hookIdentityDecode = source => replaceOne(source, 'function decodeModelStreamIdentity(value) {',
+  'function decodeModelStreamIdentity(value) {\n'
+  + 'if (globalThis.__writerObservation) globalThis.__writerObservation.identityDecodes += 1;');
 Module._extensions['.js'] = (module, filename) => {
   if (![path.join(runtime, 'databaseWorker.js'), path.join(runtime, 'repositories.js'),
         path.join(runtime, 'runtimeModelRequestAggregate.js')].includes(filename)) {
@@ -57,16 +68,16 @@ Module._extensions['.js'] = (module, filename) => {
   if (path.basename(filename) === 'databaseWorker.js') {
     source = replaceOne(source, 'measuringRequest = measurement;',
       'measuringRequest = measurement; globalThis.__beginWriterObservation(request);');
-    source = replaceOne(source, 'measuringRequest = undefined;',
-      'globalThis.__finishWriterObservation(); measuringRequest = undefined;');
+    source = replaceOne(source, /measuringRequest = (?:undefined|void 0);/,
+      match => 'globalThis.__finishWriterObservation(); ' + match);
+    if (source.includes('function decodeModelStreamIdentity(value) {')) {
+      source = hookModelRequestDecode(source);
+      source = hookIdentityDecode(source);
+    }
   } else if (path.basename(filename) === 'repositories.js') {
-    source = replaceOne(source, 'decode(row) {', 'decode(row) {\n'
-      + 'if (this.schema.key === "ModelRequest" && globalThis.__writerObservation) '
-      + 'globalThis.__writerObservation.modelRequestDecodes += 1;');
+    source = hookModelRequestDecode(source);
   } else {
-    source = replaceOne(source, 'function decodeModelStreamIdentity(value) {',
-      'function decodeModelStreamIdentity(value) {\n'
-      + 'if (globalThis.__writerObservation) globalThis.__writerObservation.identityDecodes += 1;');
+    source = hookIdentityDecode(source);
   }
   module._compile(source, filename);
 };
@@ -108,7 +119,7 @@ async function observeWriter() {
       && (!checkpointId || record.checkpointId === checkpointId));
     return {
       create: summary(records.find(record => requestStep(record, result.completedId, 'insert'))),
-      openSocket: summary(records.find(record => requestStep(record, result.completedId, 'update', 'streaming'))),
+      openSocket: summary(records.find(record => record.kind === 'openSocketGeneration' && record.modelRequestId === result.completedId)),
       activity: summary(records.find(record => record.kind === 'modelStreamActivity' && record.modelRequestId === result.completedId)),
       outputDelta: summary(stream(result.completedId, 'output_delta')),
       completed: summary(stream(result.completedId, 'terminal_summary')),
@@ -253,7 +264,7 @@ if (process.argv.includes('--writer-fixture')) {
   test('model request writer reuses rows and stream identities through completion, cancellation, activity and retry', async () => {
     const observed = await observeWriter();
     for (const [name, aggregateReads, modelRequestDecodes, identityDecodes] of [
-      ['create', 9, 1, 2], ['openSocket', 10, 2, 3], ['retry', 13, 2, 3], ['failed', 10, 2, 3],
+      ['create', 9, 1, 2], ['openSocket', 7, 2, 2], ['retry', 13, 2, 3], ['failed', 10, 2, 3],
       ['completed', 7, 2, 2], ['retryCompleted', 7, 2, 2], ['cancel', 7, 2, 1],
       ['activity', 3, 2, 2], ['outputDelta', 2, 1, 1],
       ['duplicate', 1, 1, 0], ['oldAttempt', 2, 1, 1], ['oldSocket', 2, 1, 1],

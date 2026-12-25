@@ -1997,22 +1997,19 @@ function executeOpenSocketGeneration(
     const nextIdentity = decodeModelStreamIdentity(nextStats);
     const { operation, attempt } = readCurrentModelRequestOperation(database, modelRequestId, attemptSeq);
     const allocatedSequences: RuntimeAllocatedSequence[] = [];
-    const steps: RepositoryTransactionStep[] = [
-      DOMAIN_REPOSITORIES.domain('Attempt').update(String(attempt.id), {
-        status: 'running',
-        updated_at: input.now
-      }),
-      DOMAIN_REPOSITORIES.domain('Operation').update(String(operation.id), {
-        status: 'running',
-        updated_at: input.now
-      }),
-      DOMAIN_REPOSITORIES.domain('ModelRequest').update(modelRequestId, {
-        status: 'streaming',
-        stream_stats_json: nextStats,
-        updated_at: input.now
-      })
-    ];
-    executeSteps(database, steps, allocatedSequences, attachmentScopeCache);
+    executeMutation(database, DOMAIN_REPOSITORIES.domain('Attempt').update(String(attempt.id), {
+      status: 'running',
+      updated_at: input.now
+    }), allocatedSequences, attachmentScopeCache, { row: attempt });
+    executeMutation(database, DOMAIN_REPOSITORIES.domain('Operation').update(String(operation.id), {
+      status: 'running',
+      updated_at: input.now
+    }), allocatedSequences, attachmentScopeCache, { row: operation });
+    executeMutation(database, DOMAIN_REPOSITORIES.domain('ModelRequest').update(modelRequestId, {
+      status: 'streaming',
+      stream_stats_json: nextStats,
+      updated_at: input.now
+    }), allocatedSequences, attachmentScopeCache, { row: request, identity, nextIdentity });
     const changes = readTransactionChanges(database);
     assertChangedModelRequestAggregates(database, changes, { modelRequestId, identity: nextIdentity });
     const internalChangedDomains = readInternalChangedDomains(database);
