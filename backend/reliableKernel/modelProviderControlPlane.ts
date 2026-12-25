@@ -28,7 +28,8 @@ import {
 } from './attachmentCatalog';
 import {
   AttachmentCatalogProjection,
-  type AttachmentCatalogProjectionSegment
+  type AttachmentCatalogProjectionSegment,
+  type PreparedAttachmentCatalogProjection
 } from './attachmentCatalogProjection';
 import {
   ConversationAttachmentHandleRegistry,
@@ -96,6 +97,7 @@ import {
 } from './frozenAuthority';
 import {
   applyRequestCompressionSettings,
+  readRequestSettings,
   readRequestTurnAuthority,
   type CompressionSettingsAuthority
 } from './requestCompressionSettings';
@@ -351,6 +353,16 @@ export interface PreparedOrdinaryRequestContext {
     segments: ContextSegmentMetadata[];
     context: FullProviderRequest['context'];
     providerRequest?: PreparedProviderRequest;
+    preparedAttachments?: {
+      conversationId: string;
+      segmentCount: number;
+      projection: PreparedAttachmentCatalogProjection;
+      handles: ConversationAttachmentHandleProjection;
+    };
+    previewAddenda?: {
+      key: string;
+      value: Pick<FullProviderRequest, 'requestAddenda'>;
+    };
   };
 }
 
@@ -729,6 +741,14 @@ export class ModelProviderControlPlane {
     });
   }
 
+  public prepareAttachmentCatalogProjection(
+    conversationId: string,
+    segments: readonly AttachmentCatalogProjectionSegment[],
+    additionalMessageRevisionIds: readonly string[] = []
+  ): Promise<PreparedAttachmentCatalogProjection> {
+    return this.attachmentCatalog.prepare(conversationId, segments, additionalMessageRevisionIds);
+  }
+
   public projectAttachmentCatalogState(
     conversationId: string,
     segments: readonly AttachmentCatalogProjectionSegment[],
@@ -770,8 +790,16 @@ export class ModelProviderControlPlane {
     ]);
     const last = rows(lastRead.snapshot[0])[0];
     if (last && last.terminal_state !== 'cancelled') {
-      const recipeRow = await this.requireDomain('ContentObject', requireId(last.recipe_object_id, 'ModelRequest.recipe_object_id'));
-      const recipe = parsePlainJson(await this.contentStore.read(asContentObjectMetadata(recipeRow)), 'ModelRequest recipe');
+      const lastId = requireId(last.id, 'ModelRequest.id');
+      const lastRecipeObjectId = requireId(last.recipe_object_id, 'ModelRequest.recipe_object_id');
+      const retained = this.activePreparedRecipes.get(lastId)?.prepared;
+      let recipe: PlainJsonValue;
+      if (retained?.recipeObjectId === lastRecipeObjectId) {
+        recipe = retained.recipe;
+      } else {
+        const recipeRow = await this.requireDomain('ContentObject', lastRecipeObjectId);
+        recipe = parsePlainJson(await this.contentStore.read(asContentObjectMetadata(recipeRow)), 'ModelRequest recipe');
+      }
       // 普通请求尚未建立时的恢复，必须继续使用先行压缩已经固定的设置。
       if (isCompressionRecipe(recipe)) {
         return optionalId(last.settings_snapshot_object_id, 'ModelRequest.settings_snapshot_object_id') ?? undefined;
@@ -985,14 +1013,13 @@ export class ModelProviderControlPlane {
     })])).snapshot[0]);
     if (projections.length !== 1) throw new Error(`ModelRequest ${modelRequestId} must own exactly one frozen Context projection.`);
     const projection = projections[0];
-    const frozen = await readFrozenTurnAuthority(
-      this.database,
-      this.contentStore,
-      requireId(request.authority_snapshot_id, 'ModelRequest.authority_snapshot_id'),
-      requireId(request.turn_id, 'ModelRequest.turn_id')
-    );
-    const settingsId = optionalId(request.settings_snapshot_object_id, 'ModelRequest.settings_snapshot_object_id');
-    const settingsContent = settingsId ? await this.requireDomain('ContentObject', settingsId) : null;
+    const turnId = requireId(request.turn_id, 'ModelRequest.turn_id');
+    const authoritySnapshotId = requireId(request.authority_snapshot_id, 'ModelRequest.authority_snapshot_id');
+    const settingsId = optionalId(request.settings_snapshot_object_id, 'ModelRequest.settings_snapshot_object_id') ?? undefined;
+    const [frozen, settingsSnapshot] = await Promise.all([
+      readRequestTurnAuthority(this.database, this.contentStore, authoritySnapshotId, turnId, settingsId),
+      settingsId ? readRequestSettings(this.database, this.contentStore, settingsId) : undefined
+    ]);
     const rootId = requireId(projection.root_id, 'ModelContextProjection.root_id');
     const reusable = this.ordinaryRequestContext(rootId, preparedContext);
     if (reusable && isCompressionRecipe(loadedRecipe.recipe)) {
@@ -1009,10 +1036,7 @@ export class ModelProviderControlPlane {
       });
     }
     const recipe = loadedRecipe.recipe;
-    const settingsSnapshot = settingsContent
-      ? parsePlainJson(await this.contentStore.read(asContentObjectMetadata(settingsContent)), 'ModelRequest settings snapshot')
-      : undefined;
-    const frozenAuthority = applyRequestCompressionSettings(frozen.document, settingsSnapshot);
+    const frozenAuthority = frozen.document;
     const contextConversationId = requireId(
       materialized.root.conversation_id,
       'ContextSequenceRoot.conversation_id'
@@ -1044,10 +1068,15 @@ export class ModelProviderControlPlane {
     }
     const providerSegments = compressionRequestSegments(recipe, compressionSourceRootId, materialized.segments);
     const requestCreatedAt = domainTimestampMs(request.created_at);
-    const requestAddenda = withTurnReminderHistory(
-      await this.materializeRequestAddenda(recipe, requireId(request.turn_id, 'ModelRequest.turn_id')),
-      await this.materializeTurnReminderHistory(frozenAuthority, recipe, providerSegments)
-    );
+    const addendaKey = reusable && providerSegments === materialized.segments
+      ? requestAddendaReuseKey(turnId, authoritySnapshotId, settingsId, recipe)
+      : undefined;
+    const requestAddenda = addendaKey !== undefined && reusable?.previewAddenda?.key === addendaKey
+      ? reusable.previewAddenda.value
+      : withTurnReminderHistory(
+          await this.materializeRequestAddenda(recipe, turnId),
+          await this.materializeTurnReminderHistory(frozenAuthority, recipe, providerSegments)
+        );
     const attachmentCatalogState = normalizeAttachmentCatalogState(
       isRecord(recipe) ? recipe.attachmentCatalogState : undefined,
       'ModelRequest recipe.attachmentCatalogState'
@@ -1173,8 +1202,11 @@ export class ModelProviderControlPlane {
   public preparedContextForEstimation(prepared?: PreparedOrdinaryRequestContext) {
     if (!prepared?.value) return undefined;
     const value = this.ordinaryRequestContext(String(prepared.value.root.id), prepared)!;
-    return { root: value.root, segments: value.segments.map((segment, index) =>
-      ({ ...segment, content: value.context[index]!.content })) };
+    return {
+      root: value.root,
+      segments: value.segments.map((segment, index) => ({ ...segment, content: value.context[index]!.content })),
+      ...(value.preparedAttachments ? { preparedAttachments: value.preparedAttachments } : {})
+    };
   }
 
   private ordinaryRequestContext(rootId: string, prepared?: PreparedOrdinaryRequestContext) {
@@ -1195,9 +1227,10 @@ export class ModelProviderControlPlane {
     const idempotencyKey = requireText(command.idempotencyKey, 'idempotencyKey');
     const recipe = normalizeModelRequestRecipe(command.recipe, 'ModelRequest preview recipe');
     if (isCompressionRecipe(recipe)) throw new TypeError('Ordinary request preview cannot use a compression recipe.');
+    const reusable = this.ordinaryRequestContext(contextRootId, preparedContext);
     const [frozen, materialized] = await Promise.all([
       readRequestTurnAuthority(this.database, this.contentStore, authoritySnapshotId, turnId, command.settingsSnapshotContentObjectId),
-      this.ordinaryRequestContext(contextRootId, preparedContext) ?? this.context.materialize(contextRootId)
+      reusable ?? this.context.materialize(contextRootId)
     ]);
     if (requireId(materialized.root.conversation_id, 'ContextSequenceRoot.conversation_id') !== frozen.conversationId) {
       throw new Error('Preview Context projection belongs to another Conversation.');
@@ -1207,11 +1240,17 @@ export class ModelProviderControlPlane {
       await this.materializeRequestAddenda(recipe, turnId),
       await this.materializeTurnReminderHistory(frozen.document, recipe, materialized.segments)
     );
+    if (reusable) {
+      reusable.previewAddenda = {
+        key: requestAddendaReuseKey(turnId, authoritySnapshotId, command.settingsSnapshotContentObjectId, recipe),
+        value: requestAddenda
+      };
+    }
     const attachmentCatalogState = normalizeAttachmentCatalogState(
       isRecord(recipe) ? recipe.attachmentCatalogState : undefined,
       'ModelRequest preview recipe.attachmentCatalogState'
     );
-    const providerContext = this.ordinaryRequestContext(contextRootId, preparedContext)?.context
+    const providerContext = reusable?.context
       ?? providerContextSegments(materialized.segments as readonly MaterializedContextSegment[]);
     assertAttachmentProjectionCoverage(attachmentCatalogState.catalog, [
       ...providerContext,
@@ -2357,14 +2396,17 @@ export class ModelProviderControlPlane {
       ...(event.usage !== undefined ? { usage: event.usage } : {}),
       ...(event.timing !== undefined ? { timing: event.timing } : {})
     });
+    const needsActiveCheckpointCap = checkpointKind === 'output_delta' || checkpointKind === 'output_item_done';
     const preflight = await this.database.snapshot([
       DOMAIN_REPOSITORIES.domain('ModelRequest').get(modelRequestId),
       DOMAIN_REPOSITORIES.domain('ModelStreamFence').list({ where: { model_request_id: modelRequestId }, limit: 1 }),
       DOMAIN_REPOSITORIES.domain('ModelStreamCheckpoint').get(checkpointId),
-      DOMAIN_REPOSITORIES.domain('ModelStreamCheckpoint').list({
-        where: { model_request_id: modelRequestId },
-        limit: MODEL_STREAM_ACTIVE_CHECKPOINT_LIMIT + 1
-      })
+      ...(needsActiveCheckpointCap
+        ? [DOMAIN_REPOSITORIES.domain('ModelStreamCheckpoint').list({
+            where: { model_request_id: modelRequestId },
+            limit: MODEL_STREAM_ACTIVE_CHECKPOINT_LIMIT + 1
+          })]
+        : [])
     ]);
     const request = requireRow(preflight.snapshot[0], `ModelRequest ${modelRequestId}`);
     const stats = parseStreamStats(request.stream_stats_json);
@@ -2399,31 +2441,33 @@ export class ModelProviderControlPlane {
         ignoredReason: 'old-socket-generation'
       });
     }
-    // Native control/admission facts are essential durable rows outside the droppable display cap.
-    const activeCheckpoints = rows(preflight.snapshot[3])
-      .filter((row) => row.checkpoint_kind !== 'native_control' && row.checkpoint_kind !== 'native_tool_call');
-    if (
-      checkpointKind === 'output_delta'
-      && activeCheckpoints.filter((row) => row.checkpoint_kind === 'output_delta').length
-        >= MODEL_STREAM_OUTPUT_DELTA_CHECKPOINT_LIMIT
-    ) {
-      return finish({
-        accepted: true,
-        checkpointed: false,
-        terminal: false,
-        ignoredReason: 'checkpoint-capacity'
-      });
-    }
-    if (
-      checkpointKind === 'output_item_done'
-      && activeCheckpoints.length >= MODEL_STREAM_ACTIVE_CHECKPOINT_LIMIT
-    ) {
-      return finish({
-        accepted: true,
-        checkpointed: false,
-        terminal: false,
-        ignoredReason: 'checkpoint-capacity'
-      });
+    if (needsActiveCheckpointCap) {
+      // Native control/admission facts are essential durable rows outside the droppable display cap.
+      const activeCheckpoints = rows(preflight.snapshot[3])
+        .filter((row) => row.checkpoint_kind !== 'native_control' && row.checkpoint_kind !== 'native_tool_call');
+      if (
+        checkpointKind === 'output_delta'
+        && activeCheckpoints.filter((row) => row.checkpoint_kind === 'output_delta').length
+          >= MODEL_STREAM_OUTPUT_DELTA_CHECKPOINT_LIMIT
+      ) {
+        return finish({
+          accepted: true,
+          checkpointed: false,
+          terminal: false,
+          ignoredReason: 'checkpoint-capacity'
+        });
+      }
+      if (
+        checkpointKind === 'output_item_done'
+        && activeCheckpoints.length >= MODEL_STREAM_ACTIVE_CHECKPOINT_LIMIT
+      ) {
+        return finish({
+          accepted: true,
+          checkpointed: false,
+          terminal: false,
+          ignoredReason: 'checkpoint-capacity'
+        });
+      }
     }
     options.beforeSubmit?.();
     const content = await this.contentStore.prepare(this.database, checkpointBytes(), contentType);
@@ -3836,6 +3880,30 @@ function withTurnReminderHistory(
 ): Pick<FullProviderRequest, 'requestAddenda'> {
   if (!history) return addenda;
   return { requestAddenda: { ...addenda.requestAddenda, turnReminderHistory: history } };
+}
+
+function requestAddendaReuseKey(
+  turnId: string,
+  authoritySnapshotId: string,
+  settingsSnapshotContentObjectId: string | undefined,
+  recipe: PlainJsonValue
+): string {
+  const record = isRecord(recipe) ? recipe : undefined;
+  return JSON.stringify([
+    turnId,
+    authoritySnapshotId,
+    settingsSnapshotContentObjectId ?? null,
+    record?.kind ?? null,
+    record?.currentTurnInput ?? null,
+    record?.currentTurnInputs ?? null,
+    record?.turnTaskCard ?? null,
+    record?.turnTaskCardReminderEnabled ?? null,
+    record?.runtimeStatusCard ?? null,
+    record?.openTaskCompletionCheck ?? null,
+    record?.turnReminderDelivery ?? null,
+    record?.compressionMethodKind ?? null,
+    record?.sourceReplay ?? null
+  ]);
 }
 
 function dispatchResult(

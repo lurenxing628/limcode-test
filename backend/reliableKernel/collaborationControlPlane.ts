@@ -1030,8 +1030,18 @@ export class CollaborationControlPlane {
    */
   public async reconcile(): Promise<void> {
     const requests = await this.rows('CollaborationRequest', { state: 'pending' });
-    for (const request of requests) {
-      const target = await this.one('CollaborationMessageTargetLink', { message_id: request.message_id });
+    if (requests.length === 0) return;
+    const targetSnap = await this.database.snapshot(requests.map((request) =>
+      DOMAIN_REPOSITORIES.domain('CollaborationMessageTargetLink').list({
+        where: { message_id: request.message_id },
+        limit: 2
+      })
+    ));
+    for (let index = 0; index < requests.length; index += 1) {
+      const request = requests[index]!;
+      const targetRows = Array.isArray(targetSnap.snapshot[index]) ? targetSnap.snapshot[index] as DomainRow[] : [];
+      if (targetRows.length !== 1) throw new Error('Expected exactly one CollaborationMessageTargetLink row.');
+      const target = targetRows[0]!;
       const deliveries = await this.rows('RuntimeDelivery', { inbox_item_id: target.inbox_item_id });
       const delivery = deliveries.find((row) => row.state === 'consumed');
       if (!delivery) {

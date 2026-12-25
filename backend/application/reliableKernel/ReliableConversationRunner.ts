@@ -245,6 +245,9 @@ export class ReliableConversationRunner {
   private externalWakePollInFlight = false;
   private externalWakeTask: Promise<void> | undefined;
   private localWakeRequested = false;
+  private localCancellationCheckNeeded = false;
+  private cancellationCheckExternalDataVersion: string | undefined;
+  private readonly uncheckedCancellationTurns = new Set<string>();
   private readonly unsubscribeCommit: () => void;
   private readonly rebuildPreviews = new CompressionRebuildPreviewCache();
   private disposed = false;
@@ -257,6 +260,21 @@ export class ReliableConversationRunner {
     private readonly diagnostics?: ReliableDiagnosticObserver
   ) {
     this.unsubscribeCommit = application.database.onCommit((commit) => {
+      const hasPendingTurnInput = commit.changes.some((change) => change.domain === 'PendingTurnInput');
+      if (hasPendingTurnInput) {
+        this.localCancellationCheckNeeded = true;
+        if (this.active.size > 0 && !this.disposed) {
+          void this.cancelDurablyInterruptedLocalTurns().catch((error) => {
+            if (this.disposed) return;
+            const first = this.active.values().next().value as DriveSlot | undefined;
+            this.onError(error, {
+              operation: 'watch-external',
+              conversationId: first?.conversationId ?? 'unknown',
+              ...(first ? { turnId: first.turnId } : {})
+            });
+          });
+        }
+      }
       if (!commit.internalChangedDomains?.includes('ConversationContextHandleState')
         && !commit.changes.some((change) => LOCAL_TURN_WAKE_DOMAINS.has(change.domain))) return;
       this.localWakeRequested = true;
@@ -1744,6 +1762,7 @@ export class ReliableConversationRunner {
       .finally(() => this.finishDriveSlot(slot));
     slot.task = task;
     this.active.set(turnId, slot);
+    this.uncheckedCancellationTurns.add(turnId);
     this.ensureExternalWakePolling();
     return slot;
   }
@@ -2202,6 +2221,7 @@ export class ReliableConversationRunner {
   private finishDriveSlot(slot: DriveSlot): void {
     if (this.active.get(slot.turnId) !== slot) return;
     this.active.delete(slot.turnId);
+    this.uncheckedCancellationTurns.delete(slot.turnId);
     this.interruptCancellationSignaled.delete(slot.turnId);
     if (!this.disposed && slot.requestedGeneration > slot.completedGeneration) {
       this.scheduleDrive(slot.conversationId, slot.turnId);
@@ -2254,7 +2274,26 @@ export class ReliableConversationRunner {
     let consumedLocalWake = false;
     try {
       const ownership = new Map<string, ConversationRuntimeEligibleClaimResult>();
-      await this.cancelDurablyInterruptedLocalTurns();
+      const externalVersion = (this.active.size > 0 || this.waitingOwned.size > 0)
+        ? await this.application.database.externalDataVersion()
+        : undefined;
+      if (this.disposed) return;
+      if (this.active.size > 0) {
+        const shouldCheckCancellations = this.localCancellationCheckNeeded
+          || this.uncheckedCancellationTurns.size > 0
+          || externalVersion !== this.cancellationCheckExternalDataVersion;
+        if (shouldCheckCancellations) {
+          this.localCancellationCheckNeeded = false;
+          this.uncheckedCancellationTurns.clear();
+          try {
+            await this.cancelDurablyInterruptedLocalTurns();
+            this.cancellationCheckExternalDataVersion = externalVersion;
+          } catch (error) {
+            this.localCancellationCheckNeeded = true;
+            throw error;
+          }
+        }
+      }
       for (const [turnId, conversationId] of [...this.pendingLeaseHandBacks]) {
         // A hand-back another window's hold deferred: retried while this Host still holds the lease
         // (checked before any claim) and does not serve the Conversation.
@@ -2268,7 +2307,7 @@ export class ReliableConversationRunner {
         const localWake = this.localWakeRequested;
         consumedLocalWake = localWake;
         this.localWakeRequested = false;
-        const version = await this.application.database.externalDataVersion();
+        const version = externalVersion ?? await this.application.database.externalDataVersion();
         if (this.disposed) return;
         for (const waiting of [...this.waitingOwned.values()]) {
           if (this.disposed) return;

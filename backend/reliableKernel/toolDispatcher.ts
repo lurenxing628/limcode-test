@@ -481,6 +481,8 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
   private readonly admissionSignals = new Map<string, AbortSignal>();
   private readonly activeDispatches = new Set<Promise<unknown>>();
   private readonly authorityCache = new Map<string, Promise<{ snapshotId: string; document: PlainJsonValue }>>();
+  private readonly turnDepthCache = new Map<string, Promise<number>>();
+  private readonly turnTopLevelCache = new Map<string, Promise<boolean>>();
   private readonly pendingPreparedProviderBatches = new Map<string, PreparedProviderToolBatch>();
   private readonly checkedProviderBatchAdmissions = new WeakMap<object, CheckedProviderToolBatch>();
   private readonly toolSettlementListeners = new Map<string, Set<(event: { toolCallId: string }) => void>>();
@@ -506,6 +508,8 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     this.toolSettlementListeners.clear();
     this.activeHostExecutions.clear();
     this.authorityCache.clear();
+    this.turnDepthCache.clear();
+    this.turnTopLevelCache.clear();
     this.lastCommandError.clear();
     this.pendingPreparedProviderBatches.clear();
     await this.dependencies.host.dispose?.();
@@ -2190,14 +2194,14 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
       && definitionAllowedByAuthority(toolPolicy, definition)
     );
     const allowChildSpawn = !runAgentDefinition || runAgentToolAvailableAtDepth(
-      await childAgentDepthForTurn(this.dependencies.database, turnId),
+      await this.readTurnDepth(turnId),
       toolPolicy.toolConfigs[RUN_AGENT_TOOL_NAME]?.config
     );
     // A child task collaborates within its own team; the frozen switch exposes cross-conversation
     // tools only to top-level conversations. Neither fact is inferred from a cached Turn id.
     const topLevel = definitions.some((definition) => isCrossConversationTool(definition.declaration.name))
       && crossConversationSwitchOn(toolPolicy.toolConfigs)
-      && await this.topLevelTurn(turnId);
+      && await this.readTopLevelTurn(turnId);
     const inputs = definitions.filter((definition) =>
       definitionAllowedByAuthority(toolPolicy, definition)
       && (workEnvironmentPolicy.enabled || !WORK_ENVIRONMENT_TOOLS.has(definition.declaration.name))
@@ -2213,6 +2217,42 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     await this.augmentWorkEnvironmentInputs(inputs, authority, workEnvironmentPolicy.enabled);
     await this.augmentRunAgentInput(inputs, authority);
     return inputs;
+  }
+
+  private async readTurnDepth(turnId: string): Promise<number> {
+    let cached = this.turnDepthCache.get(turnId);
+    if (!cached) {
+      cached = childAgentDepthForTurn(this.dependencies.database, turnId);
+      this.turnDepthCache.set(turnId, cached);
+      if (this.turnDepthCache.size > 64) {
+        const oldest = this.turnDepthCache.keys().next().value as string | undefined;
+        if (oldest && oldest !== turnId) this.turnDepthCache.delete(oldest);
+      }
+    }
+    try {
+      return await cached;
+    } catch (error) {
+      if (this.turnDepthCache.get(turnId) === cached) this.turnDepthCache.delete(turnId);
+      throw error;
+    }
+  }
+
+  private async readTopLevelTurn(turnId: string): Promise<boolean> {
+    let cached = this.turnTopLevelCache.get(turnId);
+    if (!cached) {
+      cached = this.topLevelTurn(turnId);
+      this.turnTopLevelCache.set(turnId, cached);
+      if (this.turnTopLevelCache.size > 64) {
+        const oldest = this.turnTopLevelCache.keys().next().value as string | undefined;
+        if (oldest && oldest !== turnId) this.turnTopLevelCache.delete(oldest);
+      }
+    }
+    try {
+      return await cached;
+    } catch (error) {
+      if (this.turnTopLevelCache.get(turnId) === cached) this.turnTopLevelCache.delete(turnId);
+      throw error;
+    }
   }
 
   /** Whether the Turn runs in a top-level conversation rather than a child team. */

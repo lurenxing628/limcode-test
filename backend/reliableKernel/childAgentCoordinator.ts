@@ -255,6 +255,9 @@ export class ReliableChildAgentCoordinator {
   private conversationRecovery: ((conversationId: string) => Promise<void>) | undefined;
   private recoveryPollInFlight = false;
   private recoveryPollTask: Promise<void> | undefined;
+  private localCancellationCheckNeeded = false;
+  private cancellationCheckExternalDataVersion: string | undefined;
+  private readonly uncheckedCancellationTurns = new Set<string>();
   /** Frozen parent Turns never change, so each one's child thinking choice is read once per Host. */
   private readonly parentTurnThinking = new Map<string, Promise<SessionThinkingOverride | undefined>>();
   /** Child Conversations whose model record recovery already wrote or found; later passes skip them. */
@@ -262,6 +265,7 @@ export class ReliableChildAgentCoordinator {
   /** Recovery failures already logged, so a failure that repeats on every pass is logged once. */
   private readonly reportedRecoveryFailures = new Set<string>();
   private readonly unregisterFinalOutput: () => void;
+  private unsubscribeCommit: (() => void) | undefined;
 
   public constructor(private readonly dependencies: ReliableChildAgentCoordinatorDependencies) {
     this.now = dependencies.now ?? (() => new Date().toISOString());
@@ -270,6 +274,29 @@ export class ReliableChildAgentCoordinator {
     this.unregisterFinalOutput = dependencies.agentLoop?.registerFinalOutputObserver({
       beforeTurnCompleted: (input) => this.submitTurnFinalAnswer(input)
     }) ?? (() => undefined);
+  }
+
+  private ensureCancellationCommitSubscription(): void {
+    if (this.unsubscribeCommit || this.disposing || this.handoff) return;
+    if (typeof this.dependencies.database.onCommit !== 'function') return;
+    this.unsubscribeCommit = this.dependencies.database.onCommit((commit) => {
+      if (!commit.changes.some((change) => change.domain === 'PendingTurnInput')) return;
+      this.localCancellationCheckNeeded = true;
+      if (this.activeTurns.size > 0 && !this.disposing && !this.handoff) {
+        for (const turnId of this.activeTurns.keys()) {
+          void this.signalDurableChildCancellation(turnId).catch((error) => {
+            if (!this.disposing && !this.handoff) this.reportError(error, 'wake-poll');
+          });
+        }
+      }
+    });
+  }
+
+  private releaseCancellationCommitSubscription(): void {
+    if (!this.unsubscribeCommit) return;
+    const unsubscribe = this.unsubscribeCommit;
+    this.unsubscribeCommit = undefined;
+    unsubscribe();
   }
 
   /** Product-scoped recovery settles expired child waits under the Conversation's ownership. */
@@ -1184,6 +1211,7 @@ export class ReliableChildAgentCoordinator {
         await this.waitForRecoveryIdle();
         await this.waitForIdle();
       } finally {
+        this.releaseCancellationCommitSubscription();
         this.unregisterFinalOutput();
       }
     })();
@@ -1264,29 +1292,52 @@ export class ReliableChildAgentCoordinator {
     for (const intent of [...pendingSpawnIntents, ...dispatchedSpawnIntents]) {
       spawnIntentById.set(requireId(intent.id, 'EffectIntent.id'), intent);
     }
-    for (const attempt of [...pendingAttempts, ...dispatchedAttempts]) {
-      signal?.throwIfAborted();
-      const attemptId = requireId(attempt.id, 'Attempt.id');
-      const intents = await this.list('EffectIntent', { attempt_id: attemptId }, 2);
-      if (intents.length > 1) throw new Error(`Attempt ${attemptId} has multiple EffectIntents.`);
-      const intent = intents[0];
-      if (
-        intent?.effect_kind === 'subagent_spawn'
-        && ['pending', 'dispatched', 'receipt_written'].includes(String(intent.dispatch_state))
-      ) {
-        spawnIntentById.set(requireId(intent.id, 'EffectIntent.id'), intent);
+    const activeAttempts = [...pendingAttempts, ...dispatchedAttempts];
+    if (activeAttempts.length > 0) {
+      const intentSnap = await this.dependencies.database.snapshot(activeAttempts.map((attempt) =>
+        DOMAIN_REPOSITORIES.domain('EffectIntent').list({
+          where: { attempt_id: requireId(attempt.id, 'Attempt.id') },
+          limit: 2
+        })
+      ));
+      for (let index = 0; index < activeAttempts.length; index += 1) {
+        signal?.throwIfAborted();
+        const attemptId = requireId(activeAttempts[index]!.id, 'Attempt.id');
+        const value = intentSnap.snapshot[index];
+        const intents = Array.isArray(value) ? value as DomainRow[] : [];
+        if (intents.length > 1) throw new Error(`Attempt ${attemptId} has multiple EffectIntents.`);
+        const intent = intents[0];
+        if (
+          intent?.effect_kind === 'subagent_spawn'
+          && ['pending', 'dispatched', 'receipt_written'].includes(String(intent.dispatch_state))
+        ) {
+          spawnIntentById.set(requireId(intent.id, 'EffectIntent.id'), intent);
+        }
       }
     }
     // Cancelling a not-yet-dispatched spawn atomically closes the Effect/Attempt before the
     // ChildExecution is terminalized. Recover only that crash gap by walking current active links
     // whose child is still `starting`; do not scan historical cancelled intents.
+    const activeLinkChildById = new Map<string, DomainRow>();
+    if (scopedActiveLinks.length > 0) {
+      const uniqueActiveChildIds = [...new Set(scopedActiveLinks.map((link) =>
+        requireId(link.child_execution_id, 'ChildExecutionActiveTurnLink.child_execution_id')
+      ))];
+      const childSnap = await this.dependencies.database.snapshot(uniqueActiveChildIds.map((id) =>
+        DOMAIN_REPOSITORIES.domain('ChildExecution').get(id)
+      ));
+      uniqueActiveChildIds.forEach((id, index) => {
+        const row = childSnap.snapshot[index];
+        if (row && !Array.isArray(row)) activeLinkChildById.set(id, row);
+      });
+    }
     for (const link of scopedActiveLinks) {
       signal?.throwIfAborted();
       const childExecutionId = requireId(
         link.child_execution_id,
         'ChildExecutionActiveTurnLink.child_execution_id'
       );
-      const child = await this.get('ChildExecution', childExecutionId);
+      const child = activeLinkChildById.get(childExecutionId);
       if (child?.status !== 'starting') continue;
       const operations = await this.list('Operation', {
         owner_kind: 'child_execution',
@@ -1353,15 +1404,24 @@ export class ReliableChildAgentCoordinator {
       link
     ]));
     const membershipById = new Map<string, DomainRow>();
-    for (const link of scopedActiveLinks) {
-      signal?.throwIfAborted();
-      const turnId = requireId(link.turn_id, 'ChildExecutionActiveTurnLink.turn_id');
-      const currentMemberships = await this.list('ChildExecutionTurnLink', { turn_id: turnId }, 2);
-      if (currentMemberships.length > 1) {
-        throw new Error(`Active child Turn ${turnId} has non-unique scheduler membership.`);
-      }
-      for (const membership of currentMemberships) {
-        membershipById.set(requireId(membership.id, 'ChildExecutionTurnLink.id'), membership);
+    if (scopedActiveLinks.length > 0) {
+      const turnIds = scopedActiveLinks.map((link) =>
+        requireId(link.turn_id, 'ChildExecutionActiveTurnLink.turn_id')
+      );
+      const linkSnap = await this.dependencies.database.snapshot(turnIds.map((turnId) =>
+        DOMAIN_REPOSITORIES.domain('ChildExecutionTurnLink').list({ where: { turn_id: turnId }, limit: 2 })
+      ));
+      for (let index = 0; index < turnIds.length; index += 1) {
+        signal?.throwIfAborted();
+        const turnId = turnIds[index]!;
+        const value = linkSnap.snapshot[index];
+        const currentMemberships = Array.isArray(value) ? value as DomainRow[] : [];
+        if (currentMemberships.length > 1) {
+          throw new Error(`Active child Turn ${turnId} has non-unique scheduler membership.`);
+        }
+        for (const membership of currentMemberships) {
+          membershipById.set(requireId(membership.id, 'ChildExecutionTurnLink.id'), membership);
+        }
       }
     }
     for (const child of interruptingChildren) {
@@ -1380,23 +1440,31 @@ export class ReliableChildAgentCoordinator {
       requireId(child.id, 'ChildExecution.id'),
       child
     ]));
-    const candidateChildIds = new Set(memberships.map((membership) =>
-      requireId(membership.child_execution_id, 'ChildExecutionTurnLink.child_execution_id')
-    ));
-    for (const childExecutionId of [...candidateChildIds].sort()) {
-      signal?.throwIfAborted();
-      if (childById.has(childExecutionId)) continue;
-      const child = await this.get('ChildExecution', childExecutionId);
-      if (child) childById.set(childExecutionId, child);
+    if (report.spawnIntentsReconciled === 0) {
+      for (const [id, row] of activeLinkChildById) {
+        if (!childById.has(id)) childById.set(id, row);
+      }
     }
-    const turnById = new Map<string, DomainRow>();
-    const candidateTurnIds = new Set(memberships.map((membership) =>
+    const missingChildIds = [...new Set(memberships.map((membership) =>
+      requireId(membership.child_execution_id, 'ChildExecutionTurnLink.child_execution_id')
+    ))].filter((id) => !childById.has(id)).sort();
+    const candidateTurnIds = [...new Set(memberships.map((membership) =>
       requireId(membership.turn_id, 'ChildExecutionTurnLink.turn_id')
-    ));
-    for (const turnId of [...candidateTurnIds].sort()) {
-      signal?.throwIfAborted();
-      const turn = await this.get('Turn', turnId);
-      if (turn) turnById.set(turnId, turn);
+    ))].sort();
+    const turnById = new Map<string, DomainRow>();
+    if (missingChildIds.length > 0 || candidateTurnIds.length > 0) {
+      const entitySnap = await this.dependencies.database.snapshot([
+        ...missingChildIds.map((id) => DOMAIN_REPOSITORIES.domain('ChildExecution').get(id)),
+        ...candidateTurnIds.map((id) => DOMAIN_REPOSITORIES.domain('Turn').get(id))
+      ]);
+      missingChildIds.forEach((id, index) => {
+        const row = entitySnap.snapshot[index];
+        if (row && !Array.isArray(row)) childById.set(id, row);
+      });
+      candidateTurnIds.forEach((id, index) => {
+        const row = entitySnap.snapshot[missingChildIds.length + index];
+        if (row && !Array.isArray(row)) turnById.set(id, row);
+      });
     }
     for (const membership of memberships) {
       signal?.throwIfAborted();
@@ -1768,12 +1836,31 @@ export class ReliableChildAgentCoordinator {
     if (this.disposing || this.handoff || this.recoveryPollInFlight) return;
     this.recoveryPollInFlight = true;
     try {
-      for (const turnId of this.activeTurns.keys()) {
-        if (this.disposing || this.handoff) return;
-        await this.signalDurableChildCancellation(turnId);
+      const externalVersion = (this.activeTurns.size > 0 || this.waitingOwned.size > 0)
+        ? await this.dependencies.database.externalDataVersion()
+        : undefined;
+      if (this.disposing || this.handoff) return;
+      if (this.activeTurns.size > 0) {
+        const shouldCheckCancellations = this.localCancellationCheckNeeded
+          || this.uncheckedCancellationTurns.size > 0
+          || externalVersion !== this.cancellationCheckExternalDataVersion;
+        if (shouldCheckCancellations) {
+          this.localCancellationCheckNeeded = false;
+          this.uncheckedCancellationTurns.clear();
+          try {
+            for (const turnId of this.activeTurns.keys()) {
+              if (this.disposing || this.handoff) return;
+              await this.signalDurableChildCancellation(turnId);
+            }
+            this.cancellationCheckExternalDataVersion = externalVersion;
+          } catch (error) {
+            this.localCancellationCheckNeeded = true;
+            throw error;
+          }
+        }
       }
       if (this.waitingOwned.size > 0) {
-        const version = await this.dependencies.database.externalDataVersion();
+        const version = externalVersion ?? await this.dependencies.database.externalDataVersion();
         if (this.disposing || this.handoff) return;
         for (const [turnId, waiting] of [...this.waitingOwned]) {
           if (this.disposing || this.handoff) return;
@@ -2822,6 +2909,8 @@ export class ReliableChildAgentCoordinator {
     let handoff = false;
     let terminalStatus: ReliableChildDriveResult['terminalStatus'] | undefined;
     this.activeTurns.set(turnId, task);
+    this.uncheckedCancellationTurns.add(turnId);
+    this.ensureCancellationCommitSubscription();
     this.ensureRecoveryPolling();
     void task.then((result) => {
       terminalStatus = result.terminalStatus;
@@ -2840,6 +2929,8 @@ export class ReliableChildAgentCoordinator {
       this.reportError(error, 'drive-child-terminalization', turnId);
     }).finally(() => {
       if (this.activeTurns.get(turnId) === task) this.activeTurns.delete(turnId);
+      this.uncheckedCancellationTurns.delete(turnId);
+      if (this.activeTurns.size === 0) this.releaseCancellationCommitSubscription();
       this.cancellationSignaled.delete(turnId);
       const pendingWake = this.pendingDriveWakes.delete(turnId);
       const recover = handoff || this.recoveryAfterDrive.delete(turnId);

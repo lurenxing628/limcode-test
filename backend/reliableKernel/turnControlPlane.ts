@@ -869,7 +869,12 @@ export class TurnControlPlane {
           conversation_id: conversationId, state: TURN_INTENT_STATE_QUEUED, turn_id: null
         });
         if (queued.length === 0) return null;
-        const childIntentLinks = await listAllDomainRows(this.database, 'ChildExecutionIntentLink', { state: 'pending' });
+        const childIntentLinks = (await this.database.snapshot(queued.map((intent) =>
+          DOMAIN_REPOSITORIES.domain('ChildExecutionIntentLink').list({
+            where: { turn_intent_id: requireId(intent.id, 'TurnIntent.id'), state: 'pending' },
+            limit: 1
+          })
+        ))).snapshot.flatMap((value) => rows(value));
         const childIntentIds = new Set(childIntentLinks.map((link) => String(link.turn_intent_id)));
         const ranked: Array<{ intent: DomainRow; position: string; guidance: CurrentGuidanceIntent | null }> = [];
         const observedGuidance: CurrentGuidanceIntent[] = [];
@@ -1986,67 +1991,58 @@ export class TurnControlPlane {
         plan.messageContent,
         requireContentType(plan.messageContentType ?? 'text/plain')
       );
-    const messageContent = messageAttachmentAdmission === undefined
+    const messageContentId = messageAttachmentAdmission === undefined
       ? undefined
-      : await this.contentStore.prepare(
-        this.database,
+      : this.contentStore.identity(
         messageAttachmentAdmission.value,
         messageAttachmentAdmission.contentType
-      );
+      ).id;
     const messageContentEstimatedTokens = messageAttachmentAdmission === undefined
       ? undefined
       : estimateStoredMessageContentTokens(
         messageAttachmentAdmission.value,
         messageAttachmentAdmission.contentType
       );
-    const intentContent = plan.operation === 'input'
-      ? await this.contentStore.prepare(
-          this.database,
-          JSON.stringify(inputTurnIntentEnvelope({
-            messageContentObjectId: requirePrepared(messageContent, 'input message content').metadata.id,
-            position: initialGuidancePosition(now)
-          })),
-          TURN_INTENT_ENVELOPE_CONTENT_TYPE
-        )
+    const intentPayload = plan.operation === 'input'
+      ? JSON.stringify(inputTurnIntentEnvelope({
+          messageContentObjectId: requireId(messageContentId, 'input message content'),
+          position: initialGuidancePosition(now)
+        }))
       : plan.operation === 'runtime_continuation'
-        ? await this.contentStore.prepare(
-            this.database,
-            JSON.stringify(runtimeContinuationTurnIntentEnvelope({
-              sourceTurnId: plan.inheritSourceAuthority ? requireId(plan.sourceTurnId, 'sourceTurnId') : null
-            })),
-            TURN_INTENT_ENVELOPE_CONTENT_TYPE
-          )
-        : await this.contentStore.prepare(
-        this.database,
-        JSON.stringify({
-          kind: plan.operation,
-          sourceTurnId: plan.runtimeMaintenance && plan.sourceTurnId === undefined
-            ? null
-            : requireId(plan.sourceTurnId, 'sourceTurnId'),
-          ...(retryRewind?.lineage.sourceMessageId
-            ? { sourceMessageId: retryRewind.lineage.sourceMessageId }
-            : {}),
-          ...(retryRewind?.lineage.sourceMessageRevisionId
-            ? { sourceMessageRevisionId: retryRewind.lineage.sourceMessageRevisionId }
-            : {}),
-          ...(retryRewind?.lineage.sourceModelRequestId
-            ? { sourceModelRequestId: retryRewind.lineage.sourceModelRequestId }
-            : {}),
-          ...(messageContent ? { messageContentObjectId: messageContent.metadata.id } : {}),
-          ...(plan.runtimeMaintenance ? { runtimeMaintenance: plan.runtimeMaintenance } : {})
-        }),
-        TURN_INTENT_ENVELOPE_CONTENT_TYPE
-      );
-    const presetContent = await this.contentStore.prepare(
-      this.database,
-      compiled.executionPreset.content,
-      compiled.executionPreset.contentType
-    );
-    const authorityContent = await this.contentStore.prepare(
-      this.database,
-      compiled.authoritySnapshot.content,
-      compiled.authoritySnapshot.contentType
-    );
+        ? JSON.stringify(runtimeContinuationTurnIntentEnvelope({
+            sourceTurnId: plan.inheritSourceAuthority ? requireId(plan.sourceTurnId, 'sourceTurnId') : null
+          }))
+        : JSON.stringify({
+            kind: plan.operation,
+            sourceTurnId: plan.runtimeMaintenance && plan.sourceTurnId === undefined
+              ? null
+              : requireId(plan.sourceTurnId, 'sourceTurnId'),
+            ...(retryRewind?.lineage.sourceMessageId
+              ? { sourceMessageId: retryRewind.lineage.sourceMessageId }
+              : {}),
+            ...(retryRewind?.lineage.sourceMessageRevisionId
+              ? { sourceMessageRevisionId: retryRewind.lineage.sourceMessageRevisionId }
+              : {}),
+            ...(retryRewind?.lineage.sourceModelRequestId
+              ? { sourceModelRequestId: retryRewind.lineage.sourceModelRequestId }
+              : {}),
+            ...(messageContentId ? { messageContentObjectId: messageContentId } : {}),
+            ...(plan.runtimeMaintenance ? { runtimeMaintenance: plan.runtimeMaintenance } : {})
+          });
+    const batchInputs: Array<{ content: Uint8Array | string; contentType: string }> = [
+      ...(messageAttachmentAdmission === undefined
+        ? []
+        : [{ content: messageAttachmentAdmission.value, contentType: messageAttachmentAdmission.contentType }]),
+      { content: intentPayload, contentType: TURN_INTENT_ENVELOPE_CONTENT_TYPE },
+      { content: compiled.executionPreset.content, contentType: compiled.executionPreset.contentType },
+      { content: compiled.authoritySnapshot.content, contentType: compiled.authoritySnapshot.contentType }
+    ];
+    const preparedBatch = await this.contentStore.prepareBatch(this.database, batchInputs);
+    let batchIndex = 0;
+    const messageContent = messageAttachmentAdmission === undefined ? undefined : preparedBatch[batchIndex++]!;
+    const intentContent = preparedBatch[batchIndex++]!;
+    const presetContent = preparedBatch[batchIndex++]!;
+    const authorityContent = preparedBatch[batchIndex++]!;
 
     // A fresh ordinary input must not take an idle lease ahead of an already durable queue.
     const ordinaryInput = plan.operation === 'input' && !command.membership;

@@ -44,6 +44,7 @@ import {
 import { RootAuthority } from './rootAuthority';
 import { RuntimeDatabase } from './runtimeDatabase';
 import { RuntimeDiagnosticMetrics } from './runtimeDiagnosticMetrics';
+import { DOMAIN_REPOSITORIES } from './repositories';
 import { listAllDomainRows } from './repositoryPagination';
 import { ToolInteractionControlPlane } from './toolInteractions';
 import {
@@ -149,7 +150,13 @@ export class ReliableKernelApplication {
   private handoffPromise: Promise<void> | undefined;
   private convergenceTimer: NodeJS.Timeout | undefined;
   private convergenceTask: Promise<void> | undefined;
-  private convergenceRequested = false;
+  private convergenceDirty = {
+    fileMutations: false,
+    receipts: false,
+    toolFinalization: false,
+    taskWaits: false,
+    collaboration: false
+  };
   private convergenceClosed = false;
   private convergenceRetryDelayMs = 0;
   /** While held (see ReliableKernelApplicationDependencies.holdRuntimeConvergence) a request only waits for the release. */
@@ -332,7 +339,24 @@ export class ReliableKernelApplication {
       {
         ...options,
         reconcileCommittedToolCall: async (toolCallId) => {
-          await this.phaseDRecovery.reconcileCommittedFacts();
+          const callSnap = await this.database.snapshot([
+            DOMAIN_REPOSITORIES.domain('ToolCall').get(toolCallId)
+          ]);
+          const call = callSnap.snapshot[0];
+          let conversationId: string | undefined;
+          if (call && !Array.isArray(call) && typeof call.turn_id === 'string') {
+            const turnSnap = await this.database.snapshot([
+              DOMAIN_REPOSITORIES.domain('Turn').get(call.turn_id)
+            ]);
+            const turn = turnSnap.snapshot[0];
+            if (turn && !Array.isArray(turn) && typeof turn.conversation_id === 'string') {
+              conversationId = turn.conversation_id;
+            }
+          }
+          await this.phaseDRecovery.reconcileCommittedFacts(
+            undefined,
+            conversationId ? { conversationId } : {}
+          );
           return this.runtime.effects.readTerminalResult(toolCallId, false);
         }
       }
@@ -346,23 +370,64 @@ export class ReliableKernelApplication {
       void this.processDeliveries.dispose().catch(error => console.error('[LimCode] Runtime delivery shutdown failed.', error));
     });
     this.unsubscribeConvergence = database.onCommit((commit) => {
-      if (!commit.changes.some((change) => {
-        if (change.domain === 'Operation') {
-          return change.kind !== 'upsert' || change.record?.owner_kind !== 'model_request';
+      let dirty = false;
+      for (const change of commit.changes) {
+        switch (change.domain) {
+          case 'EffectIntent':
+            if (change.kind !== 'upsert' || change.record?.effect_kind === 'file_mutation') {
+              this.convergenceDirty.fileMutations = true;
+              dirty = true;
+            }
+            if (change.kind !== 'upsert' || change.record?.dispatch_state === 'receipt_written') {
+              this.convergenceDirty.receipts = true;
+              this.convergenceDirty.toolFinalization = true;
+              dirty = true;
+            }
+            break;
+          case 'FileChangeDecision':
+            this.convergenceDirty.fileMutations = true;
+            this.convergenceDirty.receipts = true;
+            this.convergenceDirty.toolFinalization = true;
+            dirty = true;
+            break;
+          case 'EffectReceipt':
+            this.convergenceDirty.receipts = true;
+            this.convergenceDirty.toolFinalization = true;
+            dirty = true;
+            break;
+          case 'Operation':
+            if (change.kind !== 'upsert' || change.record?.owner_kind !== 'model_request') {
+              this.convergenceDirty.receipts = true;
+              this.convergenceDirty.toolFinalization = true;
+              this.convergenceDirty.taskWaits = true;
+              dirty = true;
+            }
+            break;
+          case 'ToolResultArtifact':
+            this.convergenceDirty.toolFinalization = true;
+            dirty = true;
+            break;
+          case 'InteractionResponse':
+            this.convergenceDirty.toolFinalization = true;
+            this.convergenceDirty.taskWaits = true;
+            dirty = true;
+            break;
+          case 'TurnTermination':
+            this.convergenceDirty.toolFinalization = true;
+            this.convergenceDirty.taskWaits = true;
+            this.convergenceDirty.collaboration = true;
+            dirty = true;
+            break;
+          case 'CollaborationMessage':
+          case 'CollaborationRequest':
+          case 'RuntimeDelivery':
+          case 'RuntimeDeliveryInputLink':
+            this.convergenceDirty.collaboration = true;
+            dirty = true;
+            break;
         }
-        return [
-          'EffectIntent',
-          'EffectReceipt',
-          'ToolResultArtifact',
-          'InteractionResponse',
-          'FileChangeDecision',
-          'CollaborationMessage',
-          'CollaborationRequest',
-          'RuntimeDelivery',
-          'RuntimeDeliveryInputLink',
-          'TurnTermination'
-        ].includes(change.domain);
-      })) return;
+      }
+      if (!dirty) return;
       this.scheduleRuntimeConvergence();
     });
     this.webviewFeed = new ReliableKernelWebviewFeedBridge(
@@ -454,6 +519,7 @@ export class ReliableKernelApplication {
     await this.phaseDRecovery.runAll(signal, conversationId);
     await this.runtime.recovery.runAll(signal, conversationId);
     signal?.throwIfAborted();
+    this.markAllConvergenceDirty();
     this.scheduleRuntimeConvergence();
   }
 
@@ -464,12 +530,13 @@ export class ReliableKernelApplication {
   public releaseRuntimeConvergence(): void {
     if (!this.convergenceHeld) return;
     this.convergenceHeld = false;
-    if (this.convergenceRequested) this.scheduleRuntimeConvergence();
+    if (this.hasDirtyConvergence()) this.scheduleRuntimeConvergence();
   }
 
   /** External SQLite commits do not arrive through this host's onCommit listener. */
   public async refreshExternalRuntimeWork(): Promise<void> {
     if (this.convergenceClosed) return;
+    this.markAllConvergenceDirty();
     this.scheduleRuntimeConvergence();
     await this.database.conversationOwners.sweepIdle();
   }
@@ -515,9 +582,22 @@ export class ReliableKernelApplication {
     this.convergenceTimer = undefined;
   }
 
+  private hasDirtyConvergence(): boolean {
+    const dirty = this.convergenceDirty;
+    return dirty.fileMutations || dirty.receipts || dirty.toolFinalization || dirty.taskWaits || dirty.collaboration;
+  }
+
+  private markAllConvergenceDirty(): void {
+    this.convergenceDirty.fileMutations = true;
+    this.convergenceDirty.receipts = true;
+    this.convergenceDirty.toolFinalization = true;
+    this.convergenceDirty.taskWaits = true;
+    this.convergenceDirty.collaboration = true;
+  }
+
   private scheduleRuntimeConvergence(): void {
     if (this.convergenceClosed) return;
-    this.convergenceRequested = true;
+    if (!this.hasDirtyConvergence()) return;
     if (this.convergenceHeld) return;
     if (this.convergenceTimer || this.convergenceTask) return;
     this.convergenceTimer = setTimeout(() => {
@@ -526,72 +606,90 @@ export class ReliableKernelApplication {
       this.convergenceTask = task;
       void task.finally(() => {
         if (this.convergenceTask === task) this.convergenceTask = undefined;
-        if (this.convergenceRequested) this.scheduleRuntimeConvergence();
+        if (this.hasDirtyConvergence()) this.scheduleRuntimeConvergence();
       }).catch(() => undefined);
     }, this.convergenceRetryDelayMs || 100);
     this.convergenceTimer.unref();
   }
 
   private async runRuntimeConvergence(): Promise<void> {
-    this.convergenceRequested = false;
+    const dirty = { ...this.convergenceDirty };
+    this.convergenceDirty = {
+      fileMutations: false,
+      receipts: false,
+      toolFinalization: false,
+      taskWaits: false,
+      collaboration: false
+    };
     let failed = 0;
     try {
-      const pendingFileMutations = await listAllDomainRows(this.database, 'EffectIntent', {
-        effect_kind: 'file_mutation',
-        dispatch_state: 'pending'
-      });
-      for (const intent of pendingFileMutations) {
-        try {
-          await this.convergeOwnedEffect(String(intent.id), () =>
-            this.fileMutations.dispatchRecordAndReconcile(String(intent.id))
-          );
-        } catch (error) {
-          failed += 1;
-          this.diagnosticObserver?.observe({
-            eventKind: 'recovery.scan.failed',
-            scopeKind: 'runtime',
-            correlationId: String(intent.id),
-            metadata: {
-              kind: 'runtime-file-mutation-convergence',
-              status: 'failed',
-              hostBootId: this.database.hostBootId,
-              errorName: safeErrorName(error)
-            }
-          });
+      if (dirty.fileMutations) {
+        const pendingFileMutations = await listAllDomainRows(this.database, 'EffectIntent', {
+          effect_kind: 'file_mutation',
+          dispatch_state: 'pending'
+        });
+        for (const intent of pendingFileMutations) {
+          try {
+            await this.convergeOwnedEffect(String(intent.id), () =>
+              this.fileMutations.dispatchRecordAndReconcile(String(intent.id))
+            );
+          } catch (error) {
+            failed += 1;
+            this.diagnosticObserver?.observe({
+              eventKind: 'recovery.scan.failed',
+              scopeKind: 'runtime',
+              correlationId: String(intent.id),
+              metadata: {
+                kind: 'runtime-file-mutation-convergence',
+                status: 'failed',
+                hostBootId: this.database.hostBootId,
+                errorName: safeErrorName(error)
+              }
+            });
+          }
+        }
+        const dispatchedFileMutations = await listAllDomainRows(this.database, 'EffectIntent', {
+          effect_kind: 'file_mutation',
+          dispatch_state: 'dispatched'
+        });
+        for (const intent of dispatchedFileMutations) {
+          const effectIntentId = String(intent.id);
+          if (this.fileMutations.isDispatchActive(effectIntentId)) continue;
+          const fence = await this.runtime.effects.readEffectDispatchFence(effectIntentId);
+          if (fence?.hostBootId !== this.database.hostBootId) continue;
+          try {
+            await this.convergeOwnedEffect(effectIntentId, () =>
+              this.fileMutations.recoverDispatchedAndReconcile(effectIntentId)
+            );
+          } catch (error) {
+            failed += 1;
+            this.diagnosticObserver?.observe({
+              eventKind: 'recovery.scan.failed',
+              scopeKind: 'runtime',
+              correlationId: effectIntentId,
+              metadata: {
+                kind: 'runtime-dispatched-file-mutation-convergence',
+                status: 'failed',
+                hostBootId: this.database.hostBootId,
+                errorName: safeErrorName(error)
+              }
+            });
+          }
         }
       }
-      const dispatchedFileMutations = await listAllDomainRows(this.database, 'EffectIntent', {
-        effect_kind: 'file_mutation',
-        dispatch_state: 'dispatched'
-      });
-      for (const intent of dispatchedFileMutations) {
-        const effectIntentId = String(intent.id);
-        if (this.fileMutations.isDispatchActive(effectIntentId)) continue;
-        const fence = await this.runtime.effects.readEffectDispatchFence(effectIntentId);
-        if (fence?.hostBootId !== this.database.hostBootId) continue;
-        try {
-          await this.convergeOwnedEffect(effectIntentId, () =>
-            this.fileMutations.recoverDispatchedAndReconcile(effectIntentId)
-          );
-        } catch (error) {
-          failed += 1;
-          this.diagnosticObserver?.observe({
-            eventKind: 'recovery.scan.failed',
-            scopeKind: 'runtime',
-            correlationId: effectIntentId,
-            metadata: {
-              kind: 'runtime-dispatched-file-mutation-convergence',
-              status: 'failed',
-              hostBootId: this.database.hostBootId,
-              errorName: safeErrorName(error)
-            }
-          });
-        }
+      if (dirty.receipts || dirty.toolFinalization) {
+        const convergence = await this.phaseDRecovery.reconcileCommittedFacts(undefined, {
+          receipts: dirty.receipts,
+          toolFinalization: dirty.toolFinalization
+        });
+        failed += convergence.failed;
       }
-      const convergence = await this.phaseDRecovery.reconcileCommittedFacts();
-      failed += convergence.failed;
-      await this.runtime.recovery.reconcileInterruptedTaskWaits();
-      await this.runtime.collaboration.reconcile();
+      if (dirty.taskWaits) {
+        await this.runtime.recovery.reconcileInterruptedTaskWaits();
+      }
+      if (dirty.collaboration) {
+        await this.runtime.collaboration.reconcile();
+      }
     } catch (error) {
       failed += 1;
       this.diagnosticObserver?.observe({
@@ -611,7 +709,11 @@ export class ReliableKernelApplication {
         this.convergenceRetryDelayMs > 0 ? this.convergenceRetryDelayMs * 2 : 100,
         2_000
       );
-      this.convergenceRequested = true;
+      if (dirty.fileMutations) this.convergenceDirty.fileMutations = true;
+      if (dirty.receipts) this.convergenceDirty.receipts = true;
+      if (dirty.toolFinalization) this.convergenceDirty.toolFinalization = true;
+      if (dirty.taskWaits) this.convergenceDirty.taskWaits = true;
+      if (dirty.collaboration) this.convergenceDirty.collaboration = true;
     } else {
       this.convergenceRetryDelayMs = 0;
     }

@@ -10,6 +10,7 @@ import {
 } from './frozenAuthority';
 import { canonicalPlainJson, normalizePlainJson, type PlainJsonValue } from './plainJson';
 import { DOMAIN_REPOSITORIES } from './repositories';
+import { sameBindingIdentity } from './rootAuthority';
 import type { RuntimeDatabase } from './runtimeDatabase';
 
 export interface RequestCompressionSettings {
@@ -72,11 +73,117 @@ export function applyRequestCompressionSettings(
   return effective;
 }
 
+const REQUEST_SETTINGS_CACHE_LIMITS = Object.freeze({ entries: 64, bytes: 4 * 1024 * 1024 });
+const MERGED_AUTHORITY_CACHE_LIMITS = Object.freeze({ entries: 64, bytes: 16 * 1024 * 1024 });
+
+interface RequestSettingsCache {
+  readonly settings: Map<string, { value: PlainJsonValue; charge: number }>;
+  settingsBytes: number;
+  readonly merged: Map<string, { value: Awaited<ReturnType<typeof readFrozenTurnAuthority>>; charge: number }>;
+  mergedBytes: number;
+  generation: number;
+}
+const requestSettingsCaches = new WeakMap<RuntimeDatabase, WeakMap<ContentAddressedStore, RequestSettingsCache>>();
+
+function canCacheRequestSettings(database: RuntimeDatabase, contentStore: ContentAddressedStore): boolean {
+  return !database.maintenance
+    && typeof database.assertUsableBinding === 'function'
+    && typeof database.onCommit === 'function'
+    && typeof database.onClose === 'function'
+    && Boolean(database.binding && contentStore.binding)
+    && sameBindingIdentity(database.binding, contentStore.binding);
+}
+
+function requestSettingsCacheFor(database: RuntimeDatabase, contentStore: ContentAddressedStore): RequestSettingsCache {
+  let stores = requestSettingsCaches.get(database);
+  if (!stores) {
+    stores = new WeakMap();
+    requestSettingsCaches.set(database, stores);
+  }
+  let cache = stores.get(contentStore);
+  if (!cache) {
+    cache = { settings: new Map(), settingsBytes: 0, merged: new Map(), mergedBytes: 0, generation: 0 };
+    const created = cache;
+    const clearAll = () => {
+      created.generation += 1;
+      created.settings.clear();
+      created.settingsBytes = 0;
+      created.merged.clear();
+      created.mergedBytes = 0;
+    };
+    database.onCommit((commit) => {
+      for (const change of commit.changes) {
+        if (change.kind !== 'remove') continue;
+        if (change.domain === 'ContentObject' || change.domain === 'AuthoritySnapshot'
+          || change.domain === 'Turn' || change.domain === 'Conversation') {
+          clearAll();
+          return;
+        }
+      }
+    });
+    database.onClose(() => {
+      clearAll();
+      requestSettingsCaches.get(database)?.delete(contentStore);
+    });
+    stores.set(contentStore, created);
+  }
+  return cache;
+}
+
+function freezeDeepPlain(value: unknown): void {
+  if (!value || typeof value !== 'object') return;
+  if (Object.isFrozen(value)) return;
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) freezeDeepPlain(child);
+}
+
+function requireNormalizedId(value: string, label: string): string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new TypeError(`${label} must be a non-empty string.`);
+  }
+  return value.trim();
+}
+
 export async function readRequestSettings(
   database: RuntimeDatabase,
   contentStore: ContentAddressedStore,
-  contentObjectId: string
+  contentObjectIdInput: string
 ): Promise<PlainJsonValue> {
+  const contentObjectId = requireNormalizedId(contentObjectIdInput, 'settingsSnapshotContentObjectId');
+  if (canCacheRequestSettings(database, contentStore)) {
+    const cache = requestSettingsCacheFor(database, contentStore);
+    const cached = cache.settings.get(contentObjectId);
+    if (cached) {
+      const hitGeneration = cache.generation;
+      await database.assertUsableBinding();
+      if (cache.generation === hitGeneration && cache.settings.get(contentObjectId) === cached) {
+        cache.settings.delete(contentObjectId);
+        cache.settings.set(contentObjectId, cached);
+        return cached.value;
+      }
+    }
+    const loadGeneration = cache.generation;
+    const result = await database.snapshot([DOMAIN_REPOSITORIES.domain('ContentObject').get(contentObjectId)]);
+    const row = result.snapshot[0];
+    if (!row || Array.isArray(row)) throw new Error('请求设置记录不存在。');
+    const bytes = await contentStore.read(row as ContentObjectMetadata);
+    const value = normalizePlainJson(JSON.parse(bytes.toString('utf8')), '请求设置');
+    freezeDeepPlain(value);
+    const charge = 256 + contentObjectId.length * 2 + bytes.byteLength * 4;
+    if (cache.generation === loadGeneration && Number.isSafeInteger(charge) && charge <= REQUEST_SETTINGS_CACHE_LIMITS.bytes) {
+      const old = cache.settings.get(contentObjectId);
+      if (old) { cache.settings.delete(contentObjectId); cache.settingsBytes -= old.charge; }
+      cache.settings.set(contentObjectId, { value, charge });
+      cache.settingsBytes += charge;
+      while (cache.settings.size > REQUEST_SETTINGS_CACHE_LIMITS.entries || cache.settingsBytes > REQUEST_SETTINGS_CACHE_LIMITS.bytes) {
+        const oldestKey = cache.settings.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.settingsBytes -= cache.settings.get(oldestKey)!.charge;
+        cache.settings.delete(oldestKey);
+      }
+    }
+    return value;
+  }
   const result = await database.snapshot([DOMAIN_REPOSITORIES.domain('ContentObject').get(contentObjectId)]);
   const row = result.snapshot[0];
   if (!row || Array.isArray(row)) throw new Error('请求设置记录不存在。');
@@ -86,12 +193,59 @@ export async function readRequestSettings(
 export async function readRequestTurnAuthority(
   database: RuntimeDatabase,
   contentStore: ContentAddressedStore,
-  authoritySnapshotId: string,
-  turnId?: string,
-  settingsSnapshotContentObjectId?: string
+  authoritySnapshotIdInput: string,
+  turnIdInput?: string,
+  settingsSnapshotContentObjectIdInput?: string
 ) {
+  if (!settingsSnapshotContentObjectIdInput) {
+    return readFrozenTurnAuthority(database, contentStore, authoritySnapshotIdInput, turnIdInput);
+  }
+  const authoritySnapshotId = requireNormalizedId(authoritySnapshotIdInput, 'authoritySnapshotId');
+  const turnId = turnIdInput === undefined ? undefined : requireNormalizedId(turnIdInput, 'expectedTurnId');
+  const settingsSnapshotContentObjectId = requireNormalizedId(
+    settingsSnapshotContentObjectIdInput,
+    'settingsSnapshotContentObjectId'
+  );
+  if (canCacheRequestSettings(database, contentStore)) {
+    const cache = requestSettingsCacheFor(database, contentStore);
+    const key = `${authoritySnapshotId}\0${settingsSnapshotContentObjectId}`;
+    const cached = cache.merged.get(key);
+    if (cached) {
+      const hitGeneration = cache.generation;
+      await database.assertUsableBinding();
+      if (cache.generation === hitGeneration && cache.merged.get(key) === cached) {
+        cache.merged.delete(key);
+        cache.merged.set(key, cached);
+        if (turnId !== undefined && cached.value.turnId !== turnId) {
+          throw new Error('AuthoritySnapshot belongs to another Turn.');
+        }
+        return cached.value;
+      }
+    }
+    const loadGeneration = cache.generation;
+    const [frozen, settings] = await Promise.all([
+      readFrozenTurnAuthority(database, contentStore, authoritySnapshotId, turnId),
+      readRequestSettings(database, contentStore, settingsSnapshotContentObjectId)
+    ]);
+    const document = applyRequestCompressionSettings(frozen.document, settings);
+    freezeDeepPlain(document);
+    const merged = Object.freeze({ ...frozen, document });
+    const charge = 512 + key.length * 2 + (cache.settings.get(settingsSnapshotContentObjectId)?.charge ?? 4096) * 2;
+    if (cache.generation === loadGeneration && Number.isSafeInteger(charge) && charge <= MERGED_AUTHORITY_CACHE_LIMITS.bytes) {
+      const old = cache.merged.get(key);
+      if (old) { cache.merged.delete(key); cache.mergedBytes -= old.charge; }
+      cache.merged.set(key, { value: merged, charge });
+      cache.mergedBytes += charge;
+      while (cache.merged.size > MERGED_AUTHORITY_CACHE_LIMITS.entries || cache.mergedBytes > MERGED_AUTHORITY_CACHE_LIMITS.bytes) {
+        const oldestKey = cache.merged.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.mergedBytes -= cache.merged.get(oldestKey)!.charge;
+        cache.merged.delete(oldestKey);
+      }
+    }
+    return merged;
+  }
   const frozen = await readFrozenTurnAuthority(database, contentStore, authoritySnapshotId, turnId);
-  if (!settingsSnapshotContentObjectId) return frozen;
   const settings = await readRequestSettings(database, contentStore, settingsSnapshotContentObjectId);
   return { ...frozen, document: applyRequestCompressionSettings(frozen.document, settings) };
 }

@@ -2294,11 +2294,30 @@ export class EffectControlPlane {
     }
   }
 
+  private async listNonTerminalToolCalls(turnId: string): Promise<DomainRow[]> {
+    const statuses = ['pending', 'executing', 'waiting_approval', 'waiting_answer'] as const;
+    const pageLimit = 256;
+    const snap = await this.database.snapshot(statuses.map((status) =>
+      DOMAIN_REPOSITORIES.domain('ToolCall').list({ where: { turn_id: turnId, status }, limit: pageLimit })
+    ));
+    const collected: DomainRow[] = [];
+    for (let index = 0; index < statuses.length; index += 1) {
+      const value = snap.snapshot[index];
+      const page = Array.isArray(value) ? value as DomainRow[] : [];
+      if (page.length < pageLimit) {
+        collected.push(...page);
+      } else {
+        collected.push(...await listAllDomainRows(this.database, 'ToolCall', { turn_id: turnId, status: statuses[index] }));
+      }
+    }
+    return collected.sort((left, right) => compareBigInt(left.call_seq, right.call_seq));
+  }
+
   private async finalizeReadyInOrderPass(turnId: string): Promise<ToolTerminalResult[]> {
     const turn = await this.requireExisting('Turn', turnId);
     if (turn.status !== ACTIVE_TURN) return [];
-    const calls = (await listAllDomainRows(this.database, 'ToolCall', { turn_id: turnId }))
-      .sort((left, right) => compareBigInt(left.call_seq, right.call_seq));
+    const calls = await this.listNonTerminalToolCalls(turnId);
+    if (calls.length === 0) return [];
     const batched = await this.finalizeFreshNoEffectPrefix(turnId, calls);
     const finalized: ToolTerminalResult[] = batched ?? [];
     const batchedIds = new Set(finalized.map((entry) => entry.toolCallId));

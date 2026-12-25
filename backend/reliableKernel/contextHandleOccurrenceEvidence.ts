@@ -12,6 +12,7 @@ import { conversationForkSnapshotCopyId } from './conversationForkSnapshot';
 import { readForkContextHandleReservationEvidence } from './forkContextHandleReservations';
 import { readHistoricalCompressionHandleCatalog } from './historicalCompressionHandleCatalog';
 import { buildModelHandleCatalog, CURRENT_MODEL_HANDLE_IDENTITY_CONTRACT_REVISION,
+  extractModelHandleScanFacts,
   isCollaborationHandleTool, isPersistentContextHandle, normalizeModelHandleCatalog,
   mergeModelHandleCatalogs, ModelHandleIdentityConflictError, modelHandleAllocationFrontier, modelHandleTarget,
   selectModelHandleEntries, sharedPreparedModelHandleCatalog,
@@ -103,16 +104,20 @@ export async function readContextHandleOccurrenceCatalog(database: RuntimeDataba
 }
 
 /** Exact visible input values select a subset of the already allocated request-private lookup. */
-export function selectContextHandleBindings(values: readonly unknown[], catalogInput: ModelHandleCatalog): ModelHandleCatalog {
-  const refs = new Set<string>();
-  const scan = (value: unknown): void => {
-    if (typeof value === 'string') for (const match of value.matchAll(REF)) refs.add(match[0]);
-    else if (Array.isArray(value)) value.forEach(scan);
-    else if (value && typeof value === 'object') Object.values(value).forEach(scan);
-  };
-  values.forEach(scan);
-  const targets = new Set(buildModelHandleCatalog(values).entries.map(entry => `${entry.kind}\0${entry.target}`));
+export function selectContextHandleBindingsFromSelection(
+  refs: ReadonlySet<string>,
+  targets: ReadonlySet<string>,
+  catalogInput: ModelHandleCatalog
+): ModelHandleCatalog {
   return { ...empty(), entries: selectModelHandleEntries(catalogInput, refs, targets) };
+}
+
+/** Exact visible input values select a subset of the already allocated request-private lookup. */
+export function selectContextHandleBindings(values: readonly unknown[], catalogInput: ModelHandleCatalog): ModelHandleCatalog {
+  const facts = extractModelHandleScanFacts(values);
+  const refs = new Set(facts.refs);
+  const targets = new Set(facts.candidates.map(candidate => `${candidate.kind}\0${candidate.target}`));
+  return selectContextHandleBindingsFromSelection(refs, targets, catalogInput);
 }
 
 function selectedCatalog(catalog: ModelHandleCatalog, entries: readonly ModelHandleEntry[]): ModelHandleCatalog {

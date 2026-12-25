@@ -158,14 +158,18 @@ export class ProcessCompletionDeliveryControlPlane {
           this.deliveriesAwaitingTurn.add(change.id);
         }
       }
-      if (!commit.changes.some((change) => [
-        'ProcessReceipt',
-        'ProcessCompletionDispatch',
-        'RuntimeDelivery',
-        'RuntimeDeliveryInputLink',
-        'Turn',
-        'CollaborationMessage'
-      ].includes(change.domain))) return;
+      if (!commit.changes.some((change) => {
+        if (change.domain === 'Turn') {
+          return change.kind === 'remove' || change.record?.status === 'terminated';
+        }
+        return [
+          'ProcessReceipt',
+          'ProcessCompletionDispatch',
+          'RuntimeDelivery',
+          'RuntimeDeliveryInputLink',
+          'CollaborationMessage'
+        ].includes(change.domain);
+      })) return;
       if (this.started) this.requestScan();
     });
   }

@@ -970,23 +970,65 @@ export class ProcessControlPlane {
   public async cleanupArchivedSpools(signal?: AbortSignal): Promise<ProcessSpoolCleanupReport> {
     signal?.throwIfAborted();
     await this.validateBinding();
-    const [processRows, receiptRows, mismatches, spoolEntries] = await Promise.all([
-      listAllDomainRows(this.database, 'Process'),
-      listAllDomainRows(this.database, 'ProcessReceipt'),
+    const [mismatches, spoolEntries] = await Promise.all([
       this.database.processOutputRegistrationMismatches(),
       fs.readdir(processSpoolRoot(this.binding)).then(
         (entries) => new Set(entries),
         (error) => isNotFound(error) ? new Set<string>() : undefined
       )
     ]);
-    const receiptsByProcess = new Map<string, DomainRow[]>();
-    for (const receipt of receiptRows) {
-      const processId = requireId(receipt.process_id, 'ProcessReceipt.process_id');
-      const current = receiptsByProcess.get(processId) ?? [];
-      current.push(receipt);
-      receiptsByProcess.set(processId, current);
+    if (spoolEntries !== undefined && spoolEntries.size === 0 && mismatches.length === 0) {
+      return { scanned: 0, removed: 0, alreadyAbsent: 0, retained: 0, failed: 0 };
     }
     const mismatchIds = new Set(mismatches.map((entry) => entry.processId));
+    let processRows: DomainRow[] = [];
+    const receiptsByProcess = new Map<string, DomainRow[]>();
+    let needsFullScan = spoolEntries === undefined;
+    if (!needsFullScan && spoolEntries !== undefined) {
+      const candidateIds = [...new Set([...spoolEntries, ...mismatchIds])];
+      for (let offset = 0; offset < candidateIds.length; offset += PROCESS_SPOOL_CLEANUP_BATCH_SIZE) {
+        signal?.throwIfAborted();
+        const chunk = candidateIds.slice(offset, offset + PROCESS_SPOOL_CLEANUP_BATCH_SIZE);
+        const snap = await this.database.snapshot(chunk.flatMap((id) => [
+          DOMAIN_REPOSITORIES.domain('Process').get(id),
+          DOMAIN_REPOSITORIES.domain('ProcessReceipt').list({ where: { process_id: id }, limit: 2 })
+        ]));
+        for (let index = 0; index < chunk.length; index += 1) {
+          const id = chunk[index]!;
+          const row = snap.snapshot[index * 2];
+          if (row && !Array.isArray(row)) {
+            processRows.push(row);
+            if (spoolEntries.has(id)) {
+              const locator = typeof row.spool_locator === 'string' ? row.spool_locator.trim() : '';
+              const firstSegment = locator.split(/[\\/]/)[0] ?? '';
+              if (firstSegment !== id) needsFullScan = true;
+            }
+          } else if (spoolEntries.has(id)) {
+            // Spool directory name did not match a Process PK: fall back to full scan so spools
+            // with custom or imported spool_locator !== Process.id are never leaked.
+            needsFullScan = true;
+          }
+          const receiptsVal = snap.snapshot[index * 2 + 1];
+          const receipts = Array.isArray(receiptsVal) ? receiptsVal as DomainRow[] : [];
+          if (receipts.length > 0) receiptsByProcess.set(id, receipts);
+        }
+        if (needsFullScan) break;
+      }
+    }
+    if (needsFullScan) {
+      receiptsByProcess.clear();
+      const [allProcesses, allReceipts] = await Promise.all([
+        listAllDomainRows(this.database, 'Process'),
+        listAllDomainRows(this.database, 'ProcessReceipt')
+      ]);
+      processRows = allProcesses;
+      for (const receipt of allReceipts) {
+        const processId = requireId(receipt.process_id, 'ProcessReceipt.process_id');
+        const current = receiptsByProcess.get(processId) ?? [];
+        current.push(receipt);
+        receiptsByProcess.set(processId, current);
+      }
+    }
     const candidates = processRows.filter((row) => ARCHIVABLE_PROCESS_STATUSES.has(String(row.status)));
     const report: ProcessSpoolCleanupReport = {
       scanned: candidates.length,
@@ -1586,12 +1628,40 @@ export class ProcessControlPlane {
   }
 
   private async runExitObserver(processId: string): Promise<void> {
+    let verifiedContext: { spoolPath: string; identity: ProcessWrapperIdentity } | undefined;
+    let pollTicks = 0;
     try {
       while (!this.exitObserversClosing) {
         try {
-          const observed = await this.reconcileProcessExit(processId);
-          if (observed.state !== 'running') return;
+          let needsFullReconcile = !verifiedContext || pollTicks >= 16;
+          if (!needsFullReconcile && verifiedContext) {
+            const { spoolPath, identity } = verifiedContext;
+            try {
+              await readJson(path.join(spoolPath, PROCESS_WRAPPER_EXIT_RECEIPT_FILE));
+              needsFullReconcile = true;
+            } catch (error) {
+              if (!isNotFound(error)) {
+                needsFullReconcile = true;
+              } else {
+                const live = await this.observeVerifiedIdentity(identity, spoolPath);
+                if (live.state !== 'running') needsFullReconcile = true;
+              }
+            }
+          }
+          if (needsFullReconcile) {
+            pollTicks = 0;
+            const observed = await this.reconcileProcessExit(processId);
+            if (observed.state !== 'running') return;
+            if (!verifiedContext) {
+              const evidence = await this.readPersistedProcessEvidence(processId);
+              if (evidence.receipt) return;
+              const spoolPath = processSpoolPath(this.binding, requireText(evidence.process.spool_locator, 'Process.spool_locator'));
+              const identity = await retryLocalExecution(() => this.requireMatchingIdentity(evidence.process, spoolPath));
+              verifiedContext = { spoolPath, identity };
+            }
+          }
         } catch (error) {
+          verifiedContext = undefined;
           if (this.exitObserversClosing) return;
           try {
             this.onExitObserverError?.({ processId, error });
@@ -1599,14 +1669,20 @@ export class ProcessControlPlane {
             // Diagnostics are observational and must never create a second control path.
           }
         }
-        await this.waitForExitObserverPoll();
+        pollTicks += 1;
+        const delayMs = pollTicks <= 4
+          ? PROCESS_EXIT_OBSERVER_POLL_MS
+          : pollTicks <= 8
+            ? PROCESS_EXIT_OBSERVER_POLL_MS * 2
+            : PROCESS_EXIT_OBSERVER_POLL_MS * 4;
+        await this.waitForExitObserverPoll(delayMs);
       }
     } finally {
       this.exitObservers.delete(processId);
     }
   }
 
-  private waitForExitObserverPoll(): Promise<void> {
+  private waitForExitObserverPoll(delayMs = PROCESS_EXIT_OBSERVER_POLL_MS): Promise<void> {
     if (this.exitObserversClosing) return Promise.resolve();
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1618,7 +1694,7 @@ export class ProcessControlPlane {
         this.exitObserverWakeups.delete(finish);
         resolve();
       };
-      timer = setTimeout(finish, PROCESS_EXIT_OBSERVER_POLL_MS);
+      timer = setTimeout(finish, delayMs);
       timer.unref?.();
       this.exitObserverWakeups.add(finish);
     });

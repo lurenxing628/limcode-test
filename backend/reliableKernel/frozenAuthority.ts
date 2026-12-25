@@ -1,6 +1,7 @@
 import { ContentAddressedStore, type ContentObjectMetadata } from './contentAddressedStore';
 import { normalizePlainJson, type PlainJsonValue } from './plainJson';
 import { DOMAIN_REPOSITORIES, type DomainRow } from './repositories';
+import { sameBindingIdentity } from './rootAuthority';
 import { RuntimeDatabase } from './runtimeDatabase';
 import type { FrozenWorkEnvironmentBoundaryPolicy } from './workEnvironmentBoundary';
 import { requireSkillSourceConfigs } from '../world/modules/skill/policy';
@@ -58,16 +59,110 @@ export interface FrozenCompressionPolicy {
   };
 }
 
-export async function readFrozenTurnAuthority(
+const FROZEN_AUTHORITY_CACHE_LIMITS = Object.freeze({ entries: 64, bytes: 16 * 1024 * 1024 });
+interface CachedFrozenAuthority {
+  readonly value: FrozenTurnAuthority;
+  readonly charge: number;
+}
+interface FrozenAuthorityStoreCache {
+  readonly entries: Map<string, CachedFrozenAuthority>;
+  readonly inFlight: Map<string, Promise<FrozenTurnAuthority>>;
+  bytes: number;
+  generation: number;
+}
+const authorityCaches = new WeakMap<RuntimeDatabase, WeakMap<ContentAddressedStore, FrozenAuthorityStoreCache>>();
+
+function canCacheFrozenAuthority(database: RuntimeDatabase, contentStore: ContentAddressedStore): boolean {
+  return !database.maintenance
+    && typeof database.assertUsableBinding === 'function'
+    && typeof database.onCommit === 'function'
+    && typeof database.onClose === 'function'
+    && Boolean(database.binding && contentStore.binding)
+    && sameBindingIdentity(database.binding, contentStore.binding);
+}
+
+function authorityCacheFor(database: RuntimeDatabase, contentStore: ContentAddressedStore): FrozenAuthorityStoreCache {
+  let stores = authorityCaches.get(database);
+  if (!stores) {
+    stores = new WeakMap();
+    authorityCaches.set(database, stores);
+  }
+  let cache = stores.get(contentStore);
+  if (!cache) {
+    cache = { entries: new Map(), inFlight: new Map(), bytes: 0, generation: 0 };
+    const created = cache;
+    const clear = () => {
+      created.generation += 1;
+      created.entries.clear();
+      created.inFlight.clear();
+      created.bytes = 0;
+    };
+    database.onCommit((commit) => {
+      for (const change of commit.changes) {
+        if (change.kind !== 'remove') continue;
+        if (change.domain === 'AuthoritySnapshot') {
+          created.generation += 1;
+          const old = created.entries.get(change.id);
+          if (old) {
+            created.entries.delete(change.id);
+            created.bytes -= old.charge;
+          }
+          created.inFlight.delete(change.id);
+        } else if (change.domain === 'Turn' || change.domain === 'Conversation' || change.domain === 'ContentObject') {
+          clear();
+          return;
+        }
+      }
+    });
+    database.onClose(() => {
+      clear();
+      authorityCaches.get(database)?.delete(contentStore);
+    });
+    stores.set(contentStore, created);
+  }
+  return cache;
+}
+
+function rememberFrozenAuthority(
+  cache: FrozenAuthorityStoreCache,
+  snapshotId: string,
+  value: FrozenTurnAuthority,
+  byteLength: number
+): void {
+  const charge = 512 + snapshotId.length * 2 + byteLength * 4;
+  const old = cache.entries.get(snapshotId);
+  if (old) {
+    cache.entries.delete(snapshotId);
+    cache.bytes -= old.charge;
+  }
+  if (!Number.isSafeInteger(charge) || charge > FROZEN_AUTHORITY_CACHE_LIMITS.bytes) return;
+  cache.entries.set(snapshotId, { value, charge });
+  cache.bytes += charge;
+  while (cache.entries.size > FROZEN_AUTHORITY_CACHE_LIMITS.entries || cache.bytes > FROZEN_AUTHORITY_CACHE_LIMITS.bytes) {
+    const oldestKey = cache.entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.bytes -= cache.entries.get(oldestKey)!.charge;
+    cache.entries.delete(oldestKey);
+  }
+}
+
+function freezeDeepValue(value: unknown): void {
+  if (!value || typeof value !== 'object') return;
+  if (Object.isFrozen(value)) return;
+  Object.freeze(value);
+  for (const child of Object.values(value as Record<string, unknown>)) freezeDeepValue(child);
+}
+
+async function loadFrozenTurnAuthority(
   database: RuntimeDatabase,
   contentStore: ContentAddressedStore,
-  authoritySnapshotId: string,
+  snapshotId: string,
   expectedTurnId?: string
-): Promise<FrozenTurnAuthority> {
+): Promise<{ authority: FrozenTurnAuthority; byteLength: number }> {
   const snapshotRead = await database.snapshot([
-    DOMAIN_REPOSITORIES.domain('AuthoritySnapshot').get(requireId(authoritySnapshotId, 'authoritySnapshotId'))
+    DOMAIN_REPOSITORIES.domain('AuthoritySnapshot').get(snapshotId)
   ]);
-  const snapshot = requireRow(snapshotRead.snapshot[0], `AuthoritySnapshot ${authoritySnapshotId}`);
+  const snapshot = requireRow(snapshotRead.snapshot[0], `AuthoritySnapshot ${snapshotId}`);
   const turnId = requireId(snapshot.turn_id, 'AuthoritySnapshot.turn_id');
   if (expectedTurnId !== undefined && turnId !== requireId(expectedTurnId, 'expectedTurnId')) {
     throw new Error('AuthoritySnapshot belongs to another Turn.');
@@ -79,7 +174,7 @@ export async function readFrozenTurnAuthority(
     )),
     DOMAIN_REPOSITORIES.domain('Turn').get(turnId)
   ]);
-  const contentObject = requireRow(linked.snapshot[0], `AuthoritySnapshot ${authoritySnapshotId} ContentObject`);
+  const contentObject = requireRow(linked.snapshot[0], `AuthoritySnapshot ${snapshotId} ContentObject`);
   const turn = requireRow(linked.snapshot[1], `Turn ${turnId}`);
   const bytes = await contentStore.read(contentObject as ContentObjectMetadata);
   let parsed: unknown;
@@ -87,16 +182,68 @@ export async function readFrozenTurnAuthority(
     parsed = JSON.parse(bytes.toString('utf8'));
   } catch (error) {
     throw new Error(
-      `AuthoritySnapshot ${authoritySnapshotId} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`
+      `AuthoritySnapshot ${snapshotId} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`
     );
   }
-  return {
+  const authority: FrozenTurnAuthority = {
     snapshot,
     turn,
-    document: normalizePlainJson(parsed, `AuthoritySnapshot ${authoritySnapshotId}`),
+    document: normalizePlainJson(parsed, `AuthoritySnapshot ${snapshotId}`),
     turnId,
     conversationId: requireId(turn.conversation_id, 'Turn.conversation_id')
   };
+  return { authority, byteLength: bytes.byteLength };
+}
+
+export async function readFrozenTurnAuthority(
+  database: RuntimeDatabase,
+  contentStore: ContentAddressedStore,
+  authoritySnapshotId: string,
+  expectedTurnId?: string
+): Promise<FrozenTurnAuthority> {
+  const snapshotId = requireId(authoritySnapshotId, 'authoritySnapshotId');
+  const checkedTurnId = expectedTurnId === undefined ? undefined : requireId(expectedTurnId, 'expectedTurnId');
+  if (!canCacheFrozenAuthority(database, contentStore)) {
+    return (await loadFrozenTurnAuthority(database, contentStore, snapshotId, checkedTurnId)).authority;
+  }
+  const cache = authorityCacheFor(database, contentStore);
+  const cached = cache.entries.get(snapshotId);
+  if (cached) {
+    const hitGeneration = cache.generation;
+    await database.assertUsableBinding();
+    if (cache.generation === hitGeneration && cache.entries.get(snapshotId) === cached) {
+      cache.entries.delete(snapshotId);
+      cache.entries.set(snapshotId, cached);
+      if (checkedTurnId !== undefined && cached.value.turnId !== checkedTurnId) {
+        throw new Error('AuthoritySnapshot belongs to another Turn.');
+      }
+      return cached.value;
+    }
+  }
+  let pending = cache.inFlight.get(snapshotId);
+  if (!pending) {
+    const loadGeneration = cache.generation;
+    pending = (async () => {
+      const { authority, byteLength } = await loadFrozenTurnAuthority(database, contentStore, snapshotId);
+      freezeDeepValue(authority.document);
+      Object.freeze(authority.snapshot);
+      Object.freeze(authority.turn);
+      Object.freeze(authority);
+      if (cache.generation === loadGeneration) {
+        rememberFrozenAuthority(cache, snapshotId, authority, byteLength);
+      }
+      return authority;
+    })();
+    cache.inFlight.set(snapshotId, pending);
+    void pending.finally(() => {
+      if (cache.inFlight.get(snapshotId) === pending) cache.inFlight.delete(snapshotId);
+    }).catch(() => undefined);
+  }
+  const authority = await pending;
+  if (checkedTurnId !== undefined && authority.turnId !== checkedTurnId) {
+    throw new Error('AuthoritySnapshot belongs to another Turn.');
+  }
+  return authority;
 }
 
 export function frozenInteractionAutoApproval(

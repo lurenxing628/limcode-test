@@ -6,20 +6,23 @@ import type { ReliableAgentToolDefinition } from './agentLoop';
 import type { MessageContent } from '../../shared/protocol';
 import type { AttachmentCatalogState } from './attachmentCatalog';
 import { AttachmentCatalogProjection, type PreparedAttachmentCatalogProjection } from './attachmentCatalogProjection';
-import { ConversationAttachmentHandleRegistry } from './conversationAttachmentHandles';
+import { ConversationAttachmentHandleRegistry, type ConversationAttachmentHandleProjection } from './conversationAttachmentHandles';
 import { ContentAddressedStore } from './contentAddressedStore';
 import {
   ContextSequenceControlPlane,
   type MaterializedContext,
-  type MaterializedContextSegment,
-  type StructuralContextRecord
+  type MaterializedContextSegment
 } from './contextSequence';
 import type { PlainJsonValue } from './plainJson';
 import { DOMAIN_REPOSITORIES, type DomainRow } from './repositories';
 import { listAllDomainRows, recentDomainRows } from './repositoryPagination';
 import { RuntimeDatabase } from './runtimeDatabase';
 import { projectStoredModelFacingWindow } from './modelFacingContextProjection';
-import type { ModelHandleCatalog } from './modelHandleCatalog';
+import {
+  createModelHandleCatalogBuilder,
+  scanContextSegmentModelHandles,
+  type ModelHandleCatalog
+} from './modelHandleCatalog';
 import { toolAllowedByPolicy } from '../../shared/toolPolicyResolution';
 import {
   canonicalizeCompressionContents,
@@ -89,6 +92,12 @@ interface ObservedPrefixAnchor {
 type ContextTokenEstimateSegment = Omit<MaterializedContextSegment, 'content'> & { content: Buffer | string };
 export type ContextTokenEstimateSource = Pick<MaterializedContext, 'root'> & {
   segments: ContextTokenEstimateSegment[];
+  preparedAttachments?: {
+    conversationId: string;
+    segmentCount: number;
+    projection: PreparedAttachmentCatalogProjection;
+    handles: ConversationAttachmentHandleProjection;
+  };
 };
 
 function estimateSegmentText(segment: ContextTokenEstimateSegment): string {
@@ -103,10 +112,21 @@ function estimateSegmentText(segment: ContextTokenEstimateSegment): string {
  * that materialization later drops. This estimator therefore works on the materialized semantic
  * parts and, when possible, anchors the prefix to a provider-observed prompt/total token count.
  */
+const ROOT_SEGMENT_IDS_CACHE_MAX_ENTRIES = 128;
+const PREFIX_PROJECTION_CACHE_MAX_ENTRIES = 64;
+
+interface CachedWindowProjection {
+  readonly fullProjected: number;
+  readonly discoveredTargetKeys: ReadonlySet<string>;
+  readonly discoveredCatalog: ModelHandleCatalog;
+}
+
 export class ReliableContextTokenEstimator {
   private readonly context: ContextSequenceControlPlane;
   private readonly attachmentCatalog: AttachmentCatalogProjection;
   private readonly attachmentHandles: ConversationAttachmentHandleRegistry;
+  private readonly rootSegmentIdsCache = new Map<string, readonly string[]>();
+  private readonly prefixProjectionCache = new Map<string, CachedWindowProjection>();
 
   public constructor(
     private readonly database: RuntimeDatabase,
@@ -115,6 +135,25 @@ export class ReliableContextTokenEstimator {
     this.context = new ContextSequenceControlPlane(database, contentStore);
     this.attachmentCatalog = new AttachmentCatalogProjection(database);
     this.attachmentHandles = new ConversationAttachmentHandleRegistry(database, { contentStore });
+    if (!database.maintenance && typeof database.onCommit === 'function' && typeof database.onClose === 'function') {
+      database.onCommit((commit) => {
+        for (const change of commit.changes) {
+          if (change.kind !== 'remove') continue;
+          if (change.domain === 'ContextSequenceRoot'
+            || change.domain === 'ContextSequenceNode'
+            || change.domain === 'ContextSegment') {
+            this.rootSegmentIdsCache.clear();
+            this.prefixProjectionCache.clear();
+            return;
+          }
+        }
+      });
+      database.onClose(() => {
+        this.rootSegmentIdsCache.clear();
+        this.prefixProjectionCache.clear();
+        this.observedRequestAnchors.clear();
+      });
+    }
   }
 
   public async estimateRoot(rootIdInput: string, prepared?: ContextTokenEstimateSource): Promise<ReliableContextTokenEstimate> {
@@ -147,16 +186,30 @@ export class ReliableContextTokenEstimator {
     } catch (error) {
       discoveryFailure = { error };
     }
-    const attachments = await this.attachmentCatalog.prepare(
-      conversationId,
-      materialized.segments.map((segment) => ({ segmentId: segment.segmentId }))
-    );
-    const fullAttachmentState = attachments.projectState();
-    const modelHandleCatalog = await this.attachmentHandles.ensure(conversationId, fullAttachmentState.catalog);
-    const fullProjected = estimateMaterializedContextTokens(
+    const reusableAttachments = materialized.preparedAttachments
+      && materialized.preparedAttachments.conversationId === conversationId
+      && materialized.preparedAttachments.segmentCount === materialized.segments.length
+      ? materialized.preparedAttachments
+      : undefined;
+    const attachments = reusableAttachments
+      ? reusableAttachments.projection
+      : await this.attachmentCatalog.prepare(
+          conversationId,
+          materialized.segments.map((segment) => ({ segmentId: segment.segmentId }))
+        );
+    const fullAttachmentState = reusableAttachments
+      ? attachments.projectRange(0, materialized.segments.length)
+      : attachments.projectState();
+    const modelHandleCatalog = reusableAttachments
+      ? selectPreparedAttachmentHandles(reusableAttachments.handles, fullAttachmentState)
+        ?? await this.attachmentHandles.ensure(conversationId, fullAttachmentState.catalog)
+      : await this.attachmentHandles.ensure(conversationId, fullAttachmentState.catalog);
+    const fullProjected = this.estimateWindowProjectedTokens(
       materialized.segments,
       fullAttachmentState,
-      modelHandleCatalog
+      modelHandleCatalog,
+      anchor,
+      attachments
     );
     const compressed = compressionEstimate(materialized.segments);
     if (discoveryFailure) throw discoveryFailure.error;
@@ -222,9 +275,11 @@ export class ReliableContextTokenEstimator {
           modelHandleCatalog
         );
       } else {
-        const coveredProjected = estimateMaterializedContextTokens(
-          current.slice(0, suffixStart),
-          attachments.projectRange(0, suffixStart),
+        const coveredProjected = this.estimateCoveredPrefixProjectedTokens(
+          current,
+          suffixStart,
+          anchor,
+          attachments,
           modelHandleCatalog
         );
         deltaProjected = Math.max(0, currentProjected - coveredProjected);
@@ -290,18 +345,17 @@ export class ReliableContextTokenEstimator {
           rootId = requireId(projections[0].root_id, 'ModelContextProjection.root_id');
           messageId = requireId(links[0].message_id, 'ModelRequestMessageLink.message_id');
         }
-        // Historical calibration only needs ordered segment identity and count. Read fresh worker-
-        // validated structure/provenance without loading CAS payloads that are not used here; all
-        // semantic estimates below use the already materialized current root.
-        const projected = await this.context.materializeStructure(rootId);
+        // Historical calibration only needs ordered segment identity and count. Immutable
+        // ContextSequenceRoots keep their exact segment sequence for the lifetime of this DB.
+        const projectedSegmentIds = await this.readRootSegmentIds(rootId);
         // Conversation Context is linear between explicit compression/edit operations. Once the latest
         // ordinary request is not a prefix, no older ordinary request can be a safer calibration.
-        if (!isSegmentPrefix(projected.records, current)) return null;
+        if (!isSegmentIdPrefix(projectedSegmentIds, current)) return null;
 
         const anchor: ObservedPrefixAnchor = {
           promptTokens: input,
           modelRequestId: requestId,
-          coveredSegmentCount: projected.records.length
+          coveredSegmentCount: projectedSegmentIds.length
         };
         const outputSegmentId = cachedMeta
           ? cachedMeta.outputSegmentId
@@ -348,6 +402,233 @@ export class ReliableContextTokenEstimator {
       ? requireId(occurrences[0].segment_id, 'ContextSegmentSource.segment_id')
       : null;
   }
+
+  private async readRootSegmentIds(rootId: string): Promise<readonly string[]> {
+    const canCache = !this.database.maintenance
+      && this.context.materializeStructure === ContextSequenceControlPlane.prototype.materializeStructure;
+    if (canCache) {
+      const cached = this.rootSegmentIdsCache.get(rootId);
+      if (cached) {
+        this.rootSegmentIdsCache.delete(rootId);
+        this.rootSegmentIdsCache.set(rootId, cached);
+        return cached;
+      }
+    }
+    const projected = await this.context.materializeStructure(rootId);
+    const segmentIds = Object.freeze(projected.records.map((record) => requireId(record.segment.id, 'ContextSegment.id')));
+    if (canCache) {
+      this.rootSegmentIdsCache.set(rootId, segmentIds);
+      while (this.rootSegmentIdsCache.size > ROOT_SEGMENT_IDS_CACHE_MAX_ENTRIES) {
+        const oldest = this.rootSegmentIdsCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.rootSegmentIdsCache.delete(oldest);
+      }
+    }
+    return segmentIds;
+  }
+
+  private getCachedProjection(key: string): CachedWindowProjection | undefined {
+    const cached = this.prefixProjectionCache.get(key);
+    if (!cached) return undefined;
+    this.prefixProjectionCache.delete(key);
+    this.prefixProjectionCache.set(key, cached);
+    return cached;
+  }
+
+  private putCachedProjection(key: string, value: CachedWindowProjection): void {
+    if (this.database.maintenance) return;
+    this.prefixProjectionCache.set(key, value);
+    while (this.prefixProjectionCache.size > PREFIX_PROJECTION_CACHE_MAX_ENTRIES) {
+      const oldest = this.prefixProjectionCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.prefixProjectionCache.delete(oldest);
+    }
+  }
+
+  private tryIncrementalProjection(
+    segments: readonly ContextTokenEstimateSegment[],
+    prefixLength: number,
+    attachments: PreparedAttachmentCatalogProjection,
+    modelHandleCatalog: ModelHandleCatalog
+  ): CachedWindowProjection | undefined {
+    if (this.database.maintenance
+      || modelHandleCatalog.identityContractRevision !== undefined
+      || prefixLength <= 0
+      || prefixLength >= segments.length) {
+      return undefined;
+    }
+    const boundary = segments[prefixLength];
+    if (!boundary || boundary.segmentKind !== 'message' || boundary.messageRole !== 'model') {
+      return undefined;
+    }
+    if (estimateSegmentText(boundary).includes('functionResponse')) return undefined;
+    if (attachments.projectRange(prefixLength, segments.length).placements.length > 0) return undefined;
+    const prefixState = attachments.projectRange(0, prefixLength);
+    const prefixKey = projectedWindowCacheKey(segments.slice(0, prefixLength), prefixState, modelHandleCatalog);
+    const prev = this.getCachedProjection(prefixKey);
+    if (!prev) return undefined;
+    const tail = segments.slice(prefixLength);
+    for (const segment of tail) {
+      const text = estimateSegmentText(segment);
+      if (text.includes('inlineData')) return undefined;
+      const facts = scanContextSegmentModelHandles(this.database, segment.segmentId, segment.contentObject.id, text);
+      for (const candidate of facts.candidates) {
+        if (!prev.discoveredTargetKeys.has(`${candidate.kind}\u0000${candidate.target}`)) {
+          return undefined;
+        }
+      }
+    }
+    const tailProjected = estimateMaterializedContextTokens(
+      tail,
+      { catalog: [], placements: [] },
+      prev.discoveredCatalog
+    );
+    return {
+      fullProjected: safeTokenCount(prev.fullProjected + tailProjected, 'projected Context estimate'),
+      discoveredTargetKeys: prev.discoveredTargetKeys,
+      discoveredCatalog: prev.discoveredCatalog
+    };
+  }
+
+  private buildCachedProjection(
+    segments: readonly ContextTokenEstimateSegment[],
+    attachmentState: AttachmentCatalogState,
+    modelHandleCatalog: ModelHandleCatalog,
+    fullProjected: number
+  ): CachedWindowProjection {
+    const builder = createModelHandleCatalogBuilder(modelHandleCatalog);
+    for (const segment of segments) {
+      const facts = scanContextSegmentModelHandles(
+        this.database,
+        segment.segmentId,
+        segment.contentObject.id,
+        estimateSegmentText(segment)
+      );
+      builder.addFacts(facts, false);
+    }
+    builder.add(attachmentState.catalog);
+    const catalog = builder.finish();
+    const discoveredTargetKeys = new Set<string>(
+      catalog.entries.map((entry) => `${entry.kind}\u0000${entry.target}`)
+    );
+    return {
+      fullProjected,
+      discoveredTargetKeys,
+      discoveredCatalog: { entries: catalog.entries }
+    };
+  }
+
+  private estimateWindowProjectedTokens(
+    segments: readonly ContextTokenEstimateSegment[],
+    fullAttachmentState: AttachmentCatalogState,
+    modelHandleCatalog: ModelHandleCatalog,
+    anchor: ObservedPrefixAnchor | null,
+    attachments: PreparedAttachmentCatalogProjection
+  ): number {
+    const fullKey = projectedWindowCacheKey(segments, fullAttachmentState, modelHandleCatalog);
+    const cached = this.getCachedProjection(fullKey);
+    if (cached) return cached.fullProjected;
+
+    if (anchor) {
+      const prefixLength = anchor.outputSegmentIndex ?? anchor.coveredSegmentCount;
+      const incremental = this.tryIncrementalProjection(segments, prefixLength, attachments, modelHandleCatalog);
+      if (incremental) {
+        this.putCachedProjection(fullKey, incremental);
+        return incremental.fullProjected;
+      }
+    }
+
+    const fullProjected = estimateMaterializedContextTokens(segments, fullAttachmentState, modelHandleCatalog);
+    if (!this.database.maintenance && modelHandleCatalog.identityContractRevision === undefined) {
+      this.putCachedProjection(
+        fullKey,
+        this.buildCachedProjection(segments, fullAttachmentState, modelHandleCatalog, fullProjected)
+      );
+    }
+    return fullProjected;
+  }
+
+  private estimateCoveredPrefixProjectedTokens(
+    current: readonly ContextTokenEstimateSegment[],
+    suffixStart: number,
+    anchor: ObservedPrefixAnchor,
+    attachments: PreparedAttachmentCatalogProjection,
+    modelHandleCatalog: ModelHandleCatalog
+  ): number {
+    const coveredSegments = current.slice(0, suffixStart);
+    const coveredState = attachments.projectRange(0, suffixStart);
+    const coveredKey = projectedWindowCacheKey(coveredSegments, coveredState, modelHandleCatalog);
+    const cached = this.getCachedProjection(coveredKey);
+    if (cached) return cached.fullProjected;
+
+    if (anchor.outputSegmentIndex !== undefined && suffixStart === anchor.outputSegmentIndex + 1) {
+      const incremental = this.tryIncrementalProjection(
+        coveredSegments,
+        anchor.outputSegmentIndex,
+        attachments,
+        modelHandleCatalog
+      );
+      if (incremental) {
+        this.putCachedProjection(coveredKey, incremental);
+        return incremental.fullProjected;
+      }
+    }
+
+    const coveredProjected = estimateMaterializedContextTokens(coveredSegments, coveredState, modelHandleCatalog);
+    if (!this.database.maintenance && modelHandleCatalog.identityContractRevision === undefined) {
+      this.putCachedProjection(
+        coveredKey,
+        this.buildCachedProjection(coveredSegments, coveredState, modelHandleCatalog, coveredProjected)
+      );
+    }
+    return coveredProjected;
+  }
+}
+
+function selectPreparedAttachmentHandles(
+  handles: ConversationAttachmentHandleProjection,
+  attachmentState: AttachmentCatalogState
+): ModelHandleCatalog | undefined {
+  if (attachmentState.catalog.length === 0) return { entries: [] };
+  const byTarget = new Map(handles.entries.map((entry) => [entry.target, entry]));
+  const entries = [];
+  for (const item of attachmentState.catalog) {
+    const entry = byTarget.get(item.attachmentId);
+    if (!entry) return undefined;
+    entries.push(entry);
+  }
+  return { entries };
+}
+
+function projectedWindowCacheKey(
+  segments: readonly ContextTokenEstimateSegment[],
+  attachmentState: AttachmentCatalogState,
+  modelHandleCatalog: ModelHandleCatalog
+): string {
+  const segmentKey = segments.map((segment) => `${segment.segmentId}:${segment.contentObject.id}`).join('\u0001');
+  if (attachmentState.catalog.length === 0
+    && attachmentState.placements.length === 0
+    && modelHandleCatalog.entries.length === 0
+    && modelHandleCatalog.identityContractRevision === undefined) {
+    return segmentKey;
+  }
+  return `${segmentKey}\u0000${JSON.stringify({
+    catalog: attachmentState.catalog,
+    placements: attachmentState.placements,
+    handles: modelHandleCatalog.entries,
+    rev: modelHandleCatalog.identityContractRevision ?? null
+  })}`;
+}
+
+function isSegmentIdPrefix(
+  prefixSegmentIds: readonly string[],
+  current: readonly ContextTokenEstimateSegment[]
+): boolean {
+  if (prefixSegmentIds.length > current.length) return false;
+  for (let index = 0; index < prefixSegmentIds.length; index += 1) {
+    if (prefixSegmentIds[index] !== current[index]?.segmentId) return false;
+  }
+  return true;
 }
 
 export function estimateMaterializedContextTokens(
@@ -555,15 +836,6 @@ function providerToolAllowed(
     name: typeof tool.name === 'string' ? tool.name : '',
     ...(source ? { source } : {})
   });
-}
-
-function isSegmentPrefix(
-  prefix: readonly StructuralContextRecord[],
-  complete: readonly ContextTokenEstimateSegment[]
-): boolean {
-  return prefix.length <= complete.length && prefix.every((record, index) =>
-    requireId(record.segment.id, 'ContextSegment.id') === complete[index]?.segmentId
-  );
 }
 
 export function providerPromptTokens(value: unknown): number | undefined {

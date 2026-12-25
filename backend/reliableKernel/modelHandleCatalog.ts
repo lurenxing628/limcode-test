@@ -348,12 +348,17 @@ export class ModelHandleIdentityConflictError extends Error {
   }
 }
 
-interface ModelHandleCandidate {
+export interface ModelHandleCandidate {
   kind: ModelHandleKind;
   target: string;
   name?: string;
   mimeType?: string;
   sizeBytes?: number;
+}
+
+export interface ModelHandleScanFacts {
+  readonly candidates: readonly Readonly<ModelHandleCandidate>[];
+  readonly refs: readonly string[];
 }
 
 const HANDLE_PREFIX: Record<ModelHandleKind, string> = {
@@ -373,8 +378,80 @@ const HANDLE_PREFIX: Record<ModelHandleKind, string> = {
 const compareModelHandleRefs = new Intl.Collator(undefined, { numeric: true }).compare;
 
 const HANDLE_PATTERN = /^(?:F|P|O|A|W|C|M|R|H|T|B)[1-9]\d*$/;
+const PERSISTENT_REF_PATTERN = /\b(?:P|O|A|W|C|M|R|H|T|B)[1-9]\d*\b/g;
 const WORK_ENVIRONMENT_PATTERN = /\bwork-env-[a-zA-Z0-9._-]+\b/g;
 const MAX_NESTED_JSON_CHARS = 16 * 1024 * 1024;
+const CONTEXT_SEGMENT_SCAN_CACHE_MAX_ENTRIES = 2048;
+const frozenValueScanFacts = new WeakMap<object, ModelHandleScanFacts>();
+const contextSegmentScanCaches = new WeakMap<object, Map<string, ModelHandleScanFacts>>();
+
+function isDeeplyFrozenObject(value: unknown, seen = new WeakSet<object>()): boolean {
+  if (typeof value !== 'object' || value === null) return true;
+  if (seen.has(value)) return true;
+  if (!Object.isFrozen(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!isDeeplyFrozenObject(item, seen)) return false;
+    }
+    return true;
+  }
+  for (const child of Object.values(value)) {
+    if (!isDeeplyFrozenObject(child, seen)) return false;
+  }
+  return true;
+}
+
+/** Single-pass extraction of both canonical handle candidates and short persistent refs. */
+export function extractModelHandleScanFacts(value: unknown): ModelHandleScanFacts {
+  const candidates: ModelHandleCandidate[] = [];
+  const refs = new Set<string>();
+  collectCandidates(value, candidates, new WeakSet<object>(), false, refs);
+  for (const candidate of candidates) Object.freeze(candidate);
+  return Object.freeze({
+    candidates: Object.freeze(candidates),
+    refs: Object.freeze([...refs])
+  });
+}
+
+/** Memoizes single-pass handle scanning for deeply frozen immutable structures (e.g. frozen tools). */
+export function scanImmutableModelHandleValue(value: unknown): ModelHandleScanFacts {
+  if (typeof value !== 'object' || value === null) return extractModelHandleScanFacts(value);
+  const cached = frozenValueScanFacts.get(value);
+  if (cached) return cached;
+  const facts = extractModelHandleScanFacts(value);
+  if (isDeeplyFrozenObject(value)) frozenValueScanFacts.set(value, facts);
+  return facts;
+}
+
+/** Memoizes single-pass handle scanning per immutable (segmentId, contentObjectId) scoped to a RuntimeDatabase. */
+export function scanContextSegmentModelHandles(
+  scope: object,
+  segmentId: string,
+  contentObjectId: string,
+  content: string
+): ModelHandleScanFacts {
+  let cache = contextSegmentScanCaches.get(scope);
+  if (!cache) {
+    cache = new Map();
+    contextSegmentScanCaches.set(scope, cache);
+  }
+  const key = `${segmentId}\u0000${contentObjectId}`;
+  const cached = cache.get(key);
+  if (cached) {
+    cache.delete(key);
+    cache.set(key, cached);
+    return cached;
+  }
+  const facts = extractModelHandleScanFacts(content);
+  cache.set(key, facts);
+  while (cache.size > CONTEXT_SEGMENT_SCAN_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  return facts;
+}
 
 /**
  * Builds one small model-facing reference table from the exact values visible to a ModelRequest.
@@ -400,17 +477,44 @@ export interface ModelHandleCatalogDelta {
 
 export function createModelHandleCatalogBuilder(
   seededEntries: readonly ModelHandleEntry[] | ReadonlyModelHandleCatalog = []
-): { add(value: unknown): void; finish(): ModelHandleCatalog; delta(): ModelHandleCatalogDelta } {
+): {
+  add(value: unknown): void;
+  addForBindings(value: unknown): void;
+  addFacts(facts: ModelHandleScanFacts, includeInBindings?: boolean): void;
+  finish(): ModelHandleCatalog;
+  delta(): ModelHandleCatalogDelta;
+  bindingSelection(): { refs: ReadonlySet<string>; targets: ReadonlySet<string> };
+} {
   const accumulator = createModelHandleCandidateAccumulator(seededEntries);
   const seen = new WeakSet<object>();
+  const bindingRefs = new Set<string>();
+  const bindingTargets = new Set<string>();
   return {
     add(value) {
       const candidates: ModelHandleCandidate[] = [];
       collectCandidates(value, candidates, seen);
       for (const candidate of candidates) accumulator.add(candidate);
     },
+    addForBindings(value) {
+      const candidates: ModelHandleCandidate[] = [];
+      collectCandidates(value, candidates, seen, false, bindingRefs);
+      for (const candidate of candidates) {
+        accumulator.add(candidate);
+        bindingTargets.add(targetKey(candidate.kind, candidate.target));
+      }
+    },
+    addFacts(facts, includeInBindings = false) {
+      for (const candidate of facts.candidates) {
+        accumulator.add(candidate);
+        if (includeInBindings) bindingTargets.add(targetKey(candidate.kind, candidate.target));
+      }
+      if (includeInBindings) {
+        for (const ref of facts.refs) bindingRefs.add(ref);
+      }
+    },
     finish: () => accumulator.finish(),
-    delta: () => accumulator.delta()
+    delta: () => accumulator.delta(),
+    bindingSelection: () => ({ refs: bindingRefs, targets: bindingTargets })
   };
 }
 
@@ -996,9 +1100,13 @@ function collectCandidates(
   value: unknown,
   output: ModelHandleCandidate[],
   seen: WeakSet<object>,
-  collaborationScope = false
+  collaborationScope = false,
+  refs?: Set<string>
 ): void {
   if (typeof value === 'string') {
+    if (refs) {
+      for (const match of value.matchAll(PERSISTENT_REF_PATTERN)) refs.add(match[0]);
+    }
     collectNestedJson(value, output, seen, collaborationScope);
     for (const match of value.matchAll(WORK_ENVIRONMENT_PATTERN)) {
       pushCandidate(output, { kind: 'workEnvironment', target: match[0] });
@@ -1008,7 +1116,7 @@ function collectCandidates(
   if (Array.isArray(value)) {
     if (seen.has(value)) return;
     seen.add(value);
-    for (const entry of value) collectCandidates(entry, output, seen, collaborationScope);
+    for (const entry of value) collectCandidates(entry, output, seen, collaborationScope, refs);
     return;
   }
   const record = asRecord(value);
@@ -1054,7 +1162,7 @@ function collectCandidates(
       pushCandidate(output, { kind: 'workEnvironment', target: environment });
     }
   }
-  for (const child of Object.values(record)) collectCandidates(child, output, seen, collaborationScope);
+  for (const child of Object.values(record)) collectCandidates(child, output, seen, collaborationScope, refs);
 }
 
 function collectNestedJson(value: string, output: ModelHandleCandidate[], seen: WeakSet<object>, collaborationScope: boolean): void {

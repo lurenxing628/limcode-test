@@ -15,6 +15,8 @@ import {
   modelHandleRef,
   prepareModelHandleCatalog,
   resolveModelToolArguments,
+  scanContextSegmentModelHandles,
+  scanImmutableModelHandleValue,
   UnknownModelHandleReferenceError,
   type ModelHandleCatalog
 } from './modelHandleCatalog';
@@ -40,7 +42,7 @@ import { AutomaticRuntimeDeliveryRouter } from './automaticRuntimeDelivery';
 import { ContentAddressedStore, type ContentObjectMetadata } from './contentAddressedStore';
 import { LogicalMessageContentReader, logicalMessageContentType } from './logicalMessageContent';
 import { ContextSequenceControlPlane, type MaterializedContextStructure } from './contextSequence';
-import { selectContextHandleBindings } from './contextHandleOccurrenceEvidence';
+import { selectContextHandleBindingsFromSelection } from './contextHandleOccurrenceEvidence';
 import { estimateStoredMessageContentTokens } from './contextTokenEstimator';
 import {
   compareGuidancePositions,
@@ -372,6 +374,7 @@ interface CurrentTurnRequestState {
   /** Operation-local immutable root view, reused by native predecessor selection. */
   structure: MaterializedContextStructure;
   references: FrozenCurrentTurnInputReference[];
+  decodedContents: ReadonlyMap<string, string>;
   compressionBoundaryId?: string;
 }
 
@@ -1266,34 +1269,51 @@ export class ReliableAgentLoop {
       this.readNativeRecipeFreeze({ ...input, scopeReset: runtimeStatus.requiresNativeReset, structure })
     ]);
     const conversationId = requireId(materialized.root.conversation_id, 'ContextSequenceRoot.conversation_id');
-    const attachmentCatalogState = await this.modelProvider.projectAttachmentCatalogState(
+    const preparedAttachmentProjection = await this.modelProvider.prepareAttachmentCatalogProjection(
       conversationId,
       materialized.segments.map((segment) => ({ segmentId: segment.segmentId })),
       currentTurnState.references.map(reference => reference.messageRevisionId)
     );
+    const attachmentCatalogState = preparedAttachmentProjection.projectState();
     const attachmentHandles = await this.modelProvider.ensureAttachmentHandles(
       conversationId,
       attachmentCatalogState.catalog
     );
-    const contextInputSources: unknown[] = preparedContext.value!.context.map(segment => segment.content);
-    const handleSources: unknown[] = [
-      ...contextInputSources,
-      attachmentCatalogState.catalog,
-      ...(runtimeStatusCard ? [runtimeStatusCard] : []),
-      input.tools
-    ];
-    for (const reference of currentTurnState.references) {
-      const inputContentObject = await this.requireExisting(
-        'ContentObject',
-        reference.contentObjectId
-      ) as unknown as ContentObjectMetadata;
-      const inputContent = (await this.messageContents.read(inputContentObject)).toString('utf8');
-      handleSources.push(inputContent);
-      if (reference.reinject) contextInputSources.push(inputContent);
+    if (preparedContext.value) {
+      preparedContext.value.preparedAttachments = {
+        conversationId,
+        segmentCount: materialized.segments.length,
+        projection: preparedAttachmentProjection,
+        handles: attachmentHandles
+      };
     }
     const seeds = mergeModelHandleCatalogs(attachmentHandles, runtimeStatus.contextHandles);
     const handleBuilder = createModelHandleCatalogBuilder(seeds);
-    for (const source of handleSources) handleBuilder.add(source);
+    const contextSegments = preparedContext.value!.context;
+    for (let index = 0; index < materialized.segments.length; index += 1) {
+      const segment = materialized.segments[index]!;
+      const content = contextSegments[index]!.content;
+      const facts = scanContextSegmentModelHandles(this.database, segment.segmentId, segment.contentObject.id, content);
+      handleBuilder.addFacts(facts, true);
+    }
+    handleBuilder.add(attachmentCatalogState.catalog);
+    if (runtimeStatusCard) handleBuilder.add(runtimeStatusCard);
+    handleBuilder.addFacts(scanImmutableModelHandleValue(input.tools), true);
+    for (const reference of currentTurnState.references) {
+      const cachedContent = currentTurnState.decodedContents.get(reference.contentObjectId);
+      let inputContent: string;
+      if (cachedContent !== undefined) {
+        inputContent = cachedContent;
+      } else {
+        const inputContentObject = await this.requireExisting(
+          'ContentObject',
+          reference.contentObjectId
+        ) as unknown as ContentObjectMetadata;
+        inputContent = (await this.messageContents.read(inputContentObject)).toString('utf8');
+      }
+      if (reference.reinject) handleBuilder.addForBindings(inputContent);
+      else handleBuilder.add(inputContent);
+    }
     let modelHandleCatalog = handleBuilder.finish();
     const forkIdentity = runtimeStatus.forkIdentity;
     const inheritedCollaboration = forkIdentity ? forkInheritedCollaborationTargets(modelHandleCatalog, forkIdentity) : undefined;
@@ -1320,7 +1340,8 @@ export class ReliableAgentLoop {
     rememberPreparedModelHandleBase(this.database, this.contentStore, preparedModelHandles, runtimeStatus.contextHandles);
     // Tool definitions list switchable environments by W#. Binding them like context input keeps
     // the same reference on the next request, so the tool block stays byte-identical for prompt caching.
-    const inputBindings = selectContextHandleBindings([...contextInputSources, input.tools], preparedModelHandles);
+    const { refs: bindingRefs, targets: bindingTargets } = handleBuilder.bindingSelection();
+    const inputBindings = selectContextHandleBindingsFromSelection(bindingRefs, bindingTargets, preparedModelHandles);
     const establishedInputRefs = new Map(runtimeStatus.contextHandles.entries.map(entry => [entry.ref, entry]));
     const contextHandleInputBindings = { ...inputBindings, entries: inputBindings.entries.filter(entry => {
       const established = establishedInputRefs.get(entry.ref);
@@ -1680,32 +1701,72 @@ export class ReliableAgentLoop {
       ? requireId(firstSegment.id, 'ContextSegment.id')
       : undefined;
     const inputs = await readOrderedTurnInputMessages(this.database, turnId);
+    const decodedContents = new Map<string, string>();
+    if (inputs.length === 0) {
+      return { structure: current, ...(compressionBoundaryId ? { compressionBoundaryId } : {}), references: [], decodedContents };
+    }
     const currentSegmentIds = new Set(current.records.map(record => requireId(record.segment.id, 'ContextSegment.id')));
-    const references: FrozenCurrentTurnInputReference[] = [];
-    for (const { link } of inputs) {
-      const messageId = requireId(link.message_id, 'MessageTurnLink.message_id');
-      const currentLinks = await this.list('MessageCurrentRevisionLink', { message_id: messageId }, 2);
+    const messageIds = inputs.map(({ link }) => requireId(link.message_id, 'MessageTurnLink.message_id'));
+    const currentLinksSnap = await this.database.snapshot(messageIds.map(messageId =>
+      DOMAIN_REPOSITORIES.domain('MessageCurrentRevisionLink').list({ where: { message_id: messageId }, limit: 2 })
+    ));
+    const messageRevisionIds = messageIds.map((messageId, index) => {
+      const currentLinks = rows(currentLinksSnap.snapshot[index]);
       if (currentLinks.length !== 1) throw new Error(`Input Message ${messageId} must have one current revision.`);
-      const messageRevisionId = requireId(currentLinks[0].revision_id, 'MessageCurrentRevisionLink.revision_id');
-      const revision = await this.requireExisting('MessageRevision', messageRevisionId);
-      if (revision.message_id !== messageId || revision.role !== 'user') {
+      return requireId(currentLinks[0].revision_id, 'MessageCurrentRevisionLink.revision_id');
+    });
+    const revisionsSnap = await this.database.snapshot(messageRevisionIds.map(revisionId =>
+      DOMAIN_REPOSITORIES.domain('MessageRevision').get(revisionId)
+    ));
+    const revisions = messageRevisionIds.map((messageRevisionId, index) => {
+      const revision = revisionsSnap.snapshot[index];
+      if (!revision || Array.isArray(revision)) {
+        throw new Error(`MessageRevision ${messageRevisionId} does not exist.`);
+      }
+      if (revision.message_id !== messageIds[index] || revision.role !== 'user') {
         throw new Error(`Current input revision ${messageRevisionId} conflicts with Turn ${turnId}.`);
       }
-      const sources = await listAllDomainRows(this.database, 'ContextSegmentSource', {
-        source_kind: 'message_revision', source_id: messageRevisionId
-      });
-      const presentInCurrentWindow = sources.some(source =>
+      return revision;
+    });
+    const contentObjectIds = revisions.map(revision => requireId(revision.content_object_id, 'MessageRevision.content_object_id'));
+    const uniqueContentObjectIds = [...new Set(contentObjectIds)];
+    const [sourcesPerInput, contentObjectsSnap] = await Promise.all([
+      Promise.all(messageRevisionIds.map(messageRevisionId =>
+        listAllDomainRows(this.database, 'ContextSegmentSource', {
+          source_kind: 'message_revision', source_id: messageRevisionId
+        })
+      )),
+      this.database.snapshot(uniqueContentObjectIds.map(id => DOMAIN_REPOSITORIES.domain('ContentObject').get(id)))
+    ]);
+    const contentObjectsById = new Map<string, ContentObjectMetadata>();
+    const contentMetadataList = uniqueContentObjectIds.map((id, index) => {
+      const row = contentObjectsSnap.snapshot[index];
+      if (!row || Array.isArray(row)) throw new Error(`ContentObject ${id} does not exist.`);
+      const metadata = row as unknown as ContentObjectMetadata;
+      contentObjectsById.set(id, metadata);
+      return metadata;
+    });
+    const readBuffers = await this.messageContents.readMany(contentMetadataList);
+    const buffersById = new Map<string, Buffer>();
+    uniqueContentObjectIds.forEach((id, index) => {
+      const buffer = readBuffers[index]!;
+      buffersById.set(id, buffer);
+      decodedContents.set(id, buffer.toString('utf8'));
+    });
+    const references: FrozenCurrentTurnInputReference[] = messageIds.map((messageId, index) => {
+      const messageRevisionId = messageRevisionIds[index]!;
+      const contentObjectId = contentObjectIds[index]!;
+      const contentObject = contentObjectsById.get(contentObjectId)!;
+      const content = buffersById.get(contentObjectId)!;
+      const presentInCurrentWindow = sourcesPerInput[index]!.some(source =>
         currentSegmentIds.has(requireId(source.segment_id, 'ContextSegmentSource.segment_id')));
-      const contentObjectId = requireId(revision.content_object_id, 'MessageRevision.content_object_id');
-      const contentObject = await this.requireExisting('ContentObject', contentObjectId) as unknown as ContentObjectMetadata;
-      const content = await this.messageContents.read(contentObject);
-      references.push({
+      return {
         kind: 'current_turn_input', messageId, messageRevisionId, contentObjectId,
         estimatedTokens: estimateStoredMessageContentTokens(content, logicalMessageContentType(contentObject.content_type)),
         reinject: !presentInCurrentWindow
-      });
-    }
-    return { structure: current, ...(compressionBoundaryId ? { compressionBoundaryId } : {}), references };
+      };
+    });
+    return { structure: current, ...(compressionBoundaryId ? { compressionBoundaryId } : {}), references, decodedContents };
   }
 
   private async readRuntimeStatusCard(turnId: string): Promise<{
@@ -3452,16 +3513,43 @@ export class ReliableAgentLoop {
     }
   }
 
-  /** Decode only visited recipes, including compression candidates before an ordinary boundary. */
+  /** Decode only visited recipes, growing batch size across a page so 1-item hits stay minimal. */
   private async *readNewestModelRequestRecipes(turnId: string): AsyncGenerator<{
     request: DomainRow;
     recipe: { [key: string]: PlainJsonValue };
   }> {
-    for await (const request of this.readNewestHistoryRows('ModelRequest', turnId)) {
-      const requestId = requireId(request.id, 'ModelRequest.id');
-      const recipe = (await this.readModelRequestRecipes([request])).get(requestId);
-      if (!recipe) throw new Error(`ModelRequest ${requestId} recipe batch lost its request.`);
-      yield { request, recipe };
+    const repository = DOMAIN_REPOSITORIES.domain('ModelRequest');
+    let keyset: RepositoryKeysetCursor | undefined;
+    while (true) {
+      const snapshot = await this.database.snapshot([repository.list({
+        where: { turn_id: turnId },
+        orderBy: { column: 'request_seq', direction: 'desc' },
+        ...(keyset ? { keyset } : {}),
+        limit: REQUEST_HISTORY_PAGE_SIZE
+      })]);
+      const page = rows(snapshot.snapshot[0]);
+      let offset = 0;
+      let batchSize = 1;
+      while (offset < page.length) {
+        const chunk = page.slice(offset, offset + batchSize);
+        const recipes = await this.readModelRequestRecipes(chunk);
+        for (const request of chunk) {
+          const requestId = requireId(request.id, 'ModelRequest.id');
+          const recipe = recipes.get(requestId);
+          if (!recipe) throw new Error(`ModelRequest ${requestId} recipe batch lost its request.`);
+          yield { request, recipe };
+        }
+        offset += chunk.length;
+        batchSize = Math.min(page.length - offset, Math.max(4, batchSize * 4));
+      }
+      if (page.length < REQUEST_HISTORY_PAGE_SIZE) return;
+      const last = page[page.length - 1]!;
+      keyset = {
+        column: 'request_seq',
+        value: requirePositiveInteger(last.request_seq, 'ModelRequest.request_seq'),
+        id: requireId(last.id, 'ModelRequest.id'),
+        direction: 'before'
+      };
     }
   }
 
@@ -3590,6 +3678,44 @@ export class ReliableAgentLoop {
       requireId(link.turn_intent_id, 'ChildExecutionIntentLink.turn_intent_id')
     ));
     const candidates = queued.filter((intent) => !childIntentIds.has(requireId(intent.id, 'TurnIntent.id')));
+    if (candidates.length === 0) return null;
+    const revisionsPerCandidate = await Promise.all(candidates.map((candidate) =>
+      listAllDomainRows(this.database, 'TurnIntentRevision', { intent_id: requireId(candidate.id, 'TurnIntent.id') })
+    ));
+    const currentRevisions = candidates.map((candidate, index) => {
+      const intentId = requireId(candidate.id, 'TurnIntent.id');
+      const revisions = revisionsPerCandidate[index]!;
+      if (revisions.length === 0) throw new Error(`Queued TurnIntent ${intentId} has no frozen revision.`);
+      const current = [...revisions].sort((left, right) =>
+        compareInteger(right.revision_seq, left.revision_seq)
+      )[0]!;
+      return {
+        candidate,
+        revisions,
+        contentObjectId: requireId(current.content_object_id, 'TurnIntentRevision.content_object_id')
+      };
+    });
+    const uniqueContentObjectIds = [...new Set(currentRevisions.map(item => item.contentObjectId))];
+    const contentSnap = await this.database.snapshot(uniqueContentObjectIds.map(id =>
+      DOMAIN_REPOSITORIES.domain('ContentObject').get(id)
+    ));
+    const contentById = new Map<string, DomainRow>();
+    const envelopeIds: string[] = [];
+    const envelopeMetadata: ContentObjectMetadata[] = [];
+    uniqueContentObjectIds.forEach((id, index) => {
+      const row = contentSnap.snapshot[index];
+      if (!row || Array.isArray(row)) throw new Error(`ContentObject ${id} does not exist.`);
+      contentById.set(id, row);
+      if (row.content_type === TURN_INTENT_ENVELOPE_CONTENT_TYPE) {
+        envelopeIds.push(id);
+        envelopeMetadata.push(row as unknown as ContentObjectMetadata);
+      }
+    });
+    const envelopeBytes = envelopeMetadata.length > 0 ? await this.contentStore.readMany(envelopeMetadata) : [];
+    const envelopeById = new Map<string, unknown>();
+    envelopeIds.forEach((id, index) => {
+      envelopeById.set(id, JSON.parse(envelopeBytes[index]!.toString('utf8')) as unknown);
+    });
     const boundaryInputs: Array<{
       intent: DomainRow;
       kind: 'guidance' | 'runtime_continuation';
@@ -3597,17 +3723,8 @@ export class ReliableAgentLoop {
       hold: 'none' | 'paused';
       revisionIds: string[];
     }> = [];
-    for (const candidate of candidates) {
-      const intentId = requireId(candidate.id, 'TurnIntent.id');
-      const revisions = await listAllDomainRows(this.database, 'TurnIntentRevision', { intent_id: intentId });
-      if (revisions.length === 0) throw new Error(`Queued TurnIntent ${intentId} has no frozen revision.`);
-      const current = [...revisions].sort((left, right) =>
-        compareInteger(right.revision_seq, left.revision_seq)
-      )[0]!;
-      const contentObject = await this.requireExisting(
-        'ContentObject',
-        requireId(current.content_object_id, 'TurnIntentRevision.content_object_id')
-      );
+    for (const { candidate, revisions, contentObjectId } of currentRevisions) {
+      const contentObject = contentById.get(contentObjectId)!;
       if (contentObject.content_type !== TURN_INTENT_ENVELOPE_CONTENT_TYPE) {
         boundaryInputs.push({
           intent: candidate,
@@ -3618,10 +3735,7 @@ export class ReliableAgentLoop {
         });
         continue;
       }
-      const metadata = contentObject as unknown as ContentObjectMetadata;
-      const envelopeValue = JSON.parse(
-        (await this.contentStore.read(metadata)).toString('utf8')
-      ) as unknown;
+      const envelopeValue = envelopeById.get(contentObjectId);
       const envelope = parseInputTurnIntentEnvelope(envelopeValue);
       if (envelope) {
         boundaryInputs.push({

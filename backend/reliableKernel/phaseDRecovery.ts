@@ -149,7 +149,12 @@ export class PhaseDRecoveryScanner {
    */
   public async reconcileCommittedFacts(
     signal?: AbortSignal,
-    options: { conversationId?: string; acquisition?: ConversationOwnershipAcquisition } = {}
+    options: {
+      conversationId?: string;
+      acquisition?: ConversationOwnershipAcquisition;
+      receipts?: boolean;
+      toolFinalization?: boolean;
+    } = {}
   ): Promise<{
     receipts: number;
     toolResults: number;
@@ -157,7 +162,10 @@ export class PhaseDRecoveryScanner {
   }> {
     const gate = new ConversationOwnershipGate(this.database, options.acquisition ?? 'owned');
     try {
-      return await this.reconcileCommittedFactsWithGate(signal, options.conversationId, gate);
+      return await this.reconcileCommittedFactsWithGate(signal, options.conversationId, gate, {
+        receipts: options.receipts ?? true,
+        toolFinalization: options.toolFinalization ?? true
+      });
     } finally {
       await gate.releaseClaimed();
     }
@@ -178,16 +186,23 @@ export class PhaseDRecoveryScanner {
   private async reconcileCommittedFactsWithGate(
     signal: AbortSignal | undefined,
     conversationId: string | undefined,
-    gate: ConversationOwnershipGate
+    gate: ConversationOwnershipGate,
+    passes: { receipts: boolean; toolFinalization: boolean } = { receipts: true, toolFinalization: true }
   ): Promise<{
     receipts: number;
     toolResults: number;
     failed: number;
   }> {
     signal?.throwIfAborted();
-    const receiptResult = await this.reconcileReceiptCandidates(signal, conversationId, gate);
+    const receiptResult = passes.receipts
+      ? await this.reconcileReceiptCandidates(signal, conversationId, gate)
+      : { receipts: 0, failed: 0 };
     let toolResults = 0;
     let failed = receiptResult.failed;
+
+    if (!passes.toolFinalization) {
+      return { receipts: receiptResult.receipts, toolResults, failed };
+    }
 
     const activeTurns = await listAllDomainRows(this.database, 'Turn', {
       status: 'active',
