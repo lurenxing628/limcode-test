@@ -2841,14 +2841,55 @@ async function inspectSourceContentReferences(source: Database.Database, binding
     }>;
     if (!rows.length) break;
     after = rows[rows.length - 1].position;
-    for (const row of rows) {
+    signal?.throwIfAborted();
+    const parsedObjects = rows.map((row) => {
+      try { return requireCasObjectIdentity(row); }
+      catch { return undefined; }
+    });
+    const validIndexes: number[] = [];
+    const validObjects: ReturnType<typeof requireCasObjectIdentity>[] = [];
+    for (let index = 0; index < parsedObjects.length; index += 1) {
+      const object = parsedObjects[index];
+      if (!object) continue;
+      validIndexes.push(index);
+      validObjects.push(object);
+    }
+    let prefetchedBytes: Array<Buffer | undefined> | undefined;
+    if (validObjects.length > 0) {
+      try {
+        const objects = options.sourceObjects;
+        let batch: Array<Buffer | undefined> | undefined;
+        if (objects?.readPackedBytesBatch) {
+          batch = await objects.readPackedBytesBatch(validObjects);
+        } else if (!objects && options.sourceAccess) {
+          batch = await options.sourceAccess.readBytesBatch(validObjects);
+        } else if (!objects && options.sourcePacked?.readBytesBatch) {
+          batch = await options.sourcePacked.readBytesBatch(validObjects);
+        }
+        if (batch) {
+          prefetchedBytes = new Array<Buffer | undefined>(rows.length);
+          for (let index = 0; index < validIndexes.length; index += 1) {
+            prefetchedBytes[validIndexes[index]!] = batch[index];
+          }
+        }
+      } catch {
+        signal?.throwIfAborted();
+        // A corrupt object in the page falls back to per-row reads so intact siblings are still inspected.
+        prefetchedBytes = undefined;
+      }
+    }
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index]!;
       signal?.throwIfAborted();
+      const object = parsedObjects[index];
+      if (!object) continue;
       let bytes: Buffer | undefined;
       try {
-        const object = requireCasObjectIdentity(row);
         const objects = options.sourceObjects;
-        bytes = objects ? await objects.readPackedBytes?.(object)
-          : options.sourceAccess ? await options.sourceAccess.readBytes(object) : await options.sourcePacked?.readBytes(object);
+        bytes = prefetchedBytes !== undefined
+          ? prefetchedBytes[index]
+          : objects ? await objects.readPackedBytes?.(object)
+            : options.sourceAccess ? await options.sourceAccess.readBytes(object) : await options.sourcePacked?.readBytes(object);
         if (!bytes) {
           const handle = objects ? await objects.open(object)
             : await fs.open(looseCasObjectLocation(binding.paths.casRootPath, object).absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW);

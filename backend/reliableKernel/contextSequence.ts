@@ -21,7 +21,12 @@ import {
 } from './repositories';
 import { listAllDomainRows } from './repositoryPagination';
 import { RuntimeDatabase } from './runtimeDatabase';
-import type { ContextContentMaterializationRecord, ContextModelSource, ContextReminderAuthoritySource } from './databaseWorkerProtocol';
+import type {
+  ContextContentMaterializationOptions,
+  ContextContentMaterializationRecord,
+  ContextModelSource,
+  ContextReminderAuthoritySource
+} from './databaseWorkerProtocol';
 import { estimateStoredModelFacingWindowTokens } from './modelFacingContextProjection';
 import { currentExecutionLeaseFence } from './executionLeaseFence';
 import {
@@ -136,6 +141,8 @@ export interface MaterializedContextSegment {
   sourceClaudeThinkingBinding?: 'drop_block' | 'strip_thinking';
   contentObject: ContentObjectMetadata;
   content: Buffer;
+  /** True only when caller explicitly supplied knownBodyContentObjectIds and ordinary segment bytes were omitted. */
+  contentOmitted?: true;
 }
 
 export interface ContextMutationPlan {
@@ -204,6 +211,7 @@ export interface MaterializedContext {
   root: DomainRow;
   segments: MaterializedContextSegment[];
   snapshotCommitSeq: string;
+  omittedBodyContentObjectIds?: string[];
 }
 
 export interface ContextOrphanToolPairRepairReport {
@@ -1284,28 +1292,42 @@ export class ContextSequenceControlPlane {
     };
   }
 
-  public async materialize(rootId: string): Promise<MaterializedContext> {
-    const barrier = await this.database.materializeContextContent(requireId(rootId, 'rootId'));
+  public async materialize(
+    rootId: string,
+    options?: ContextContentMaterializationOptions
+  ): Promise<MaterializedContext> {
+    const barrier = await this.database.materializeContextContent(requireId(rootId, 'rootId'), options);
     this.observeMetrics({ kind: 'materialize', mode: 'content', count: 1 });
     return {
       root: barrier.snapshot.root,
       segments: await materializeContextSegments(barrier.snapshot.records, this.messageContents),
-      snapshotCommitSeq: barrier.snapshotCommitSeq
+      snapshotCommitSeq: barrier.snapshotCommitSeq,
+      ...(barrier.snapshot.omittedBodyContentObjectIds !== undefined
+        ? { omittedBodyContentObjectIds: barrier.snapshot.omittedBodyContentObjectIds }
+        : {})
     };
   }
 
   /** Both views share one validated worker snapshot; provenance is never reused across reads. */
-  public async materializeWithStructure(rootId: string): Promise<{
+  public async materializeWithStructure(
+    rootId: string,
+    options?: ContextContentMaterializationOptions
+  ): Promise<{
     structure: MaterializedContextStructure;
     content: MaterializedContext;
   }> {
-    const barrier = await this.database.materializeContextContent(requireId(rootId, 'rootId'));
+    const barrier = await this.database.materializeContextContent(requireId(rootId, 'rootId'), options);
     this.observeMetrics({ kind: 'materialize', mode: 'content', count: 1 });
-    const { root, records } = barrier.snapshot;
+    const { root, records, omittedBodyContentObjectIds } = barrier.snapshot;
     const { snapshotCommitSeq } = barrier;
     return {
       structure: { root, records, snapshotCommitSeq },
-      content: { root, segments: await materializeContextSegments(records, this.messageContents), snapshotCommitSeq }
+      content: {
+        root,
+        segments: await materializeContextSegments(records, this.messageContents),
+        snapshotCommitSeq,
+        ...(omittedBodyContentObjectIds !== undefined ? { omittedBodyContentObjectIds } : {})
+      }
     };
   }
 
@@ -2924,11 +2946,13 @@ async function materializeContextSegments(records: ContextContentMaterialization
     ...(record.sourceReminderAuthority ? { sourceReminderAuthority: record.sourceReminderAuthority } : {}),
     ...(record.sourceClaudeThinkingBinding ? { sourceClaudeThinkingBinding: record.sourceClaudeThinkingBinding } : {}),
     contentObject: asContentObjectMetadata(record.contentObject),
-    content: bufferView(record.content)
+    content: bufferView(record.content),
+    ...(record.contentOmitted ? { contentOmitted: true as const } : {})
   }));
   for (const segment of segments) {
     if (segment.contentObject.content_type === NATIVE_MESSAGE_COMPOSITION_CONTENT_TYPE) {
       segment.content = await messageContents.read(segment.contentObject);
+      delete segment.contentOmitted;
     }
   }
   return segments;

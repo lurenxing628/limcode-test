@@ -16,6 +16,7 @@ const seedPaths = [
   'backend/reliableKernel/databaseWorker.js',
   'backend/reliableKernel/packedCasWorker.js',
   'backend/reliableKernel/processWrapper.js',
+  'backend/reliableKernel/runtimeBackupWorker.js',
   'backend/reliableKernel/runtimeSnapshotAuditWorker.js',
   'backend/reliableKernel/runtimeSnapshotUpgradeWorker.js',
   'backend/reliableKernel/runtimeDataSetFactsWorker.js',

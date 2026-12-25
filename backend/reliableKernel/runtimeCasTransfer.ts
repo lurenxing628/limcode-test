@@ -274,16 +274,19 @@ export class LocalCasTransferSession {
       }
     }
 
-    for (const index of looseFallbackIndexes) {
-      const row = rows[index];
-      if (skippedTargetPacked[index]) {
-        const packedTarget = await this.targetPackedRead(row);
-        if (packedTarget !== undefined) {
-          uniqueResults[index] = 'reused';
-          continue;
+    const skippedRecheckIndexes = looseFallbackIndexes.filter((index) => skippedTargetPacked[index]);
+    if (skippedRecheckIndexes.length > 0) {
+      const rechecked = await this.targetPackedReadBatch(skippedRecheckIndexes.map((index) => rows[index]));
+      for (let index = 0; index < skippedRecheckIndexes.length; index += 1) {
+        if (rechecked[index] !== undefined) {
+          uniqueResults[skippedRecheckIndexes[index]] = 'reused';
         }
       }
-      uniqueResults[index] = await this.transferFromLooseOrSourceObjects(row, targetFiles[index]);
+    }
+
+    for (const index of looseFallbackIndexes) {
+      if (uniqueResults[index] !== undefined) continue;
+      uniqueResults[index] = await this.transferFromLooseOrSourceObjects(rows[index], targetFiles[index]);
     }
 
     const results = new Array<'reused' | 'copied' | 'linked' | 'verified'>(inputRows.length);

@@ -22,7 +22,6 @@ import { isCrossConversationFollowup } from './collaborationScope';
 import { collaborationMessageWakePolicy } from './collaborationWake';
 import type { ContentAddressedStore } from './contentAddressedStore';
 import { isRuntimeMaintenanceTurn } from './maintenanceTurn';
-import { listAllDomainRows } from './repositoryPagination';
 import { RuntimeDatabase } from './runtimeDatabase';
 import { childExecutionLatestTurnSteps, childTaskRequestingParentTurn, childRuntimeTaskContinuationLineage, runtimeDeliverySourceTurn } from './childTaskTurn';
 
@@ -117,23 +116,23 @@ export class AutomaticRuntimeDeliveryRouter {
     modelRequestId: string,
     fenceId: string
   ): Promise<'established' | 'refused' | 'routed_delivery_raced'> {
-    const existing = await this.list('TurnFinalOutputFence', { turn_id: turnId }, 2);
-    if (existing.length > 1) throw new Error(`Turn ${turnId} has multiple final-output fences.`);
-    if (existing.length === 1) {
-      assertFinalFenceReplay(existing[0], fenceId, turnId, modelRequestId);
+    const bundle = (await this.database.readFinalOutputFenceBundle({ turnId, modelRequestId })).snapshot;
+    if (bundle.fences.length > 1) throw new Error(`Turn ${turnId} has multiple final-output fences.`);
+    if (bundle.fences.length === 1) {
+      assertFinalFenceReplay(bundle.fences[0], fenceId, turnId, modelRequestId);
       return 'established';
     }
-    const [turn, request] = await Promise.all([
-      this.requireExisting('Turn', turnId),
-      this.requireExisting('ModelRequest', modelRequestId)
-    ]);
+    const turn = bundle.turn;
+    if (!turn) throw new Error(`Turn ${turnId} does not exist.`);
+    const request = bundle.modelRequest;
+    if (!request) throw new Error(`ModelRequest ${modelRequestId} does not exist.`);
     if (turn.status !== 'active' || request.turn_id !== turnId || request.status !== 'terminal') {
       return 'refused';
     }
     // Legacy rule: a final-output fence requires a no-tool-call request. The native exception must
     // atomically prove every candidate-linked call terminal, context-closed and server-admitted —
     // anything less stays fail-closed and the Turn continues with a carrier request instead.
-    const sourceLinks = await this.list('ToolCallSourceLink', { model_request_id: modelRequestId }, 500);
+    const sourceLinks = bundle.toolCallSourceLinks;
     let callGuardSteps: RepositoryTransactionStep[];
     if (sourceLinks.length === 0) {
       callGuardSteps = [
@@ -145,7 +144,7 @@ export class AutomaticRuntimeDeliveryRouter {
       callGuardSteps = proof;
     }
     const pendingWhere = { target_turn_id: turnId, phase: 'current_turn', state: 'pending' };
-    const pending = await listAllDomainRows(this.database, 'RuntimeDelivery', pendingWhere);
+    const pending = bundle.pendingDeliveries;
     const routed: DomainRow[] = [];
     for (const delivery of pending) {
       if (!await this.isRoutedInto(delivery, turnId)) return 'refused';

@@ -6,6 +6,7 @@ import { buildSync } from 'esbuild';
 export const BOOT_CRITICAL_WORKERS = Object.freeze({
   'backend/reliableKernel/databaseWorker': 'backend/reliableKernel/databaseWorker.ts',
   'backend/reliableKernel/packedCasWorker': 'backend/reliableKernel/packedCasWorker.ts',
+  'backend/reliableKernel/runtimeBackupWorker': 'backend/reliableKernel/runtimeBackupWorker.ts',
   'backend/reliableKernel/runtimeSnapshotAuditWorker': 'backend/reliableKernel/runtimeSnapshotAuditWorker.ts',
   'backend/reliableKernel/runtimeSnapshotUpgradeWorker': 'backend/reliableKernel/runtimeSnapshotUpgradeWorker.ts',
   'backend/reliableKernel/runtimeDataSetFactsWorker': 'backend/reliableKernel/runtimeDataSetFactsWorker.ts',

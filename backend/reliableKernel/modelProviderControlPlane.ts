@@ -1,5 +1,9 @@
 import { readOrderedTurnInputMessages } from './turnInputMessages';
-import { LogicalMessageContentReader, logicalMessageContentType } from './logicalMessageContent';
+import {
+  LogicalMessageContentReader,
+  logicalMessageContentType,
+  NATIVE_MESSAGE_COMPOSITION_CONTENT_TYPE
+} from './logicalMessageContent';
 import { resolveFrozenToolDefinitions } from './frozenToolDefinitions';
 import type { ReliableAgentToolDefinition } from './agentLoop';
 import { frozenRecipeAttachmentHandles, preparedFrozenModelHandleCatalog,
@@ -99,7 +103,9 @@ import {
   applyRequestCompressionSettings,
   readRequestSettings,
   readRequestTurnAuthority,
-  type CompressionSettingsAuthority
+  type CompressionSettingsAuthority,
+  type RequestCompressionSettings,
+  type RequestGenerationSettings
 } from './requestCompressionSettings';
 import {
   ExecutionHandoffError,
@@ -790,8 +796,28 @@ export class ModelProviderControlPlane {
   ): Promise<PlainJsonValue | undefined> {
     if (!this.compressionSettingsAuthority) return undefined;
     const model = frozenModelSelection(authority);
-    const generation = await this.compressionSettingsAuthority.loadRequestGenerationSettings?.(model, requireId(conversationId, 'conversationId'));
-    const selected = await this.compressionSettingsAuthority.loadRequestCompressionSettings(model, generation?.generationConfig);
+    const combinedAuthority = this.compressionSettingsAuthority as CompressionSettingsAuthority & {
+      loadRequestGenerationAndCompressionSettings?(
+        model: ReturnType<typeof frozenModelSelection>,
+        conversationId: string
+      ): Promise<{ generation: RequestGenerationSettings; compression: RequestCompressionSettings }>;
+    };
+    let generation: RequestGenerationSettings | undefined;
+    let selected: RequestCompressionSettings;
+    if (typeof combinedAuthority.loadRequestGenerationAndCompressionSettings === 'function') {
+      const combined = await combinedAuthority.loadRequestGenerationAndCompressionSettings(
+        model,
+        requireId(conversationId, 'conversationId')
+      );
+      generation = combined.generation;
+      selected = combined.compression;
+    } else {
+      generation = await this.compressionSettingsAuthority.loadRequestGenerationSettings?.(
+        model,
+        requireId(conversationId, 'conversationId')
+      );
+      selected = await this.compressionSettingsAuthority.loadRequestCompressionSettings(model, generation?.generationConfig);
+    }
     const snapshot = normalizePlainJson({ requestCompression: selected, ...(generation ? { requestGeneration: generation } : {}) }, '请求设置');
     applyRequestCompressionSettings(authority, snapshot);
     return snapshot;
@@ -1052,7 +1078,13 @@ export class ModelProviderControlPlane {
       throw new TypeError('Ordinary prepared Context cannot supply a compression request.');
     }
     const materializeStartedAt = !reusable && this.database.performanceMetrics ? performance.now() : undefined;
-    const materialized = reusable ?? await this.context.materialize(rootId);
+    const pinnedBodies = reusable ? undefined : this.pinDecodedContextBodies();
+    const materialized = reusable ?? await this.context.materialize(
+      rootId,
+      pinnedBodies && pinnedBodies.size > 0
+        ? { knownBodyContentObjectIds: [...pinnedBodies.keys()] }
+        : undefined
+    );
     if (materializeStartedAt !== undefined) {
       this.database.recordPerformanceMetric({
         kind: 'context.materialize',
@@ -1110,7 +1142,11 @@ export class ModelProviderControlPlane {
     const nativeAdmittedCallIds = isRecord(recipe) && isRecord(recipe.nativeResponses)
       ? await this.listNativeAdmittedProviderCallIds(contextConversationId, providerSegments)
       : undefined;
-    const providerContext = reusable?.context ?? providerContextSegments(providerSegments as readonly MaterializedContextSegment[]);
+    const providerContext = reusable?.context ?? resolveProviderContextSegments(
+      this.database,
+      providerSegments as readonly MaterializedContextSegment[],
+      pinnedBodies
+    );
     if (isRecord(recipe) && recipe.sourceReplay !== undefined
       && recipe.sourceReplay !== 'immutable_provenance') {
       throw new TypeError('Unsupported compression source replay policy.');
@@ -1212,14 +1248,21 @@ export class ModelProviderControlPlane {
     return this.buildFullRequest(modelRequestId, stats.attemptSeq, stats.socketGeneration);
   }
 
+  /** Pin current decoded immutable ordinary segment strings before requesting incremental Context materialization. */
+  public pinDecodedContextBodies(): ReadonlyMap<string, string> {
+    return decodedContextBodyCacheFor(this.database)?.snapshot() ?? new Map<string, string>();
+  }
+
   /** Decode once, retaining strings and metadata, never a second copy of the Context bytes. */
   public prepareOrdinaryRequestContext(
-    materialized: MaterializedContext, prepared: PreparedOrdinaryRequestContext = {}
+    materialized: MaterializedContext,
+    prepared: PreparedOrdinaryRequestContext = {},
+    pinnedBodies?: ReadonlyMap<string, string>
   ): PreparedOrdinaryRequestContext {
     prepared.value = {
       root: materialized.root,
       segments: materialized.segments.map(({ content: _content, ...metadata }) => metadata),
-      context: providerContextSegments(materialized.segments)
+      context: resolveProviderContextSegments(this.database, materialized.segments, pinnedBodies)
     };
     this.preparedContexts.add(prepared);
     return prepared;
@@ -1254,9 +1297,15 @@ export class ModelProviderControlPlane {
     const recipe = normalizeModelRequestRecipe(command.recipe, 'ModelRequest preview recipe');
     if (isCompressionRecipe(recipe)) throw new TypeError('Ordinary request preview cannot use a compression recipe.');
     const reusable = this.ordinaryRequestContext(contextRootId, preparedContext);
+    const pinnedBodies = reusable ? undefined : this.pinDecodedContextBodies();
     const [frozen, materialized] = await Promise.all([
       readRequestTurnAuthority(this.database, this.contentStore, authoritySnapshotId, turnId, command.settingsSnapshotContentObjectId),
-      reusable ?? this.context.materialize(contextRootId)
+      reusable ?? this.context.materialize(
+        contextRootId,
+        pinnedBodies && pinnedBodies.size > 0
+          ? { knownBodyContentObjectIds: [...pinnedBodies.keys()] }
+          : undefined
+      )
     ]);
     if (requireId(materialized.root.conversation_id, 'ContextSequenceRoot.conversation_id') !== frozen.conversationId) {
       throw new Error('Preview Context projection belongs to another Conversation.');
@@ -1277,7 +1326,11 @@ export class ModelProviderControlPlane {
       'ModelRequest preview recipe.attachmentCatalogState'
     );
     const providerContext = reusable?.context
-      ?? providerContextSegments(materialized.segments as readonly MaterializedContextSegment[]);
+      ?? resolveProviderContextSegments(
+        this.database,
+        materialized.segments as readonly MaterializedContextSegment[],
+        pinnedBodies
+      );
     assertAttachmentProjectionCoverage(attachmentCatalogState.catalog, [
       ...providerContext,
       ...(requestAddenda.requestAddenda?.currentTurnInputs ?? [])
@@ -1638,8 +1691,7 @@ export class ModelProviderControlPlane {
       const identity = await this.openSocketGeneration(
         modelRequestId,
         attemptSeq,
-        stats,
-        requireId(request.turn_id, 'ModelRequest.turn_id')
+        stats
       );
       let lastObservedStreamSeq = 0n;
       const attemptStartedAt = this.epochNow();
@@ -2543,69 +2595,39 @@ export class ModelProviderControlPlane {
   private async openSocketGeneration(
     modelRequestId: string,
     attemptSeq: bigint,
-    expectedStats: StreamStats,
-    knownTurnId?: string
+    expectedStats: StreamStats
   ): Promise<StreamIdentity> {
-    // Same heartbeat-tolerant retry as terminalizeRequest: the full stats assert guards identity,
-    // a benign metadata write between the bundle read and the transaction must not force a stale
-    // stream error while the identity is provably unchanged.
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const bundle = await this.readRequestBundle(modelRequestId, attemptSeq, knownTurnId);
-      if (bundle.request.status === 'terminal' || bundle.fence) throw new Error('Terminal ModelRequest cannot open a socket.');
-      if (bundle.turn.status !== 'active') {
+    const result = await this.database.openSocketGeneration({
+      modelRequestId,
+      attemptSeq,
+      expectedStats: {
+        attemptSeq: expectedStats.attemptSeq,
+        socketGeneration: expectedStats.socketGeneration,
+        retryReason: expectedStats.retryReason,
+        ...(expectedStats.retryMaxAttempts !== undefined ? { retryMaxAttempts: expectedStats.retryMaxAttempts } : {}),
+        ...(expectedStats.retryDelayMs !== undefined ? { retryDelayMs: expectedStats.retryDelayMs } : {}),
+        ...(expectedStats.retryNotBeforeAt !== undefined ? { retryNotBeforeAt: expectedStats.retryNotBeforeAt } : {}),
+        ...(expectedStats.retryConfiguredDelayMs !== undefined ? { retryConfiguredDelayMs: expectedStats.retryConfiguredDelayMs } : {}),
+        ...(expectedStats.retryProviderDelayMs !== undefined ? { retryProviderDelayMs: expectedStats.retryProviderDelayMs } : {}),
+        ...(expectedStats.retryForced !== undefined ? { retryForced: expectedStats.retryForced } : {})
+      },
+      now: this.timestamp()
+    });
+    if (!result.opened) {
+      if (result.reason === 'terminal') {
+        throw new Error('Terminal ModelRequest cannot open a socket.');
+      }
+      if (result.reason === 'turn_not_active') {
         await this.cancelCurrentRequest(modelRequestId, 'turn-not-active');
         throw new Error('ModelRequest parent Turn is not active.');
       }
-      const currentStats = parseStreamStats(bundle.request.stream_stats_json);
-      if (!sameStats(currentStats, expectedStats) || currentStats.attemptSeq !== attemptSeq.toString()) {
-        throw staleStreamError('ModelRequest identity changed before socket open.');
-      }
-      const socketGeneration = decimalBigInt(currentStats.socketGeneration, 'socketGeneration') + 1n;
-      const nextStats: StreamStats = { ...currentStats, socketGeneration: socketGeneration.toString() };
-      delete nextStats.retryNotBeforeAt;
-      delete nextStats.retryDelayMs;
-      delete nextStats.retryConfiguredDelayMs;
-      delete nextStats.retryProviderDelayMs;
-      delete nextStats.retryForced;
-      delete nextStats.lastStreamSeq;
-      delete nextStats.lastStreamEventAt;
-      const now = this.timestamp();
-      try {
-        await this.database.transaction([
-          DOMAIN_REPOSITORIES.domain('Turn').assert(requireId(bundle.turn.id, 'Turn.id'), { status: 'active' }),
-          DOMAIN_REPOSITORIES.domain('ModelRequest').assert(modelRequestId, {
-            status: bundle.request.status,
-            stream_stats_json: bundle.request.stream_stats_json
-          }),
-          DOMAIN_REPOSITORIES.domain('ModelStreamFence').assertNone({ model_request_id: modelRequestId }),
-          DOMAIN_REPOSITORIES.domain('Attempt').assert(requireId(bundle.attempt.id, 'Attempt.id'), {
-            operation_id: bundle.operation.id,
-            attempt_seq: attemptSeq
-          }),
-          DOMAIN_REPOSITORIES.domain('Attempt').update(requireId(bundle.attempt.id, 'Attempt.id'), {
-            status: 'running', updated_at: now
-          }),
-          DOMAIN_REPOSITORIES.domain('Operation').update(requireId(bundle.operation.id, 'Operation.id'), {
-            status: 'running', updated_at: now
-          }),
-          DOMAIN_REPOSITORIES.domain('ModelRequest').update(modelRequestId, {
-            status: 'streaming', stream_stats_json: nextStats, updated_at: now
-          })
-        ]);
-        return { attemptSeq, socketGeneration, stats: nextStats };
-      } catch (error) {
-        if (!isAssertionFailure(error)) throw error;
-        if (attempt === 2) {
-          const latest = await this.requireDomain('ModelRequest', modelRequestId);
-          const latestTurn = await this.requireDomain('Turn', requireId(latest.turn_id, 'ModelRequest.turn_id'));
-          if (latestTurn.status !== 'active' && latest.status !== 'terminal') {
-            await this.cancel(modelRequestId, 'turn-not-active');
-          }
-          throw staleStreamError('ModelRequest identity changed before socket open.');
-        }
-      }
+      throw staleStreamError('ModelRequest identity changed before socket open.');
     }
-    throw staleStreamError('ModelRequest identity changed before socket open.');
+    return {
+      attemptSeq: decimalBigInt(result.attemptSeq, 'attemptSeq'),
+      socketGeneration: decimalBigInt(result.socketGeneration, 'socketGeneration'),
+      stats: parseStreamStats(result.stats)
+    };
   }
 
   private async createTransientRetry(
@@ -3727,17 +3749,147 @@ function compressionRequestSegments<T>(
   return segments.slice(0, count as number);
 }
 
-function providerContextSegments(segments: readonly MaterializedContextSegment[]): FullProviderRequest['context'] {
-  return segments.map(segment => ({
-    segmentId: segment.segmentId,
-    segmentKind: segment.segmentKind,
-    messageRole: segment.messageRole,
-    ...(segment.modelSource ? { modelSource: segment.modelSource } : {}),
-    ...(segment.sourceRecipeObjectId ? { sourceRecipeObjectId: segment.sourceRecipeObjectId } : {}),
-    ...(segment.sourceModelRequestId ? { sourceModelRequestId: segment.sourceModelRequestId } : {}),
-    contentType: logicalMessageContentType(segment.contentObject.content_type),
-    content: decodeUtf8Exact(segment.content, `ContextSegment ${segment.segmentId}`)
-  }));
+const DECODED_CONTEXT_BODY_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+const DECODED_CONTEXT_BODY_CACHE_MAX_ENTRIES = 4096;
+
+interface DecodedContextBodyCacheEntry {
+  readonly value: string;
+  readonly charge: number;
+}
+
+class DecodedContextBodyCache {
+  private readonly entries = new Map<string, DecodedContextBodyCacheEntry>();
+  private totalBytes = 0;
+
+  public snapshot(): Map<string, string> {
+    const pinned = new Map<string, string>();
+    for (const [id, entry] of this.entries) {
+      pinned.set(id, entry.value);
+    }
+    return pinned;
+  }
+
+  public touch(id: string): void {
+    const existing = this.entries.get(id);
+    if (!existing) return;
+    this.entries.delete(id);
+    this.entries.set(id, existing);
+  }
+
+  public set(id: string, value: string, rawByteLength: number): void {
+    const charge = decodedStringMemoryCharge(value, rawByteLength);
+    if (charge > DECODED_CONTEXT_BODY_CACHE_MAX_BYTES) return;
+    const existing = this.entries.get(id);
+    if (existing) {
+      this.totalBytes -= existing.charge;
+      this.entries.delete(id);
+    }
+    while (
+      this.entries.size >= DECODED_CONTEXT_BODY_CACHE_MAX_ENTRIES
+      || (this.entries.size > 0 && this.totalBytes + charge > DECODED_CONTEXT_BODY_CACHE_MAX_BYTES)
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey)!;
+      this.entries.delete(oldestKey);
+      this.totalBytes -= oldest.charge;
+    }
+    this.entries.set(id, { value, charge });
+    this.totalBytes += charge;
+  }
+
+  public clear(): void {
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+}
+
+const decodedContextBodyCaches = new WeakMap<RuntimeDatabase, DecodedContextBodyCache>();
+
+function decodedStringMemoryCharge(value: string, rawByteLength: number): number {
+  const utf8Bytes = Number.isSafeInteger(rawByteLength) && rawByteLength >= 0 ? rawByteLength : 0;
+  return Math.max(utf8Bytes, value.length * 2);
+}
+
+function decodedContextBodyCacheFor(database: RuntimeDatabase): DecodedContextBodyCache | undefined {
+  if (database.maintenance || typeof database.onClose !== 'function') return undefined;
+  let cache = decodedContextBodyCaches.get(database);
+  if (!cache) {
+    const created = new DecodedContextBodyCache();
+    decodedContextBodyCaches.set(database, created);
+    if (typeof database.onCommit === 'function') {
+      database.onCommit((commit) => {
+        for (const change of commit.changes) {
+          if (change.kind === 'remove' && change.domain === 'ContentObject') {
+            created.clear();
+            return;
+          }
+        }
+      });
+    }
+    database.onClose(() => {
+      created.clear();
+      decodedContextBodyCaches.delete(database);
+    });
+    cache = decodedContextBodyCaches.get(database);
+  }
+  return cache;
+}
+
+function resolveProviderContextSegments(
+  database: RuntimeDatabase,
+  segments: readonly MaterializedContextSegment[],
+  pinnedBodies?: ReadonlyMap<string, string>
+): FullProviderRequest['context'] {
+  const cache = decodedContextBodyCacheFor(database);
+  const hitIds = new Set<string>();
+  const newlyDecoded = new Map<string, { value: string; byteLength: number }>();
+  const resolved = segments.map((segment) => {
+    const contentType = segment.contentObject.content_type;
+    const isNativeComposition = contentType === NATIVE_MESSAGE_COMPOSITION_CONTENT_TYPE;
+    const contentObjectId = segment.contentObject.id;
+    let content: string;
+    if (segment.contentOmitted) {
+      if (isNativeComposition) {
+        throw new Error(`Native composition ContextSegment ${segment.segmentId} cannot omit its logical body.`);
+      }
+      const pinned = pinnedBodies?.get(contentObjectId);
+      if (pinned === undefined) {
+        throw new Error(`ContextSegment ${segment.segmentId} body was omitted without a pinned decoded entry.`);
+      }
+      content = pinned;
+      hitIds.add(contentObjectId);
+    } else {
+      const existingNew = !isNativeComposition ? newlyDecoded.get(contentObjectId) : undefined;
+      if (existingNew !== undefined) {
+        content = existingNew.value;
+      } else {
+        content = decodeUtf8Exact(segment.content, `ContextSegment ${segment.segmentId}`);
+        if (!isNativeComposition) {
+          newlyDecoded.set(contentObjectId, {
+            value: content,
+            byteLength: Number(segment.contentObject.byte_length)
+          });
+        }
+      }
+    }
+    return {
+      segmentId: segment.segmentId,
+      segmentKind: segment.segmentKind,
+      messageRole: segment.messageRole,
+      ...(segment.modelSource ? { modelSource: segment.modelSource } : {}),
+      ...(segment.sourceRecipeObjectId ? { sourceRecipeObjectId: segment.sourceRecipeObjectId } : {}),
+      ...(segment.sourceModelRequestId ? { sourceModelRequestId: segment.sourceModelRequestId } : {}),
+      contentType: logicalMessageContentType(contentType),
+      content
+    };
+  });
+  if (cache) {
+    // Hit-first promotion keeps every already-cached segment warm before admitting newly decoded misses.
+    for (const id of hitIds) cache.touch(id);
+    for (const [id, entry] of newlyDecoded) cache.set(id, entry.value, entry.byteLength);
+  }
+  return resolved;
 }
 
 function isCompressionRecipe(recipe: PlainJsonValue): boolean {

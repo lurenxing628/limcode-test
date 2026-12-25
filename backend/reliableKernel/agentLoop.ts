@@ -21,7 +21,7 @@ import {
   modelHandleRef,
   prepareModelHandleCatalog,
   resolveModelToolArguments,
-  scanContextSegmentModelHandles,
+  scanContextSegmentModelHandlesBatch,
   scanImmutableModelHandleValue,
   UnknownModelHandleReferenceError,
   type ModelHandleCatalog
@@ -1316,10 +1316,12 @@ export class ReliableAgentLoop {
     }) ? rawRuntimeStatusCard : undefined;
     // One validated immutable root supplies both input membership and provider-visible bytes.
     // Wait for the independent metadata first so a slow historical read cannot retain this body.
+    const pinnedBodies = this.modelProvider.pinDecodedContextBodies();
     const { structure, content: materialized } = await this.context.materializeWithStructure(
-      requireId(input.headRootId, 'headRootId')
+      requireId(input.headRootId, 'headRootId'),
+      pinnedBodies.size > 0 ? { knownBodyContentObjectIds: [...pinnedBodies.keys()] } : undefined
     );
-    const preparedContext = this.modelProvider.prepareOrdinaryRequestContext(materialized, contextHolder);
+    const preparedContext = this.modelProvider.prepareOrdinaryRequestContext(materialized, contextHolder, pinnedBodies);
     preparedContext.contextHandleState = runtimeStatus.contextHandleState;
     const conversationId = requireId(materialized.root.conversation_id, 'ContextSequenceRoot.conversation_id');
     const [currentTurnState, nativeFreeze] = await Promise.all([
@@ -1350,10 +1352,15 @@ export class ReliableAgentLoop {
     const seeds = mergeModelHandleCatalogs(attachmentHandles, runtimeStatus.contextHandles);
     const handleBuilder = createModelHandleCatalogBuilder(seeds);
     const contextSegments = preparedContext.value!.context;
-    for (let index = 0; index < materialized.segments.length; index += 1) {
-      const segment = materialized.segments[index]!;
-      const content = contextSegments[index]!.content;
-      const facts = scanContextSegmentModelHandles(this.database, segment.segmentId, segment.contentObject.id, content);
+    const segmentFacts = scanContextSegmentModelHandlesBatch(
+      this.database,
+      materialized.segments.map((segment, index) => ({
+        segmentId: segment.segmentId,
+        contentObjectId: segment.contentObject.id,
+        content: contextSegments[index]!.content
+      }))
+    );
+    for (const facts of segmentFacts) {
       handleBuilder.addFacts(facts, true);
     }
     handleBuilder.add(attachmentCatalogState.catalog);
@@ -4017,6 +4024,7 @@ export class ReliableAgentLoop {
           state: 'pending',
           input_kind: 'runtime_delivery'
         },
+        orderBy: { column: 'position', direction: 'asc' },
         limit: fastLimit
       })
     ]);
@@ -4056,6 +4064,7 @@ export class ReliableAgentLoop {
             state: 'pending',
             input_kind: 'runtime_delivery'
           },
+          orderBy: { column: 'position', direction: 'asc' },
           limit: fastLimit
         })
       ])).snapshot[0]);
