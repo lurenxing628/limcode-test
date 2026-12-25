@@ -668,10 +668,10 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     await Promise.allSettled([...completions, ...this.activeDispatches]);
   }
 
-  public async definitions(turnId?: string): Promise<readonly ReliableAgentToolDefinition[]> {
+  public async definitions(turnId?: string, authoritySnapshotId?: string): Promise<readonly ReliableAgentToolDefinition[]> {
     const available = await this.dependencies.host.definitions();
     const inputs = turnId
-      ? await this.definitionInputsForTurn(available, turnId)
+      ? await this.definitionInputsForTurn(available, turnId, authoritySnapshotId)
       : available.map((definition) => ({ definition, allowChildSpawn: true, nativeAsync: false }));
     return this.definitionProjection.resolve(inputs, (input) => this.projectDefinition(input));
   }
@@ -1482,10 +1482,26 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     if (definition.declaration.source?.kind !== 'mcp') {
       // A proposal or Operation is already a frozen execution fact. Re-entry uses that fact;
       // merely approving execution does not exempt a call from validation before new work.
-      const [operations, changeSets] = options.assumeFresh ? [[], []] : await Promise.all([
-        this.list('Operation', { tool_call_id: input.toolCallId }, 1),
-        FILE_TOOLS.has(input.toolName) ? this.list('FileChangeSet', { tool_call_id: input.toolCallId }, 1) : []
-      ]);
+      let operations: DomainRow[] = [];
+      let changeSets: DomainRow[] = [];
+      if (!options.assumeFresh) {
+        const isFileTool = FILE_TOOLS.has(input.toolName);
+        if (this.canBatchSnapshot()) {
+          const snap = await this.dependencies.database.snapshot([
+            DOMAIN_REPOSITORIES.domain('Operation').list({ where: { tool_call_id: input.toolCallId }, limit: 1 }),
+            ...(isFileTool
+              ? [DOMAIN_REPOSITORIES.domain('FileChangeSet').list({ where: { tool_call_id: input.toolCallId }, limit: 1 })]
+              : [])
+          ]);
+          operations = Array.isArray(snap.snapshot[0]) ? snap.snapshot[0] as DomainRow[] : [];
+          changeSets = isFileTool && Array.isArray(snap.snapshot[1]) ? snap.snapshot[1] as DomainRow[] : [];
+        } else {
+          [operations, changeSets] = await Promise.all([
+            this.list('Operation', { tool_call_id: input.toolCallId }, 1),
+            isFileTool ? this.list('FileChangeSet', { tool_call_id: input.toolCallId }, 1) : []
+          ]);
+        }
+      }
       existingOperation = operations[0];
       if (operations.length === 0 && changeSets.length === 0) {
         try {
@@ -2183,9 +2199,10 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
 
   private async definitionInputsForTurn(
     definitions: readonly ToolDefinition[],
-    turnId: string
+    turnId: string,
+    authoritySnapshotId?: string
   ): Promise<EffectiveToolDefinitionInput[]> {
-    const authority = await this.readAuthority(turnId);
+    const authority = await this.readAuthority(turnId, undefined, authoritySnapshotId);
     const toolPolicy = authorityPolicy(authority.document);
     const workEnvironmentPolicy = authorityWorkEnvironmentPolicy(authority.document);
     const nativeAsyncTools = nativeAsyncEnabledTools(authority);
@@ -2321,13 +2338,20 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
   }
 
   /** The Turn's frozen authority, with one tool's per-tool settings when a tool is named. */
-  private async readAuthority(turnId: string, tool?: ToolPolicyTool): Promise<ReliableToolDispatchAuthority> {
+  private async readAuthority(
+    turnId: string,
+    tool?: ToolPolicyTool,
+    knownAuthoritySnapshotId?: string
+  ): Promise<ReliableToolDispatchAuthority> {
     let cached = this.authorityCache.get(turnId);
     if (!cached) {
       cached = (async () => {
-        const rows = await this.list('AuthoritySnapshot', { turn_id: turnId }, 2);
-        if (rows.length !== 1) throw new Error(`Turn ${turnId} must have exactly one AuthoritySnapshot.`);
-        const snapshotId = requireId(rows[0].id, 'AuthoritySnapshot.id');
+        let snapshotId = knownAuthoritySnapshotId;
+        if (!snapshotId) {
+          const rows = await this.list('AuthoritySnapshot', { turn_id: turnId }, 2);
+          if (rows.length !== 1) throw new Error(`Turn ${turnId} must have exactly one AuthoritySnapshot.`);
+          snapshotId = requireId(rows[0].id, 'AuthoritySnapshot.id');
+        }
         const frozen = await readFrozenTurnAuthority(
           this.dependencies.database,
           this.dependencies.contentStore,
@@ -2370,8 +2394,19 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
     definition: ToolDefinition,
     authority: ReliableToolDispatchAuthority
   ): Promise<FrozenToolCallPolicyDecision> {
-    const links = await this.list('ToolCallSourceLink', { tool_call_id: input.toolCallId }, 2);
-    const snapshots = await this.list('ToolCallPolicySnapshot', { tool_call_id: input.toolCallId }, 2);
+    let links: DomainRow[];
+    let snapshots: DomainRow[];
+    if (this.canBatchSnapshot()) {
+      const snap = await this.dependencies.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('ToolCallSourceLink').list({ where: { tool_call_id: input.toolCallId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('ToolCallPolicySnapshot').list({ where: { tool_call_id: input.toolCallId }, limit: 2 })
+      ]);
+      links = Array.isArray(snap.snapshot[0]) ? snap.snapshot[0] as DomainRow[] : [];
+      snapshots = Array.isArray(snap.snapshot[1]) ? snap.snapshot[1] as DomainRow[] : [];
+    } else {
+      links = await this.list('ToolCallSourceLink', { tool_call_id: input.toolCallId }, 2);
+      snapshots = await this.list('ToolCallPolicySnapshot', { tool_call_id: input.toolCallId }, 2);
+    }
     if (links.length > 1 || snapshots.length > 1) throw new Error(`ToolCall ${input.toolCallId} has duplicate frozen facts.`);
     if (links.length === 1) {
       if (snapshots.length !== 1) throw new Error(`Provider ToolCall ${input.toolCallId} has no frozen policy snapshot.`);
@@ -2717,14 +2752,31 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
 
   /** Recovery/re-entry must observe an existing durable wait, never execute the Tool again. */
   private async readExistingPause(toolCallId: string): Promise<ReliableAgentToolPause | undefined> {
-    const calls = await this.list('ToolCall', { id: toolCallId }, 2);
-    if (calls.length !== 1) return undefined;
-    if (calls[0].status !== 'waiting_answer') return undefined;
-    const executions = await this.list('ToolExecution', { tool_call_id: toolCallId }, 2);
+    let call: DomainRow | undefined;
+    let executions: DomainRow[];
+    let links: DomainRow[];
+    if (this.canBatchSnapshot()) {
+      const snap = await this.dependencies.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('ToolCall').get(toolCallId),
+        DOMAIN_REPOSITORIES.domain('ToolExecution').list({ where: { tool_call_id: toolCallId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('InteractionToolCallLink').list({ where: { tool_call_id: toolCallId }, limit: 2 })
+      ]);
+      const rawCall = snap.snapshot[0];
+      call = rawCall && !Array.isArray(rawCall) ? rawCall : undefined;
+      if (!call || call.status !== 'waiting_answer') return undefined;
+      executions = Array.isArray(snap.snapshot[1]) ? snap.snapshot[1] as DomainRow[] : [];
+      links = Array.isArray(snap.snapshot[2]) ? snap.snapshot[2] as DomainRow[] : [];
+    } else {
+      const calls = await this.list('ToolCall', { id: toolCallId }, 2);
+      if (calls.length !== 1) return undefined;
+      call = calls[0];
+      if (call.status !== 'waiting_answer') return undefined;
+      executions = await this.list('ToolExecution', { tool_call_id: toolCallId }, 2);
+      links = await this.list('InteractionToolCallLink', { tool_call_id: toolCallId }, 2);
+    }
     if (executions.length !== 1 || executions[0].status !== 'waiting_answer') {
       throw new Error(`ToolCall ${toolCallId} has an incomplete durable wait.`);
     }
-    const links = await this.list('InteractionToolCallLink', { tool_call_id: toolCallId }, 2);
     if (links.length > 1) throw new Error(`ToolCall ${toolCallId} has multiple Interaction links.`);
     if (links.length === 1) {
       const requestId = requireId(links[0].request_id, 'InteractionToolCallLink.request_id');
@@ -2824,6 +2876,11 @@ export class ReliableToolDispatcher implements ReliableAgentToolDispatcher {
       }
     }
     throw new Error(`ToolCall ${toolCallId} execution approval state changed while resuming.`);
+  }
+
+  private canBatchSnapshot(): boolean {
+    return typeof this.dependencies.database?.snapshot === 'function'
+      && this.list === ReliableToolDispatcher.prototype.list;
   }
 
   private async list(domain: string, where: DomainRow, limit: number): Promise<DomainRow[]> {

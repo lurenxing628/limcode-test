@@ -146,6 +146,8 @@ export interface ModelRequestCreationResult {
   requestSeq: string;
   commitSeq?: string;
   deduplicated: boolean;
+  /** Exact committed or replayed immutable ModelRequest row for immediate same-Host dispatch. */
+  modelRequest?: DomainRow;
 }
 
 export interface FullProviderContextItem {
@@ -345,6 +347,18 @@ export interface PreparedModelRequestRecipe {
 type ContextSegmentMetadata = Omit<MaterializedContextSegment, 'content'>;
 
 /** One ordinary request's immutable root; the holder is emptied before provider I/O or compression. */
+export interface PreparedCurrentTurnInputFacts {
+  turnId: string;
+  orderedMessageIds: string[];
+  inputsByRevisionId: Map<string, {
+    messageId: string;
+    messageRevisionId: string;
+    contentObjectId: string;
+    contentType: string;
+    content: string;
+  }>;
+}
+
 export interface PreparedOrdinaryRequestContext {
   /** Current immutable handle state read while freezing the same recipe. */
   contextHandleState?: CurrentContextHandleState;
@@ -353,6 +367,7 @@ export interface PreparedOrdinaryRequestContext {
     segments: ContextSegmentMetadata[];
     context: FullProviderRequest['context'];
     providerRequest?: PreparedProviderRequest;
+    currentTurnInputFacts?: PreparedCurrentTurnInputFacts;
     preparedAttachments?: {
       conversationId: string;
       segmentCount: number;
@@ -401,6 +416,7 @@ export class ModelRequestPreflightError extends Error {
 export interface ProviderDispatchOptions {
   signal?: AbortSignal;
   reconnect?: boolean;
+  initialRequest?: DomainRow;
   preparedRecipe?: PreparedModelRequestRecipe;
   preparedContext?: PreparedOrdinaryRequestContext;
   /** Last-resort adapter deadline; transport-specific watchdogs should normally fire first. */
@@ -860,7 +876,8 @@ export class ModelProviderControlPlane {
     };
     const snapshot = await this.database.snapshot([
       DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
-      DOMAIN_REPOSITORIES.domain('ContextSequenceRoot').get(contextRootId)
+      DOMAIN_REPOSITORIES.domain('ContextSequenceRoot').get(contextRootId),
+      DOMAIN_REPOSITORIES.domain('ModelRequest').get(modelRequestId)
     ]);
     const turn = requireRow(snapshot.snapshot[0], `Turn ${turnId}`);
     const contextRoot = requireRow(snapshot.snapshot[1], `ContextSequenceRoot ${contextRootId}`);
@@ -883,7 +900,9 @@ export class ModelProviderControlPlane {
       estimatedContextTokens: contextEstimate,
       settingsSnapshotContentObjectId
     };
-    const existing = await this.getOptional('ModelRequest', modelRequestId);
+    const existing = snapshot.snapshot[2] && !Array.isArray(snapshot.snapshot[2])
+      ? snapshot.snapshot[2]
+      : null;
     if (existing) {
       return this.replayCreation(existing, modelRequestId, projectionId, operationId, attemptId, {
         ...identity,
@@ -912,6 +931,24 @@ export class ModelProviderControlPlane {
           current: command.preparedContextHandleState,
           ...(isRecord(recipe.modelHandleCatalogReference) ? { baseContentObjectId: recipe.modelHandleCatalogReference.baseContentObjectId } : {}),
           contextRootId, scope: recipe.contextHandleScope, source: compressionRequest ? 'compression' : 'ordinary', now }) : [];
+    const modelRequestRowBase: DomainRow = {
+      id: modelRequestId,
+      turn_id: turnId,
+      status: 'prepared',
+      terminal_state: null,
+      provider_id: frozenProviderId,
+      model_id: frozenModelId,
+      context_window_tokens: BigInt(identity.contextWindowTokens),
+      compression_threshold_tokens: BigInt(frozen.compressionThresholdTokens),
+      estimated_context_tokens: BigInt(contextEstimate),
+      authority_snapshot_id: authoritySnapshotId,
+      settings_snapshot_object_id: settingsSnapshotContentObjectId,
+      recipe_object_id: recipeContent.metadata.id,
+      usage_json: null,
+      stream_stats_json: initialStats,
+      created_at: now,
+      updated_at: now
+    };
     const steps: RepositoryTransactionStep[] = [
       ...contextHandleSteps,
       DOMAIN_REPOSITORIES.domain('Turn').assert(turnId, { status: 'active', conversation_id: turn.conversation_id }),
@@ -921,24 +958,7 @@ export class ModelProviderControlPlane {
         DOMAIN_REPOSITORIES.domain('PendingTurnInput').assertNone({ turn_id: turnId, state: 'pending', input_kind: inputKind })
       )] : []),
       ...preparedContentObjectSteps([recipeContent], 'model_request_recipe'),
-      DOMAIN_REPOSITORIES.domain('ModelRequest').insertWithNextSequence({
-        id: modelRequestId,
-        turn_id: turnId,
-        status: 'prepared',
-        terminal_state: null,
-        provider_id: frozenProviderId,
-        model_id: frozenModelId,
-        context_window_tokens: BigInt(identity.contextWindowTokens),
-        compression_threshold_tokens: BigInt(frozen.compressionThresholdTokens),
-        estimated_context_tokens: BigInt(contextEstimate),
-        authority_snapshot_id: authoritySnapshotId,
-        settings_snapshot_object_id: settingsSnapshotContentObjectId,
-        recipe_object_id: recipeContent.metadata.id,
-        usage_json: null,
-        stream_stats_json: initialStats,
-        created_at: now,
-        updated_at: now
-      }, { column: 'request_seq', scope: { turn_id: turnId } }),
+      DOMAIN_REPOSITORIES.domain('ModelRequest').insertWithNextSequence(modelRequestRowBase, { column: 'request_seq', scope: { turn_id: turnId } }),
       DOMAIN_REPOSITORIES.domain('ModelContextProjection').insert({
         id: projectionId,
         owner_kind: 'model_request',
@@ -969,14 +989,16 @@ export class ModelProviderControlPlane {
     try {
       const commit = await this.database.transaction(steps);
       this.holdModelRequestRecipe(modelRequestId, turnId, recipeContent.metadata.id, recipe, modelHandleCatalog);
+      const requestSeq = allocatedValue(commit.allocatedSequences, 'ModelRequest', modelRequestId, 'request_seq');
       return {
         modelRequestId,
         projectionId,
         operationId,
         attemptId,
-        requestSeq: allocatedValue(commit.allocatedSequences, 'ModelRequest', modelRequestId, 'request_seq'),
+        requestSeq,
         commitSeq: commit.commitSeq,
-        deduplicated: false
+        deduplicated: false,
+        modelRequest: { ...modelRequestRowBase, request_seq: BigInt(requestSeq) }
       };
     } catch (error) {
       if (!isRecoverableProviderRace(error)) throw error;
@@ -999,7 +1021,13 @@ export class ModelProviderControlPlane {
     const modelRequestId = requireId(modelRequestIdInput, 'modelRequestId');
     const attemptSeq = decimalBigInt(attemptSeqInput, 'attemptSeq');
     const socketGeneration = decimalBigInt(socketGenerationInput, 'socketGeneration');
-    const request = await this.requireDomain('ModelRequest', modelRequestId);
+    const headSnap = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('ModelRequest').get(modelRequestId),
+      DOMAIN_REPOSITORIES.domain('ModelContextProjection').list({
+        where: { owner_kind: 'model_request', owner_id: modelRequestId }, limit: 2
+      })
+    ]);
+    const request = requireRow(headSnap.snapshot[0], `ModelRequest ${modelRequestId}`);
     const loadedRecipe = preparedRecipe ?? await this.readModelRequestRecipe(request);
     if (!this.preparedRecipes.has(loadedRecipe)
       || loadedRecipe.modelRequestId !== modelRequestId
@@ -1008,9 +1036,7 @@ export class ModelProviderControlPlane {
     }
     // Fork copies retain the owner relation under a copy-derived row id. The unique owner index
     // identifies both original and copied projections without assuming their creation-time id.
-    const projections = rows((await this.database.snapshot([DOMAIN_REPOSITORIES.domain('ModelContextProjection').list({
-      where: { owner_kind: 'model_request', owner_id: modelRequestId }, limit: 2
-    })])).snapshot[0]);
+    const projections = rows(headSnap.snapshot[1]);
     if (projections.length !== 1) throw new Error(`ModelRequest ${modelRequestId} must own exactly one frozen Context projection.`);
     const projection = projections[0];
     const turnId = requireId(request.turn_id, 'ModelRequest.turn_id');
@@ -1074,7 +1100,7 @@ export class ModelProviderControlPlane {
     const requestAddenda = addendaKey !== undefined && reusable?.previewAddenda?.key === addendaKey
       ? reusable.previewAddenda.value
       : withTurnReminderHistory(
-          await this.materializeRequestAddenda(recipe, turnId),
+          await this.materializeRequestAddenda(recipe, turnId, reusable?.currentTurnInputFacts, frozen.conversationId),
           await this.materializeTurnReminderHistory(frozenAuthority, recipe, providerSegments)
         );
     const attachmentCatalogState = normalizeAttachmentCatalogState(
@@ -1237,7 +1263,7 @@ export class ModelProviderControlPlane {
     }
     const model = frozenModelIdentity(frozen.document);
     const requestAddenda = withTurnReminderHistory(
-      await this.materializeRequestAddenda(recipe, turnId),
+      await this.materializeRequestAddenda(recipe, turnId, reusable?.currentTurnInputFacts, frozen.conversationId),
       await this.materializeTurnReminderHistory(frozen.document, recipe, materialized.segments)
     );
     if (reusable) {
@@ -1516,7 +1542,9 @@ export class ModelProviderControlPlane {
       throw new TypeError('Provider adapter must implement sendFullRequest.');
     }
     const adapterProviderId = requireText(adapter.providerId, 'Provider adapter.providerId');
-    let request = await this.requireDomain('ModelRequest', modelRequestId);
+    let request = options.initialRequest && options.initialRequest.id === modelRequestId
+      ? options.initialRequest
+      : await this.requireDomain('ModelRequest', modelRequestId);
     let stats = parseStreamStats(request.stream_stats_json);
     if (request.status === 'terminal') throw new Error('Terminal ModelRequest cannot be dispatched.');
     if (adapterProviderId !== request.provider_id) {
@@ -1607,11 +1635,17 @@ export class ModelProviderControlPlane {
         }
         throw error;
       }
-      const identity = await this.openSocketGeneration(modelRequestId, attemptSeq, stats);
+      const identity = await this.openSocketGeneration(
+        modelRequestId,
+        attemptSeq,
+        stats,
+        requireId(request.turn_id, 'ModelRequest.turn_id')
+      );
       let lastObservedStreamSeq = 0n;
       const attemptStartedAt = this.epochNow();
       let receivedProviderOutput = false;
       let sawReplayUnsafeProviderEvent = false;
+      let completedByThisSocket = false;
       let eventHandlerFailure: unknown;
       let failedPartialOutput: ProviderOutputStreamEvent | undefined;
       const controller = new AbortController();
@@ -1746,7 +1780,7 @@ export class ModelProviderControlPlane {
               progressWaiter.observeProgress();
             }
             try {
-              return await retryLocalExecution(() => this.recordDispatchStreamEvent(
+              const eventResult = await retryLocalExecution(() => this.recordDispatchStreamEvent(
               modelRequestId,
               identity.attemptSeq,
               identity.socketGeneration,
@@ -1755,6 +1789,10 @@ export class ModelProviderControlPlane {
               streamDurability,
               assertCallbackAuthority
               ), { signal: controller.signal });
+              if (event.kind === 'completed' && eventResult.accepted && eventResult.terminal) {
+                completedByThisSocket = true;
+              }
+              return eventResult;
             } catch (failure) {
               // Abort during local checkpoint backoff has the same authority semantics as a
               // callback that arrived after abort. It must not become eventHandlerFailure.
@@ -1798,6 +1836,12 @@ export class ModelProviderControlPlane {
       const externallyAborted = controller.signal.aborted;
       let error: unknown;
       if (outcome.kind === 'resolved') {
+        if (completedByThisSocket) {
+          return dispatchResult(modelRequestId, identity, {
+            superseded: false,
+            terminalState: 'completed'
+          });
+        }
         const resolved = await this.finishResolvedDispatch(modelRequestId, identity, options, lastObservedStreamSeq);
         if (resolved.terminalState || resolved.superseded) return resolved;
         controller.abort();
@@ -2499,13 +2543,14 @@ export class ModelProviderControlPlane {
   private async openSocketGeneration(
     modelRequestId: string,
     attemptSeq: bigint,
-    expectedStats: StreamStats
+    expectedStats: StreamStats,
+    knownTurnId?: string
   ): Promise<StreamIdentity> {
     // Same heartbeat-tolerant retry as terminalizeRequest: the full stats assert guards identity,
     // a benign metadata write between the bundle read and the transaction must not force a stale
     // stream error while the identity is provably unchanged.
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const bundle = await this.readRequestBundle(modelRequestId, attemptSeq);
+      const bundle = await this.readRequestBundle(modelRequestId, attemptSeq, knownTurnId);
       if (bundle.request.status === 'terminal' || bundle.fence) throw new Error('Terminal ModelRequest cannot open a socket.');
       if (bundle.turn.status !== 'active') {
         await this.cancelCurrentRequest(modelRequestId, 'turn-not-active');
@@ -2911,22 +2956,32 @@ export class ModelProviderControlPlane {
     return false;
   }
 
-  private async readRequestBundle(modelRequestId: string, attemptSeq: bigint): Promise<RequestBundle> {
+  private async readRequestBundle(
+    modelRequestId: string,
+    attemptSeq: bigint,
+    knownTurnId?: string
+  ): Promise<RequestBundle> {
     const operationId = stableId('model_request_operation', modelRequestId);
     const attemptId = stableId('model_request_attempt', modelRequestId, attemptSeq.toString());
-    const request = await this.requireDomain('ModelRequest', modelRequestId);
-    const snapshot = await this.database.snapshot([
+    const queries: Parameters<RuntimeDatabase['snapshot']>[0] = [
+      DOMAIN_REPOSITORIES.domain('ModelRequest').get(modelRequestId),
       DOMAIN_REPOSITORIES.domain('Operation').get(operationId),
       DOMAIN_REPOSITORIES.domain('Attempt').get(attemptId),
       DOMAIN_REPOSITORIES.domain('ModelStreamFence').list({ where: { model_request_id: modelRequestId }, limit: 1 }),
-      DOMAIN_REPOSITORIES.domain('Turn').get(requireId(request.turn_id, 'ModelRequest.turn_id'))
-    ]);
+      ...(knownTurnId ? [DOMAIN_REPOSITORIES.domain('Turn').get(knownTurnId)] : [])
+    ];
+    const snapshot = await this.database.snapshot(queries);
+    const request = requireRow(snapshot.snapshot[0], `ModelRequest ${modelRequestId}`);
+    const turnId = requireId(request.turn_id, 'ModelRequest.turn_id');
+    const turn = knownTurnId && knownTurnId === turnId
+      ? requireRow(snapshot.snapshot[4], `Turn for ${modelRequestId}`)
+      : await this.requireDomain('Turn', turnId);
     return {
       request,
-      operation: requireRow(snapshot.snapshot[0], `Operation for ${modelRequestId}`),
-      attempt: requireRow(snapshot.snapshot[1], `Attempt ${attemptSeq} for ${modelRequestId}`),
-      fence: rows(snapshot.snapshot[2])[0] ?? null,
-      turn: requireRow(snapshot.snapshot[3], `Turn for ${modelRequestId}`)
+      operation: requireRow(snapshot.snapshot[1], `Operation for ${modelRequestId}`),
+      attempt: requireRow(snapshot.snapshot[2], `Attempt ${attemptSeq} for ${modelRequestId}`),
+      fence: rows(snapshot.snapshot[3])[0] ?? null,
+      turn
     };
   }
 
@@ -2993,40 +3048,85 @@ export class ModelProviderControlPlane {
 
   private async materializeRequestAddenda(
     recipe: PlainJsonValue,
-    expectedTurnId: string
+    expectedTurnId: string,
+    preloadedInputs?: PreparedCurrentTurnInputFacts,
+    knownConversationId?: string
   ): Promise<Pick<FullProviderRequest, 'requestAddenda'>> {
     if (!isRecord(recipe) || recipe.kind !== 'reliable-agent-turn') return {};
     const references = recipeCurrentTurnInputs(recipe);
-    const ordered = recipe.currentTurnInputs !== undefined || references.length
-      ? await readOrderedTurnInputMessages(this.database, expectedTurnId) : [];
-    if (ordered.length !== references.length) {
-      throw new Error('Frozen current Turn inputs do not cover the complete ordered input set.');
-    }
-    const currentTurnInputs: NonNullable<FullProviderRequest['requestAddenda']>['currentTurnInputs'] = [];
-    for (const [index, currentRef] of references.entries()) {
-      const messageId = requireId(currentRef.messageId, 'ModelRequest current Turn input.messageId');
-      const messageRevisionId = requireId(currentRef.messageRevisionId, 'ModelRequest current Turn input.messageRevisionId');
-      const contentObjectId = requireId(currentRef.contentObjectId, 'ModelRequest current Turn input.contentObjectId');
-      const snapshot = await this.database.snapshot([
-        DOMAIN_REPOSITORIES.domain('MessageRevision').get(messageRevisionId),
-        DOMAIN_REPOSITORIES.domain('ContentObject').get(contentObjectId)
-      ]);
-      const revision = snapshot.snapshot[0];
-      const metadata = requireRow(snapshot.snapshot[1], `ContentObject ${contentObjectId}`);
-      if (Array.isArray(revision) || (revision && (revision.message_id !== messageId
-        || revision.content_object_id !== contentObjectId || revision.role !== 'user'))) {
-        throw new Error('Frozen current Turn input reference conflicts with durable Message facts.');
-      }
-      const targetMessageId = requireId(ordered[index].link.message_id, 'Input MessageTurnLink.message_id');
-      if (!revision || targetMessageId !== messageId) {
-        await this.assertCopiedCurrentTurnInput(targetMessageId, messageRevisionId, contentObjectId);
-      }
-      currentTurnInputs.push({
-        messageId, messageRevisionId, contentObjectId, reinject: currentRef.reinject === true,
-        contentType: logicalMessageContentType(requireText(metadata.content_type, 'Current Turn input ContentObject.content_type')),
-        content: decodeUtf8Exact(await this.messageContents.read(asContentObjectMetadata(metadata)),
-          `Current Turn input ${messageRevisionId}`)
+    const canReusePreloaded = preloadedInputs !== undefined
+      && preloadedInputs.turnId === expectedTurnId
+      && preloadedInputs.orderedMessageIds.length === references.length
+      && references.every((currentRef, index) => {
+        const messageId = requireId(currentRef.messageId, 'ModelRequest current Turn input.messageId');
+        const messageRevisionId = requireId(currentRef.messageRevisionId, 'ModelRequest current Turn input.messageRevisionId');
+        const contentObjectId = requireId(currentRef.contentObjectId, 'ModelRequest current Turn input.contentObjectId');
+        const cached = preloadedInputs.inputsByRevisionId.get(messageRevisionId);
+        return preloadedInputs.orderedMessageIds[index] === messageId
+          && cached !== undefined
+          && cached.messageId === messageId
+          && cached.contentObjectId === contentObjectId;
       });
+    const currentTurnInputs: NonNullable<FullProviderRequest['requestAddenda']>['currentTurnInputs'] = [];
+    if (canReusePreloaded) {
+      for (const currentRef of references) {
+        const messageRevisionId = requireId(currentRef.messageRevisionId, 'ModelRequest current Turn input.messageRevisionId');
+        const cached = preloadedInputs!.inputsByRevisionId.get(messageRevisionId)!;
+        currentTurnInputs.push({
+          messageId: cached.messageId,
+          messageRevisionId: cached.messageRevisionId,
+          contentObjectId: cached.contentObjectId,
+          reinject: currentRef.reinject === true,
+          contentType: cached.contentType,
+          content: cached.content
+        });
+      }
+    } else {
+      const ordered = recipe.currentTurnInputs !== undefined || references.length
+        ? await readOrderedTurnInputMessages(this.database, expectedTurnId, knownConversationId) : [];
+      if (ordered.length !== references.length) {
+        throw new Error('Frozen current Turn inputs do not cover the complete ordered input set.');
+      }
+      if (references.length > 0) {
+        const normalizedRefs = references.map((currentRef) => ({
+          messageId: requireId(currentRef.messageId, 'ModelRequest current Turn input.messageId'),
+          messageRevisionId: requireId(currentRef.messageRevisionId, 'ModelRequest current Turn input.messageRevisionId'),
+          contentObjectId: requireId(currentRef.contentObjectId, 'ModelRequest current Turn input.contentObjectId'),
+          reinject: currentRef.reinject === true
+        }));
+        const snapshot = await this.database.snapshot(normalizedRefs.flatMap((ref) => [
+          DOMAIN_REPOSITORIES.domain('MessageRevision').get(ref.messageRevisionId),
+          DOMAIN_REPOSITORIES.domain('ContentObject').get(ref.contentObjectId)
+        ]));
+        const metadataList: ContentObjectMetadata[] = [];
+        for (let index = 0; index < normalizedRefs.length; index += 1) {
+          const ref = normalizedRefs[index]!;
+          const revision = snapshot.snapshot[index * 2];
+          const metadata = requireRow(snapshot.snapshot[index * 2 + 1], `ContentObject ${ref.contentObjectId}`);
+          if (Array.isArray(revision) || (revision && (revision.message_id !== ref.messageId
+            || revision.content_object_id !== ref.contentObjectId || revision.role !== 'user'))) {
+            throw new Error('Frozen current Turn input reference conflicts with durable Message facts.');
+          }
+          const targetMessageId = requireId(ordered[index].link.message_id, 'Input MessageTurnLink.message_id');
+          if (!revision || targetMessageId !== ref.messageId) {
+            await this.assertCopiedCurrentTurnInput(targetMessageId, ref.messageRevisionId, ref.contentObjectId);
+          }
+          metadataList.push(asContentObjectMetadata(metadata));
+        }
+        const readBuffers = await this.messageContents.readMany(metadataList);
+        for (let index = 0; index < normalizedRefs.length; index += 1) {
+          const ref = normalizedRefs[index]!;
+          const metadata = metadataList[index]!;
+          currentTurnInputs.push({
+            messageId: ref.messageId,
+            messageRevisionId: ref.messageRevisionId,
+            contentObjectId: ref.contentObjectId,
+            reinject: ref.reinject,
+            contentType: logicalMessageContentType(requireText(metadata.content_type, 'Current Turn input ContentObject.content_type')),
+            content: decodeUtf8Exact(readBuffers[index]!, `Current Turn input ${ref.messageRevisionId}`)
+          });
+        }
+      }
     }
     const turnReminder = projectTurnReminder(recipe);
     if (!currentTurnInputs.length && !turnReminder) return {};
@@ -3294,7 +3394,8 @@ export class ModelProviderControlPlane {
       operationId,
       attemptId,
       requestSeq: requireBigInt(request.request_seq, 'ModelRequest.request_seq').toString(),
-      deduplicated: true
+      deduplicated: true,
+      modelRequest: request
     };
   }
 

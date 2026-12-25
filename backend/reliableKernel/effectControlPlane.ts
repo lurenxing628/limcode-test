@@ -285,6 +285,9 @@ interface CommandReceiptPreflight {
 }
 
 const ACTIVE_TURN = 'active';
+const TOOL_TERMINAL_DETAIL_NAMES = new Set([
+  'edit', 'bash', 'shell', 'read', 'run_agent', 'read_agent_answer', 'update_task_list'
+]);
 const TERMINAL_TURN = 'terminated';
 const EFFECT_KINDS: readonly PhaseDEffectKind[] = [
   'file_mutation',
@@ -352,10 +355,56 @@ export class EffectControlPlane {
     const executionId = stablePhaseDId('tool_execution', toolCallId);
     const scope = JSON.stringify([toolCallId, turnId, toolName]);
     const receiptId = sourceReceiptId(source, 'tool-call-create', scope);
-    const duplicate = await this.findSourceReceipt(source);
-    if (duplicate) return this.replayToolCall(duplicate, receiptId, toolCallId, executionId);
-
-    const turnContext = await this.requireActiveTurnContext(turnId);
+    const fence = currentExecutionLeaseFence();
+    let duplicate: DomainRow | undefined;
+    let turnContext: { turn: DomainRow; lease: DomainRow; conversation: DomainRow };
+    if (fence) {
+      if (fence.turnId !== turnId) {
+        const preflight = await this.findSourceReceipt(source);
+        if (preflight) return this.replayToolCall(preflight, receiptId, toolCallId, executionId);
+        throw new Error(`Turn ${turnId} does not match captured ExecutionLease Turn ${fence.turnId}.`);
+      }
+      const preflight = await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('CommandReceipt').list({
+          where: { source_kind: source.kind, source_key: source.key },
+          limit: 2
+        }),
+        DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
+        DOMAIN_REPOSITORIES.domain('ExecutionLease').get(fence.id),
+        DOMAIN_REPOSITORIES.domain('Conversation').get(fence.conversationId)
+      ]);
+      duplicate = requireSnapshotRows(preflight.snapshot[0], 'CommandReceipt')[0];
+      if (duplicate) return this.replayToolCall(duplicate, receiptId, toolCallId, executionId);
+      const turn = requireSnapshotRow(preflight.snapshot[1], 'Turn', turnId);
+      const lease = requireSnapshotRow(preflight.snapshot[2], 'ExecutionLease', fence.id);
+      const conversation = requireSnapshotRow(preflight.snapshot[3], 'Conversation', fence.conversationId);
+      if (turn.status !== ACTIVE_TURN) throw new Error(`Turn ${turnId} is not active.`);
+      if (turn.conversation_id !== fence.conversationId || conversation.id !== fence.conversationId) {
+        throw new Error(`Turn ${turnId} does not belong to its captured ExecutionLease Conversation.`);
+      }
+      assertExecutionLeaseIdentity(lease, fence);
+      turnContext = { turn, lease, conversation };
+    } else {
+      const preflight = await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('CommandReceipt').list({
+          where: { source_kind: source.kind, source_key: source.key },
+          limit: 2
+        }),
+        DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
+        DOMAIN_REPOSITORIES.domain('ExecutionLease').list({ where: { turn_id: turnId }, limit: 2 })
+      ]);
+      duplicate = requireSnapshotRows(preflight.snapshot[0], 'CommandReceipt')[0];
+      if (duplicate) return this.replayToolCall(duplicate, receiptId, toolCallId, executionId);
+      const turn = requireSnapshotRow(preflight.snapshot[1], 'Turn', turnId);
+      const leases = requireSnapshotRows(preflight.snapshot[2], 'ExecutionLease');
+      if (turn.status !== ACTIVE_TURN) throw new Error(`Turn ${turnId} is not active.`);
+      if (leases.length !== 1) throw new Error(`Turn ${turnId} must have exactly one ExecutionLease.`);
+      const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
+      if (leases[0].conversation_id !== conversationId || leases[0].turn_id !== turnId) {
+        throw new Error(`Turn ${turnId} ExecutionLease relationship is inconsistent.`);
+      }
+      turnContext = { turn, lease: leases[0], conversation: { id: conversationId } };
+    }
     const argumentsContent = await this.contentStore.prepare(
       this.database,
       canonicalJson(input.arguments),
@@ -1149,7 +1198,18 @@ export class EffectControlPlane {
 
   private async claimPendingEffectDispatch(intent: DomainRow): Promise<boolean> {
     const effectIntentId = requireId(intent.id, 'EffectIntent.id');
-    const attempt = await this.requireExisting('Attempt', requireId(intent.attempt_id, 'EffectIntent.attempt_id'));
+    const attemptId = requireId(intent.attempt_id, 'EffectIntent.attempt_id');
+    const mayPersistDispatchFence = !['subagent_spawn', 'subagent_cancel'].includes(String(intent.effect_kind));
+    const attemptSnap = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('Attempt').get(attemptId),
+      ...(mayPersistDispatchFence
+        ? [DOMAIN_REPOSITORIES.domain('ContentObject').get(requireId(intent.request_object_id, 'EffectIntent.request_object_id'))]
+        : [])
+    ]);
+    const attempt = requireSnapshotRow(attemptSnap.snapshot[0], 'Attempt', attemptId);
+    const rawRequestMetadata = mayPersistDispatchFence
+      ? attemptSnap.snapshot[1] as DomainRow | null
+      : null;
     const operation = await this.requireExisting('Operation', requireId(attempt.operation_id, 'Attempt.operation_id'));
     if (attempt.status !== 'pending' || operation.status !== 'pending') {
       throw new Error(`EffectIntent ${effectIntentId} parent Attempt/Operation is no longer dispatchable.`);
@@ -1160,14 +1220,13 @@ export class EffectControlPlane {
     if (toolFacts && (toolFacts.toolCall.status !== 'executing' || toolFacts.execution.status !== 'executing')) {
       throw new Error(`EffectIntent ${effectIntentId} belongs to a ToolCall that is no longer executing.`);
     }
-    const shouldPersistDispatchFence = toolFacts
-      && !['subagent_spawn', 'subagent_cancel'].includes(String(intent.effect_kind));
-    const dispatchEnvelope = shouldPersistDispatchFence
+    const shouldPersistDispatchFence = Boolean(toolFacts && mayPersistDispatchFence);
+    const dispatchEnvelope = shouldPersistDispatchFence && toolFacts
       ? await this.contentStore.prepare(
           this.database,
           canonicalJson({
             kind: 'limcode-effect-dispatch-request',
-            request: await this.readRawEffectRequest(intent),
+            request: await this.readRawEffectRequest(intent, rawRequestMetadata ? rawRequestMetadata as unknown as ContentObjectMetadata : undefined),
             dispatchFence: effectDispatchFence(toolFacts)
           } satisfies EffectDispatchRequestEnvelope),
           'application/vnd.limcode.effect-dispatch-request+json'
@@ -1353,28 +1412,46 @@ export class EffectControlPlane {
     const attemptId = requireId(input.attemptId, 'attemptId');
     const effectKind = requireEffectKind(input.effectKind);
     const outcome = requireObservedOutcome(input.outcome);
-    const intentRows = await this.list('EffectIntent', { attempt_id: attemptId }, 2);
+    const receiptId = stablePhaseDId('effect_receipt', attemptId);
+    const sourceReceipt = sourceReceiptId(source, 'effect-receipt-write', JSON.stringify([attemptId, effectKind]));
+    const firstSnap = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('EffectIntent').list({ where: { attempt_id: attemptId }, limit: 2 }),
+      DOMAIN_REPOSITORIES.domain('Attempt').get(attemptId),
+      DOMAIN_REPOSITORIES.domain('CommandReceipt').list({
+        where: { source_kind: source.kind, source_key: source.key },
+        limit: 2
+      }),
+      DOMAIN_REPOSITORIES.domain('EffectReceipt').list({ where: { attempt_id: attemptId }, limit: 2 }),
+      DOMAIN_REPOSITORIES.domain('EffectReceipt').get(receiptId)
+    ]);
+    const intentRows = requireSnapshotRows(firstSnap.snapshot[0], 'EffectIntent');
     if (intentRows.length !== 1) throw new Error(`Attempt ${attemptId} must have exactly one EffectIntent.`);
     const intent = intentRows[0];
     if (intent.effect_kind !== effectKind) throw new Error('EffectReceipt kind does not match EffectIntent.');
     if (!['dispatched', 'receipt_written'].includes(String(intent.dispatch_state))) {
       throw new Error(`EffectReceipt cannot be written from dispatch_state=${String(intent.dispatch_state)}.`);
     }
-    const attempt = await this.requireExisting('Attempt', attemptId);
+    const attempt = requireSnapshotRow(firstSnap.snapshot[1], 'Attempt', attemptId);
+    const duplicateSource = requireSnapshotRows(firstSnap.snapshot[2], 'CommandReceipt')[0];
+    const existingRows = requireSnapshotRows(firstSnap.snapshot[3], 'EffectReceipt');
+    const existingById = firstSnap.snapshot[4] && !Array.isArray(firstSnap.snapshot[4])
+      ? firstSnap.snapshot[4]
+      : null;
     const operation = await this.requireExisting('Operation', requireId(attempt.operation_id, 'Attempt.operation_id'));
     const toolCallId = operation.tool_call_id === null ? null : requireId(operation.tool_call_id, 'Operation.tool_call_id');
-    const toolCall = toolCallId ? await this.requireExisting('ToolCall', toolCallId) : null;
-    const turn = toolCall ? await this.requireExisting('Turn', requireId(toolCall.turn_id, 'ToolCall.turn_id')) : null;
-    const receiptId = stablePhaseDId('effect_receipt', attemptId);
-    const sourceReceipt = sourceReceiptId(source, 'effect-receipt-write', JSON.stringify([attemptId, effectKind]));
-    const duplicateSource = await this.findSourceReceipt(source);
+    let toolCall: DomainRow | null = null;
+    let turn: DomainRow | null = null;
+    if (toolCallId) {
+      const compound = await this.database.toolFactsSnapshot(toolCallId);
+      toolCall = requireSnapshotRow(compound.snapshot.toolCall, 'ToolCall', toolCallId);
+      turn = requireSnapshotRow(compound.snapshot.turn, 'Turn', requireId(toolCall.turn_id, 'ToolCall.turn_id'));
+    }
     if (duplicateSource) {
       assertSourceReceipt(duplicateSource, sourceReceipt, 'effect-receipt-write');
-      const existing = await this.requireExisting('EffectReceipt', receiptId);
+      const existing = existingById ?? await this.requireExisting('EffectReceipt', receiptId);
       this.logDeduplicatedReceipt(existing, outcome, source);
       return this.effectReceiptResult(existing, duplicateSource, true, toolCall);
     }
-    const existingRows = await this.list('EffectReceipt', { attempt_id: attemptId }, 2);
     if (existingRows.length > 0) {
       const committed = await this.commitSource({
         source,
@@ -1403,6 +1480,17 @@ export class EffectControlPlane {
           `application/vnd.limcode.effect-${effectKind}-receipt+json`
         );
     const now = this.timestamp();
+    const effectReceiptRow: DomainRow = {
+      id: receiptId,
+      attempt_id: attemptId,
+      effect_kind: effectKind,
+      outcome,
+      response_object_id: detail?.metadata.id ?? null,
+      conversation_id: turn?.conversation_id ?? null,
+      tool_call_id: toolCallId,
+      operation_id: operation.id,
+      received_at: now
+    };
     try {
       const committed = await this.commitSource({
         source,
@@ -1413,17 +1501,7 @@ export class EffectControlPlane {
         steps: [
           ...(detailAdmission?.storageSteps ?? []),
           ...(detail ? preparedContentSteps([detail], 'effect_receipt') : []),
-          DOMAIN_REPOSITORIES.domain('EffectReceipt').insert({
-            id: receiptId,
-            attempt_id: attemptId,
-            effect_kind: effectKind,
-            outcome,
-            response_object_id: detail?.metadata.id ?? null,
-            conversation_id: turn?.conversation_id ?? null,
-            tool_call_id: toolCallId,
-            operation_id: operation.id,
-            received_at: now
-          }),
+          DOMAIN_REPOSITORIES.domain('EffectReceipt').insert(effectReceiptRow),
           DOMAIN_REPOSITORIES.domain('EffectIntent').update(intent.id as string, {
             dispatch_state: 'receipt_written',
             updated_at: now
@@ -1434,8 +1512,7 @@ export class EffectControlPlane {
         const existing = await this.requireExisting('EffectReceipt', receiptId);
         return this.effectReceiptResult(existing, committed.receipt, true, toolCall);
       }
-      const written = await this.requireExisting('EffectReceipt', receiptId);
-      return this.effectReceiptResult(written, committed.receipt, false, toolCall, committed.commitSeq);
+      return this.effectReceiptResult(effectReceiptRow, committed.receipt, false, toolCall, committed.commitSeq);
     } catch (error) {
       if (!matchesExpectedUnique(error, [
         ['effect_receipt', ['id']],
@@ -1467,15 +1544,60 @@ export class EffectControlPlane {
     options: { finalize?: boolean } = {}
   ): Promise<ToolTerminalResult | null> {
     const source = normalizeSource(input.source, ['internal', 'recovery'], 'effect-reconcile');
-    const effectReceipt = await this.requireExisting('EffectReceipt', requireId(input.effectReceiptId, 'effectReceiptId'));
-    const attempt = await this.requireExisting('Attempt', requireId(effectReceipt.attempt_id, 'EffectReceipt.attempt_id'));
-    const operation = await this.requireExisting('Operation', requireId(attempt.operation_id, 'Attempt.operation_id'));
-    const toolCallId = requireId(operation.tool_call_id, 'Operation.tool_call_id');
-    const toolCall = await this.requireExisting('ToolCall', toolCallId);
+    const effectReceiptId = requireId(input.effectReceiptId, 'effectReceiptId');
+    const firstSnap = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('EffectReceipt').get(effectReceiptId),
+      DOMAIN_REPOSITORIES.domain('CommandReceipt').list({
+        where: { source_kind: source.kind, source_key: source.key },
+        limit: 2
+      })
+    ]);
+    const effectReceipt = requireSnapshotRow(firstSnap.snapshot[0], 'EffectReceipt', effectReceiptId);
+    const duplicate = requireSnapshotRows(firstSnap.snapshot[1], 'CommandReceipt')[0];
+    const attemptId = requireId(effectReceipt.attempt_id, 'EffectReceipt.attempt_id');
+    const hintOperationId = typeof effectReceipt.operation_id === 'string' && effectReceipt.operation_id
+      ? effectReceipt.operation_id
+      : null;
+    const hintToolCallId = typeof effectReceipt.tool_call_id === 'string' && effectReceipt.tool_call_id
+      ? effectReceipt.tool_call_id
+      : null;
+    let attempt: DomainRow;
+    let operation: DomainRow;
+    let toolCallId: string;
+    let existingOutcome: DomainRow | undefined;
+    let preloadedCompound: Awaited<ReturnType<RuntimeDatabase['toolFactsSnapshot']>> | undefined;
+    if (hintOperationId && hintToolCallId) {
+      const [secondSnap, compound] = await Promise.all([
+        this.database.snapshot([
+          DOMAIN_REPOSITORIES.domain('Attempt').get(attemptId),
+          DOMAIN_REPOSITORIES.domain('Operation').get(hintOperationId),
+          DOMAIN_REPOSITORIES.domain('ToolOutcome').list({ where: { tool_call_id: hintToolCallId }, limit: 2 })
+        ]),
+        this.database.toolFactsSnapshot(hintToolCallId)
+      ]);
+      attempt = requireSnapshotRow(secondSnap.snapshot[0], 'Attempt', attemptId);
+      const actualOperationId = requireId(attempt.operation_id, 'Attempt.operation_id');
+      operation = actualOperationId === hintOperationId
+        ? requireSnapshotRow(secondSnap.snapshot[1], 'Operation', hintOperationId)
+        : await this.requireExisting('Operation', actualOperationId);
+      toolCallId = requireId(operation.tool_call_id, 'Operation.tool_call_id');
+      if (toolCallId === hintToolCallId) {
+        existingOutcome = requireSnapshotRows(secondSnap.snapshot[2], 'ToolOutcome')[0];
+        preloadedCompound = compound;
+      } else {
+        existingOutcome = await this.findToolOutcome(toolCallId);
+      }
+    } else {
+      attempt = await this.requireExisting('Attempt', attemptId);
+      operation = await this.requireExisting('Operation', requireId(attempt.operation_id, 'Attempt.operation_id'));
+      toolCallId = requireId(operation.tool_call_id, 'Operation.tool_call_id');
+      existingOutcome = await this.findToolOutcome(toolCallId);
+    }
+    const compound = preloadedCompound ?? await this.database.toolFactsSnapshot(toolCallId);
+    const toolCall = requireSnapshotRow(compound.snapshot.toolCall, 'ToolCall', toolCallId);
     const turnId = requireId(toolCall.turn_id, 'ToolCall.turn_id');
-    const turn = await this.requireExisting('Turn', turnId);
+    const turn = requireSnapshotRow(compound.snapshot.turn, 'Turn', turnId);
     const sourceReceipt = sourceReceiptId(source, 'effect-reconcile', JSON.stringify([effectReceipt.id, input.outcome]));
-    const duplicate = await this.findSourceReceipt(source);
     if (duplicate) {
       assertSourceReceipt(duplicate, sourceReceipt, 'effect-reconcile');
       const replay = await this.readTerminalResult(toolCallId, true, duplicate.id as string);
@@ -1485,7 +1607,6 @@ export class EffectControlPlane {
       return finalized.find((entry) => entry.toolCallId === toolCallId)
         ?? await this.readTerminalResult(toolCallId, true, duplicate.id as string);
     }
-    const existingOutcome = await this.findToolOutcome(toolCallId);
     if (existingOutcome || turn.status === TERMINAL_TURN) {
       const committed = await this.commitSource({
         source,
@@ -1500,7 +1621,7 @@ export class EffectControlPlane {
         : null;
     }
     requireOperationOutcome(input.outcome);
-    const facts = await this.requireToolFacts(toolCallId, true);
+    const facts = this.validateToolFactsFromCompound(toolCallId, compound, true);
     const now = this.timestamp();
     const operationAlreadyTerminal = isTerminalOperationStatus(operation.status);
     const steps: RepositoryTransactionStep[] = [
@@ -1803,7 +1924,31 @@ export class EffectControlPlane {
     const status = requireToolOutcome(input.status);
     const scope = JSON.stringify([toolCallId, status]);
     const receiptId = sourceReceiptId(source, 'tool-settle-without-effect', scope);
-    const duplicate = await this.findSourceReceipt(source);
+    const ids = terminalIds(toolCallId);
+    const operationFastLimit = 64;
+    const fence = currentExecutionLeaseFence();
+    const preflightQueries: Parameters<RuntimeDatabase['snapshot']>[0] = [
+      DOMAIN_REPOSITORIES.domain('CommandReceipt').list({
+        where: { source_kind: source.kind, source_key: source.key },
+        limit: 2
+      }),
+      DOMAIN_REPOSITORIES.domain('ToolOutcome').list({ where: { tool_call_id: toolCallId }, limit: 2 }),
+      DOMAIN_REPOSITORIES.domain('ToolModelResult').list({ where: { tool_call_id: toolCallId }, limit: 2 }),
+      DOMAIN_REPOSITORIES.domain('MessageRevision').get(ids.messageRevisionId),
+      DOMAIN_REPOSITORIES.domain('Operation').list({ where: { tool_call_id: toolCallId }, limit: operationFastLimit }),
+      DOMAIN_REPOSITORIES.domain('FileChangeSet').list({ where: { tool_call_id: toolCallId }, limit: 1 }),
+      ...(fence
+        ? [
+            DOMAIN_REPOSITORIES.domain('ToolCall').get(toolCallId),
+            DOMAIN_REPOSITORIES.domain('ToolExecution').list({ where: { tool_call_id: toolCallId }, limit: 2 }),
+            DOMAIN_REPOSITORIES.domain('Turn').get(fence.turnId),
+            DOMAIN_REPOSITORIES.domain('ExecutionLease').get(fence.id),
+            DOMAIN_REPOSITORIES.domain('Conversation').get(fence.conversationId)
+          ]
+        : [])
+    ];
+    const preflight = await this.database.snapshot(preflightQueries);
+    const duplicate = requireSnapshotRows(preflight.snapshot[0], 'CommandReceipt')[0];
     if (duplicate) {
       assertSourceReceipt(duplicate, receiptId, 'tool-settle-without-effect');
       const facts = await this.requireToolFacts(toolCallId, false);
@@ -1822,8 +1967,37 @@ export class EffectControlPlane {
       );
     }
 
-    const facts = await this.requireToolFacts(toolCallId, true);
-    const existingTerminal = await this.readTerminalResult(toolCallId, true);
+    let facts: ToolFacts;
+    const fencedToolCall = fence && preflight.snapshot[6] && !Array.isArray(preflight.snapshot[6])
+      ? preflight.snapshot[6]
+      : null;
+    if (fence && fencedToolCall && fencedToolCall.turn_id === fence.turnId) {
+      const fencedExecutions = requireSnapshotRows(preflight.snapshot[7], 'ToolExecution');
+      const fencedTurn = requireSnapshotRow(preflight.snapshot[8], 'Turn', fence.turnId);
+      const fencedLease = preflight.snapshot[9] && !Array.isArray(preflight.snapshot[9])
+        ? [preflight.snapshot[9]]
+        : [];
+      const fencedConversation = requireSnapshotRow(preflight.snapshot[10], 'Conversation', fence.conversationId);
+      facts = this.validateToolFactsRows(
+        toolCallId,
+        fencedToolCall,
+        fencedExecutions,
+        fencedTurn,
+        fencedLease,
+        fencedConversation,
+        true
+      );
+    } else {
+      facts = await this.requireToolFacts(toolCallId, true);
+    }
+    const existingTerminal = this.terminalResultFromSnapshot(
+      toolCallId,
+      ids,
+      true,
+      preflight.snapshot[1],
+      preflight.snapshot[2],
+      preflight.snapshot[3]
+    );
     if (existingTerminal) {
       const committed = await this.commitSource({
         source,
@@ -1842,10 +2016,14 @@ export class EffectControlPlane {
       );
     }
 
-    const operations = await listAllDomainRows(this.database, 'Operation', { tool_call_id: toolCallId });
+    const operationsPage = requireSnapshotRows(preflight.snapshot[4], 'Operation');
+    const operations = operationsPage.length < operationFastLimit
+      ? operationsPage
+      : await listAllDomainRows(this.database, 'Operation', { tool_call_id: toolCallId });
     if (operations.some((operation) => !isTerminalOperationStatus(operation.status))) {
       throw new Error(`ToolCall ${toolCallId} has a non-terminal Operation and cannot use no-effect settlement.`);
     }
+    const changeSets = requireSnapshotRows(preflight.snapshot[5], 'FileChangeSet');
     const now = this.timestamp();
     let settledStatus = status;
     let steps: RepositoryTransactionStep[] = [];
@@ -1853,7 +2031,7 @@ export class EffectControlPlane {
       if (facts.toolCall.status !== 'pending' || facts.execution.status !== 'pending') {
         throw new Error(`ToolCall ${toolCallId} cannot persist a no-effect result from ${String(facts.toolCall.status)}/${String(facts.execution.status)}.`);
       }
-      if ((await this.list('FileChangeSet', { tool_call_id: toolCallId }, 1)).length > 0) {
+      if (changeSets.length > 0) {
         throw new Error(`ToolCall ${toolCallId} has a FileChangeSet and cannot bypass its decision path.`);
       }
       const preparedAttachment = await this.prepareToolResultAdmission(
@@ -1951,7 +2129,11 @@ export class EffectControlPlane {
       : finalized.find((entry) => entry.toolCallId === toolCallId)
         ?? await this.readTerminalResult(toolCallId, committed.deduplicated, committed.receipt.id as string);
     const persistedStatus = terminal?.status
-      ?? await this.persistedToolOperationStatus(toolCallId, settledStatus);
+      ?? (!committed.deduplicated && operations.length === 0
+        ? settledStatus
+        : operations.length === 1 && isTerminalOperationStatus(operations[0].status)
+          ? requireToolOutcome(operations[0].status)
+          : await this.persistedToolOperationStatus(toolCallId, settledStatus));
     return this.settlementResult(
       committed.receipt.id as string,
       toolCallId,
@@ -2143,9 +2325,27 @@ export class EffectControlPlane {
     const requireLease = options.requireLease !== false;
     const facts = await this.requireToolFacts(toolCallId, requireLease);
     await this.assertCallIsNextForModelResult(facts.toolCall, plannedPredecessors);
+    return this.buildTerminalPlanFromFacts(facts, status, detail, receiptId, {
+      requireLease,
+      attachmentsFrozen: options.attachmentsFrozen
+    });
+  }
+
+  private async buildTerminalPlanFromFacts(
+    facts: ToolFacts,
+    status: ToolOutcomeStatus,
+    detail: unknown,
+    receiptId: string,
+    options: {
+      requireLease: boolean;
+      attachmentsFrozen?: boolean;
+      argumentsMetadata?: ContentObjectMetadata;
+    }
+  ): Promise<ToolTerminalPlan> {
+    const toolCallId = requireId(facts.toolCall.id, 'ToolCall.id');
     const now = this.timestamp();
     const ids = terminalIds(toolCallId);
-    const terminalDetail = await this.toolTerminalDetail(facts.toolCall, detail);
+    const terminalDetail = await this.toolTerminalDetail(facts.toolCall, detail, options.argumentsMetadata);
     const attachmentAdmission = this.attachments
       ? options.attachmentsFrozen
         ? await this.attachments.prepareFrozenValueAttachments(terminalDetail, `Tool ${toolCallId} terminal result`)
@@ -2158,7 +2358,7 @@ export class EffectControlPlane {
     );
     const steps: RepositoryTransactionStep[] = [
       DOMAIN_REPOSITORIES.domain('Turn').assert(facts.turn.id as string, { status: ACTIVE_TURN }),
-      ...(requireLease ? [DOMAIN_REPOSITORIES.domain('ExecutionLease').assert(facts.lease.id as string, {
+      ...(options.requireLease ? [DOMAIN_REPOSITORIES.domain('ExecutionLease').assert(facts.lease.id as string, {
         conversation_id: facts.conversation.id,
         turn_id: facts.turn.id
       })] : []),
@@ -2294,62 +2494,168 @@ export class EffectControlPlane {
     }
   }
 
-  private async listNonTerminalToolCalls(turnId: string): Promise<DomainRow[]> {
-    const statuses = ['pending', 'executing', 'waiting_approval', 'waiting_answer'] as const;
-    const pageLimit = 256;
-    const snap = await this.database.snapshot(statuses.map((status) =>
-      DOMAIN_REPOSITORIES.domain('ToolCall').list({ where: { turn_id: turnId, status }, limit: pageLimit })
-    ));
-    const collected: DomainRow[] = [];
-    for (let index = 0; index < statuses.length; index += 1) {
-      const value = snap.snapshot[index];
-      const page = Array.isArray(value) ? value as DomainRow[] : [];
-      if (page.length < pageLimit) {
-        collected.push(...page);
-      } else {
-        collected.push(...await listAllDomainRows(this.database, 'ToolCall', { turn_id: turnId, status: statuses[index] }));
-      }
-    }
-    return collected.sort((left, right) => compareBigInt(left.call_seq, right.call_seq));
-  }
-
   private async finalizeReadyInOrderPass(turnId: string): Promise<ToolTerminalResult[]> {
-    const turn = await this.requireExisting('Turn', turnId);
-    if (turn.status !== ACTIVE_TURN) return [];
-    const calls = await this.listNonTerminalToolCalls(turnId);
+    const toolCallFastLimit = 256;
+    const headSnap = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
+      DOMAIN_REPOSITORIES.domain('ToolCall').list({ where: { turn_id: turnId }, limit: toolCallFastLimit }),
+      DOMAIN_REPOSITORIES.domain('ExecutionLease').list({ where: { turn_id: turnId }, limit: 2 })
+    ]);
+    let currentTurn = requireSnapshotRow(headSnap.snapshot[0], 'Turn', turnId);
+    if (currentTurn.status !== ACTIVE_TURN) return [];
+    const callsPage = requireSnapshotRows(headSnap.snapshot[1], 'ToolCall');
+    const allCalls = (callsPage.length < toolCallFastLimit
+      ? callsPage
+      : await listAllDomainRows(this.database, 'ToolCall', { turn_id: turnId }))
+      .sort((left, right) => compareBigInt(left.call_seq, right.call_seq));
+    const calls = allCalls.filter((call) => call.status !== 'terminal');
     if (calls.length === 0) return [];
-    const batched = await this.finalizeFreshNoEffectPrefix(turnId, calls);
+    let currentLeases = requireSnapshotRows(headSnap.snapshot[2], 'ExecutionLease');
+    const batched = await this.finalizeFreshNoEffectPrefix(turnId, calls, {
+      turn: currentTurn,
+      leases: currentLeases
+    });
     const finalized: ToolTerminalResult[] = batched ?? [];
     const batchedIds = new Set(finalized.map((entry) => entry.toolCallId));
+    const verifiedOutcomeIds = new Set<string>(batchedIds);
+    let committedInPass = finalized.length > 0;
+    const conversationId = requireId(currentTurn.conversation_id, 'Turn.conversation_id');
+    const conversationRow: DomainRow = { id: conversationId };
+    const operationFastLimit = 64;
     for (const call of calls) {
       if (call.status === 'terminal') continue;
       const toolCallId = call.id as string;
       if (batchedIds.has(toolCallId)) continue;
-      const existing = await this.readTerminalResult(toolCallId, true);
-      if (existing) continue;
-      const operations = await listAllDomainRows(this.database, 'Operation', { tool_call_id: toolCallId });
-      const ready = await this.readReadyToolOutcome(toolCallId, operations);
-      if (!ready) break;
-      const { status, detail } = ready;
+      const ids = terminalIds(toolCallId);
       const source: PhaseDCommandSource = { kind: 'internal', key: `tool-finalize:${toolCallId}` };
       const receiptId = sourceReceiptId(source, 'tool-finalize', toolCallId);
-      const plan = await this.prepareTerminalPlan(
+      const callSeq = requireBigInt(call.call_seq, 'ToolCall.call_seq');
+      const predecessorsToVerify = allCalls.filter((candidate) => {
+        if (candidate.status === 'terminal') return false;
+        const candidateSeq = requireBigInt(candidate.call_seq, 'ToolCall.call_seq');
+        return candidateSeq < callSeq && !verifiedOutcomeIds.has(requireId(candidate.id, 'ToolCall.id'));
+      });
+      const needsArgumentsContent = TOOL_TERMINAL_DETAIL_NAMES.has(String(call.tool_name));
+      const queries: Parameters<RuntimeDatabase['snapshot']>[0] = [
+        DOMAIN_REPOSITORIES.domain('ToolOutcome').list({ where: { tool_call_id: toolCallId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('ToolModelResult').list({ where: { tool_call_id: toolCallId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('MessageRevision').get(ids.messageRevisionId),
+        DOMAIN_REPOSITORIES.domain('Operation').list({ where: { tool_call_id: toolCallId }, limit: operationFastLimit }),
+        DOMAIN_REPOSITORIES.domain('ToolResultArtifact').list({
+          where: { tool_call_id: toolCallId, role: 'model_response' },
+          limit: 2
+        }),
+        DOMAIN_REPOSITORIES.domain('ToolResultArtifact').list({
+          where: { tool_call_id: toolCallId, role: 'no_effect_result' },
+          limit: 2
+        }),
+        DOMAIN_REPOSITORIES.domain('FileChangeSet').list({ where: { tool_call_id: toolCallId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('CommandReceipt').list({
+          where: { source_kind: source.kind, source_key: source.key },
+          limit: 2
+        }),
+        DOMAIN_REPOSITORIES.domain('ToolExecution').list({ where: { tool_call_id: toolCallId }, limit: 2 })
+      ];
+      let nextIndex = queries.length;
+      const turnRefreshIndex = committedInPass ? nextIndex++ : -1;
+      const leaseRefreshIndex = committedInPass ? nextIndex++ : -1;
+      if (committedInPass) {
+        queries.push(
+          DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
+          DOMAIN_REPOSITORIES.domain('ExecutionLease').list({ where: { turn_id: turnId }, limit: 2 })
+        );
+      }
+      const argumentsIndex = needsArgumentsContent ? nextIndex++ : -1;
+      if (needsArgumentsContent) {
+        queries.push(DOMAIN_REPOSITORIES.domain('ContentObject').get(
+          requireId(call.arguments_object_id, 'ToolCall.arguments_object_id')
+        ));
+      }
+      const predecessorsStartIndex = nextIndex;
+      for (const predecessor of predecessorsToVerify) {
+        queries.push(DOMAIN_REPOSITORIES.domain('ToolOutcome').list({
+          where: { tool_call_id: requireId(predecessor.id, 'ToolCall.id') },
+          limit: 2
+        }));
+      }
+      const callSnap = await this.database.snapshot(queries);
+      const existing = this.terminalResultFromSnapshot(
         toolCallId,
+        ids,
+        true,
+        callSnap.snapshot[0],
+        callSnap.snapshot[1],
+        callSnap.snapshot[2]
+      );
+      if (existing) {
+        verifiedOutcomeIds.add(toolCallId);
+        continue;
+      }
+      if (turnRefreshIndex >= 0) {
+        currentTurn = requireSnapshotRow(callSnap.snapshot[turnRefreshIndex], 'Turn', turnId);
+        currentLeases = requireSnapshotRows(callSnap.snapshot[leaseRefreshIndex], 'ExecutionLease');
+      }
+      const operationsPage = requireSnapshotRows(callSnap.snapshot[3], 'Operation');
+      const operations = operationsPage.length < operationFastLimit
+        ? operationsPage
+        : await listAllDomainRows(this.database, 'Operation', { tool_call_id: toolCallId });
+      const ready = await this.readReadyToolOutcome(toolCallId, operations, {
+        modelArtifacts: requireSnapshotRows(callSnap.snapshot[4], 'ToolResultArtifact'),
+        noEffectArtifacts: requireSnapshotRows(callSnap.snapshot[5], 'ToolResultArtifact'),
+        changeSets: requireSnapshotRows(callSnap.snapshot[6], 'FileChangeSet')
+      });
+      if (!ready) break;
+      for (let index = 0; index < predecessorsToVerify.length; index += 1) {
+        const predecessor = predecessorsToVerify[index]!;
+        const predecessorOutcomes = requireSnapshotRows(
+          callSnap.snapshot[predecessorsStartIndex + index],
+          'ToolOutcome'
+        );
+        if (predecessorOutcomes.length === 0) {
+          throw new ToolCallOrderBlockedError(
+            toolCallId,
+            requireBigInt(predecessor.call_seq, 'ToolCall.call_seq').toString()
+          );
+        }
+        verifiedOutcomeIds.add(requireId(predecessor.id, 'ToolCall.id'));
+      }
+      const executions = requireSnapshotRows(callSnap.snapshot[8], 'ToolExecution');
+      const facts = this.validateToolFactsRows(
+        toolCallId,
+        call,
+        executions,
+        currentTurn,
+        currentLeases,
+        conversationRow,
+        true
+      );
+      const argumentsMetadata = argumentsIndex >= 0
+        ? requireSnapshotRow(
+            callSnap.snapshot[argumentsIndex],
+            'ContentObject',
+            requireId(call.arguments_object_id, 'ToolCall.arguments_object_id')
+          ) as unknown as ContentObjectMetadata
+        : undefined;
+      const receiptRows = requireSnapshotRows(callSnap.snapshot[7], 'CommandReceipt');
+      const { status, detail } = ready;
+      const plan = await this.buildTerminalPlanFromFacts(
+        facts,
         status,
         detail,
         receiptId,
-        new Set(),
-        { attachmentsFrozen: true }
+        { requireLease: true, attachmentsFrozen: true, argumentsMetadata }
       );
-      const facts = await this.requireToolFacts(toolCallId, true);
       try {
         const committed = await this.commitSource({
           source,
           receiptId,
           conversationId: facts.conversation.id as string,
           turnId,
+          receiptPreflight: { receipt: receiptRows[0] ?? null },
           steps: plan.steps
         });
+        committedInPass = true;
+        verifiedOutcomeIds.add(toolCallId);
         if (committed.deduplicated) {
           const replay = await this.readTerminalResult(toolCallId, true, committed.receipt.id as string);
           if (replay) finalized.push(replay);
@@ -2373,6 +2679,8 @@ export class EffectControlPlane {
         ])) throw error;
         const raced = await this.readTerminalResult(toolCallId, true);
         if (!raced) throw error;
+        committedInPass = true;
+        verifiedOutcomeIds.add(toolCallId);
         finalized.push(raced);
       }
     }
@@ -2381,7 +2689,8 @@ export class EffectControlPlane {
 
   private async finalizeFreshNoEffectPrefix(
     turnId: string,
-    calls: readonly DomainRow[]
+    calls: readonly DomainRow[],
+    preloadedTurnContext?: { turn: DomainRow; leases: DomainRow[] }
   ): Promise<ToolTerminalResult[] | null> {
     const pending = calls.filter((call) => call.status !== 'terminal');
     if (pending.length < 2) return null;
@@ -2442,11 +2751,23 @@ export class EffectControlPlane {
     }
     if (readyFacts.length < 2) return null;
 
-    const metadataSnapshot = await this.database.snapshot(readyFacts.map((facts) =>
+    const argObjectIndices: number[] = [];
+    const metadataQueries: Parameters<RuntimeDatabase['snapshot']>[0] = readyFacts.map((facts) =>
       DOMAIN_REPOSITORIES.domain('ContentObject').get(
         requireId(facts.artifact.content_object_id, 'ToolResultArtifact.content_object_id')
       )
-    ));
+    );
+    for (const facts of readyFacts) {
+      if (TOOL_TERMINAL_DETAIL_NAMES.has(String(facts.call.tool_name))) {
+        argObjectIndices.push(metadataQueries.length);
+        metadataQueries.push(DOMAIN_REPOSITORIES.domain('ContentObject').get(
+          requireId(facts.call.arguments_object_id, 'ToolCall.arguments_object_id')
+        ));
+      } else {
+        argObjectIndices.push(-1);
+      }
+    }
+    const metadataSnapshot = await this.database.snapshot(metadataQueries);
     const ready = await Promise.all(readyFacts.map(async (facts, index) => {
       const metadata = metadataSnapshot.snapshot[index];
       if (!metadata || Array.isArray(metadata)) throw new Error('Readonly result artifact ContentObject does not exist.');
@@ -2456,9 +2777,41 @@ export class EffectControlPlane {
       if (body.toolCallId !== toolCallId || status !== facts.operation.status) {
         throw new Error(`ToolCall ${toolCallId} no-effect result artifact is inconsistent.`);
       }
-      return { ...facts, toolCallId, status, detail: await this.toolTerminalDetail(facts.call, body.detail) };
+      const argIdx = argObjectIndices[index]!;
+      const argMeta = argIdx >= 0
+        ? requireSnapshotRow(
+            metadataSnapshot.snapshot[argIdx],
+            'ContentObject',
+            requireId(facts.call.arguments_object_id, 'ToolCall.arguments_object_id')
+          ) as unknown as ContentObjectMetadata
+        : undefined;
+      return { ...facts, toolCallId, status, detail: await this.toolTerminalDetail(facts.call, body.detail, argMeta) };
     }));
-    const context = await this.requireActiveTurnContext(turnId);
+    let context: { turn: DomainRow; lease: DomainRow; conversation: DomainRow };
+    if (preloadedTurnContext) {
+      const turn = preloadedTurnContext.turn;
+      const leases = preloadedTurnContext.leases;
+      if (turn.status !== ACTIVE_TURN) throw new Error(`Turn ${turnId} is not active.`);
+      if (leases.length !== 1) throw new Error(`Turn ${turnId} must have exactly one ExecutionLease.`);
+      const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
+      const lease = leases[0];
+      if (lease.conversation_id !== conversationId || lease.turn_id !== turnId) {
+        throw new Error(`Turn ${turnId} ExecutionLease relationship is inconsistent.`);
+      }
+      const fence = currentExecutionLeaseFence();
+      if (fence) {
+        if (fence.turnId !== turnId) {
+          throw new Error(`Turn ${turnId} does not match captured ExecutionLease Turn ${fence.turnId}.`);
+        }
+        if (conversationId !== fence.conversationId || lease.id !== fence.id) {
+          throw new Error(`Turn ${turnId} does not belong to its captured ExecutionLease Conversation.`);
+        }
+        assertExecutionLeaseIdentity(lease, fence);
+      }
+      context = { turn, lease, conversation: { id: conversationId } };
+    } else {
+      context = await this.requireActiveTurnContext(turnId);
+    }
     const attachmentAdmissions = await Promise.all(ready.map((entry) => this.attachments
       ? this.attachments.prepareFrozenValueAttachments(entry.detail, `Tool ${entry.toolCallId} terminal result`)
       : Promise.resolve({ value: entry.detail, attachments: [], storageSteps: [], totalBytes: 0 })));
@@ -2800,15 +3153,37 @@ export class EffectControlPlane {
 
   private async requireToolFacts(toolCallId: string, requireLease: boolean): Promise<ToolFacts> {
     const compound = await this.database.toolFactsSnapshot(toolCallId);
+    return this.validateToolFactsFromCompound(toolCallId, compound, requireLease);
+  }
+
+  private validateToolFactsFromCompound(
+    toolCallId: string,
+    compound: Awaited<ReturnType<RuntimeDatabase['toolFactsSnapshot']>>,
+    requireLease: boolean
+  ): ToolFacts {
     const toolCall = requireSnapshotRow(compound.snapshot.toolCall, 'ToolCall', toolCallId);
     const executions = requireSnapshotRows(compound.snapshot.executions, 'ToolExecution');
-    assertSingleToolExecution(toolCallId, executions);
     const turnId = requireId(toolCall.turn_id, 'ToolCall.turn_id');
     const turn = requireSnapshotRow(compound.snapshot.turn, 'Turn', turnId);
     const leases = requireSnapshotRows(compound.snapshot.leases, 'ExecutionLease');
-    if (leases.length > 1) throw new Error(`Turn ${turnId} must not have multiple ExecutionLeases.`);
     const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
     const conversation = requireSnapshotRow(compound.snapshot.conversation, 'Conversation', conversationId);
+    return this.validateToolFactsRows(toolCallId, toolCall, executions, turn, leases, conversation, requireLease);
+  }
+
+  private validateToolFactsRows(
+    toolCallId: string,
+    toolCall: DomainRow,
+    executions: DomainRow[],
+    turn: DomainRow,
+    leases: DomainRow[],
+    conversation: DomainRow,
+    requireLease: boolean
+  ): ToolFacts {
+    assertSingleToolExecution(toolCallId, executions);
+    const turnId = requireId(toolCall.turn_id, 'ToolCall.turn_id');
+    if (leases.length > 1) throw new Error(`Turn ${turnId} must not have multiple ExecutionLeases.`);
+    const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
     const lease = leases[0];
     if (lease && (lease.turn_id !== turnId || lease.conversation_id !== conversationId)) {
       throw new Error(`Turn ${turnId} ExecutionLease relationship is inconsistent.`);
@@ -2877,14 +3252,35 @@ export class EffectControlPlane {
   ): Promise<void> {
     const turnId = requireId(toolCall.turn_id, 'ToolCall.turn_id');
     const callSeq = requireBigInt(toolCall.call_seq, 'ToolCall.call_seq');
-    const calls = (await listAllDomainRows(this.database, 'ToolCall', { turn_id: turnId }))
+    const fastLimit = 256;
+    const callsPage = requireSnapshotRows(
+      (await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('ToolCall').list({ where: { turn_id: turnId }, limit: fastLimit })
+      ])).snapshot[0],
+      'ToolCall'
+    );
+    const calls = (callsPage.length < fastLimit
+      ? callsPage
+      : await listAllDomainRows(this.database, 'ToolCall', { turn_id: turnId }))
       .sort((left, right) => compareBigInt(left.call_seq, right.call_seq));
+    const needed: Array<{ id: string; seq: bigint }> = [];
     for (const candidate of calls) {
       const candidateSeq = requireBigInt(candidate.call_seq, 'ToolCall.call_seq');
       if (candidateSeq >= callSeq) break;
+      if (candidate.status === 'terminal') continue;
       const candidateId = requireId(candidate.id, 'ToolCall.id');
-      if (!plannedPredecessors.has(candidateId) && !await this.findToolOutcome(candidateId)) {
-        throw new ToolCallOrderBlockedError(toolCall.id as string, candidateSeq.toString());
+      if (!plannedPredecessors.has(candidateId)) {
+        needed.push({ id: candidateId, seq: candidateSeq });
+      }
+    }
+    if (needed.length === 0) return;
+    const outcomesSnap = await this.database.snapshot(needed.map((candidate) =>
+      DOMAIN_REPOSITORIES.domain('ToolOutcome').list({ where: { tool_call_id: candidate.id }, limit: 2 })
+    ));
+    for (let index = 0; index < needed.length; index += 1) {
+      const outcomes = requireSnapshotRows(outcomesSnap.snapshot[index], 'ToolOutcome');
+      if (outcomes.length === 0) {
+        throw new ToolCallOrderBlockedError(toolCall.id as string, needed[index]!.seq.toString());
       }
     }
   }
@@ -2894,10 +3290,15 @@ export class EffectControlPlane {
   }
 
   /** Presentation from frozen arguments; this never approves or executes an operation. */
-  private async toolTerminalDetail(toolCall: DomainRow, detail: unknown): Promise<unknown> {
+  private async toolTerminalDetail(
+    toolCall: DomainRow,
+    detail: unknown,
+    preloadedArgumentsMetadata?: ContentObjectMetadata
+  ): Promise<unknown> {
     const record = plainRecord(detail);
-    if (!['edit', 'bash', 'shell', 'read', 'run_agent', 'read_agent_answer', 'update_task_list'].includes(String(toolCall.tool_name)) || !record) return detail;
-    const metadata = await this.requireContentObject(requireId(toolCall.arguments_object_id, 'ToolCall.arguments_object_id'));
+    if (!TOOL_TERMINAL_DETAIL_NAMES.has(String(toolCall.tool_name)) || !record) return detail;
+    const metadata = preloadedArgumentsMetadata
+      ?? await this.requireContentObject(requireId(toolCall.arguments_object_id, 'ToolCall.arguments_object_id'));
     const rawArguments: unknown = JSON.parse((await this.contentStore.read(metadata)).toString('utf8'));
     try {
       if (toolCall.tool_name === 'bash' || toolCall.tool_name === 'shell') {
@@ -2928,14 +3329,34 @@ export class EffectControlPlane {
 
   private async readReadyToolOutcome(
     toolCallId: string,
-    operations: DomainRow[]
+    operations: DomainRow[],
+    preloaded?: {
+      modelArtifacts: DomainRow[];
+      noEffectArtifacts: DomainRow[];
+      changeSets: DomainRow[];
+    }
   ): Promise<{ status: ToolOutcomeStatus; detail: unknown } | null> {
     if (operations.length > 0) {
       if (operations.some((operation) => !isTerminalOperationStatus(operation.status))) return null;
-      const modelArtifacts = await this.list('ToolResultArtifact', {
-        tool_call_id: toolCallId,
-        role: 'model_response'
-      }, 2);
+      let modelArtifacts: DomainRow[];
+      let artifacts: DomainRow[];
+      if (preloaded) {
+        modelArtifacts = preloaded.modelArtifacts;
+        artifacts = preloaded.noEffectArtifacts;
+      } else {
+        const artifactSnap = await this.database.snapshot([
+          DOMAIN_REPOSITORIES.domain('ToolResultArtifact').list({
+            where: { tool_call_id: toolCallId, role: 'model_response' },
+            limit: 2
+          }),
+          DOMAIN_REPOSITORIES.domain('ToolResultArtifact').list({
+            where: { tool_call_id: toolCallId, role: 'no_effect_result' },
+            limit: 2
+          })
+        ]);
+        modelArtifacts = requireSnapshotRows(artifactSnap.snapshot[0], 'ToolResultArtifact');
+        artifacts = requireSnapshotRows(artifactSnap.snapshot[1], 'ToolResultArtifact');
+      }
       if (modelArtifacts.length > 0) {
         if (modelArtifacts.length !== 1) {
           throw new Error(`ToolCall ${toolCallId} has multiple model_response artifacts.`);
@@ -2951,10 +3372,6 @@ export class EffectControlPlane {
         }
         return { status, detail: body.detail };
       }
-      const artifacts = await this.list('ToolResultArtifact', {
-        tool_call_id: toolCallId,
-        role: 'no_effect_result'
-      }, 2);
       if (artifacts.length > 0) {
         if (artifacts.length !== 1 || operations.length !== 1) {
           throw new Error(`ToolCall ${toolCallId} no-effect result facts are not one-to-one.`);
@@ -2983,7 +3400,7 @@ export class EffectControlPlane {
         detail: hoistOperationAttachmentParts(operationDetails)
       };
     }
-    const changeSets = await this.list('FileChangeSet', { tool_call_id: toolCallId }, 2);
+    const changeSets = preloaded?.changeSets ?? await this.list('FileChangeSet', { tool_call_id: toolCallId }, 2);
     if (changeSets.length !== 1) return null;
     const decisions = await this.list('FileChangeDecision', { change_set_id: changeSets[0].id }, 2);
     if (decisions.length !== 1) return null;
@@ -2996,12 +3413,25 @@ export class EffectControlPlane {
   }
 
   private async operationsRequireModelResponse(operations: readonly DomainRow[]): Promise<boolean> {
-    for (const operation of operations) {
-      const attempts = await listAllDomainRows(this.database, 'Attempt', { operation_id: operation.id });
-      for (const attempt of attempts) {
-        const intents = await this.list('EffectIntent', { attempt_id: attempt.id }, 2);
-        if (intents.some((intent) => intent.effect_kind === 'process_start')) return true;
-      }
+    if (operations.length === 0) return false;
+    const fastLimit = 64;
+    const attemptsSnap = await this.database.snapshot(operations.map((operation) =>
+      DOMAIN_REPOSITORIES.domain('Attempt').list({ where: { operation_id: operation.id }, limit: fastLimit })
+    ));
+    const attempts: DomainRow[] = [];
+    for (let index = 0; index < operations.length; index += 1) {
+      const page = requireSnapshotRows(attemptsSnap.snapshot[index], 'Attempt');
+      attempts.push(...(page.length < fastLimit
+        ? page
+        : await listAllDomainRows(this.database, 'Attempt', { operation_id: operations[index]!.id })));
+    }
+    if (attempts.length === 0) return false;
+    const intentsSnap = await this.database.snapshot(attempts.map((attempt) =>
+      DOMAIN_REPOSITORIES.domain('EffectIntent').list({ where: { attempt_id: attempt.id }, limit: 2 })
+    ));
+    for (let index = 0; index < attempts.length; index += 1) {
+      const intents = requireSnapshotRows(intentsSnap.snapshot[index], 'EffectIntent');
+      if (intents.some((intent) => intent.effect_kind === 'process_start')) return true;
     }
     return false;
   }
@@ -3010,9 +3440,16 @@ export class EffectControlPlane {
     effectReceiptId?: string;
     detail?: unknown;
   }> {
-    const attempts = (await listAllDomainRows(this.database, 'Attempt', {
-      operation_id: operation.id
-    })).sort((left, right) => compareBigInt(left.attempt_seq, right.attempt_seq));
+    const fastLimit = 64;
+    const firstSnap = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('Attempt').list({ where: { operation_id: operation.id }, limit: fastLimit }),
+      DOMAIN_REPOSITORIES.domain('OutcomePause').list({ where: { operation_id: operation.id }, limit: 2 })
+    ]);
+    const attemptsPage = requireSnapshotRows(firstSnap.snapshot[0], 'Attempt');
+    const attempts = (attemptsPage.length < fastLimit
+      ? attemptsPage
+      : await listAllDomainRows(this.database, 'Attempt', { operation_id: operation.id }))
+      .sort((left, right) => compareBigInt(left.attempt_seq, right.attempt_seq));
     const attempt = attempts[attempts.length - 1];
     if (attempt) {
       const receipts = await this.list('EffectReceipt', { attempt_id: attempt.id }, 2);
@@ -3028,7 +3465,7 @@ export class EffectControlPlane {
         };
       }
     }
-    const pauses = await this.list('OutcomePause', { operation_id: operation.id }, 2);
+    const pauses = requireSnapshotRows(firstSnap.snapshot[1], 'OutcomePause');
     if (pauses.length !== 1) return {};
     const resolutions = await this.list('OperationResolution', { pause_id: pauses[0].id }, 2);
     if (resolutions.length !== 1 || resolutions[0].content_object_id === null) return {};
@@ -3174,8 +3611,11 @@ export class EffectControlPlane {
     }, 2))[0];
   }
 
-  private async readRawEffectRequest(intent: DomainRow): Promise<unknown> {
-    const metadata = await this.requireContentObject(
+  private async readRawEffectRequest(
+    intent: DomainRow,
+    preloadedMetadata?: ContentObjectMetadata
+  ): Promise<unknown> {
+    const metadata = preloadedMetadata ?? await this.requireContentObject(
       requireId(intent.request_object_id, 'EffectIntent.request_object_id')
     );
     return JSON.parse((await this.contentStore.read(metadata)).toString('utf8'));

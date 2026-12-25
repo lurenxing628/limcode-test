@@ -134,15 +134,17 @@ function selectedCatalog(catalog: ModelHandleCatalog, entries: readonly ModelHan
 export async function readContextHandleRootEvidence(database: RuntimeDatabase, store: ContentAddressedStore,
   conversationId: string, rootId: string, options: ContextHandleRootEvidenceOptions = {}): Promise<ContextHandleRootEvidence> {
   const reader = new OccurrenceReader(database, store, options.signal);
-  await reader.get('Conversation', conversationId);
   const context = new ContextSequenceControlPlane(database, store);
   const structure = await context.materializeStructure(rootId);
   if (structure.root.conversation_id !== conversationId) throw invalid('Context root belongs to another Conversation.');
-  await reader.get('ContextSequenceRoot', rootId);
-  if (options.segmentIds === undefined) {
-    const heads = await reader.list('ConversationContextHeadLink', { conversation_id: conversationId });
-    if (heads.length > 1) throw invalid('Conversation has multiple Context heads.');
-  }
+  const [, , heads] = await Promise.all([
+    reader.get('Conversation', conversationId),
+    reader.get('ContextSequenceRoot', rootId),
+    options.segmentIds === undefined
+      ? reader.list('ConversationContextHeadLink', { conversation_id: conversationId })
+      : Promise.resolve(undefined)
+  ]);
+  if (heads && heads.length > 1) throw invalid('Conversation has multiple Context heads.');
   if (options.prefixProvenanceRevision !== undefined && !options.resume
     && options.segmentIds === undefined && options.baseCatalog === undefined) {
     const reused = await readUserTailPrefixCatalog(database, store, reader, conversationId, rootId,
@@ -154,8 +156,10 @@ export async function readContextHandleRootEvidence(database: RuntimeDatabase, s
   }
   const fork = await readForkContextHandleReservationEvidence(database, store, conversationId);
   if (fork) {
-    await reader.list('ModelContextProjection', { owner_kind: 'conversation_handle_catalog', owner_id: conversationId });
-    await reader.list('ConversationBranchLink', { target_conversation_id: conversationId });
+    await Promise.all([
+      reader.list('ModelContextProjection', { owner_kind: 'conversation_handle_catalog', owner_id: conversationId }),
+      reader.list('ConversationBranchLink', { target_conversation_id: conversationId })
+    ]);
   }
   const base = options.baseCatalog ?? fork?.catalog ?? empty();
   reader.reserve(base);
@@ -167,8 +171,10 @@ export async function readContextHandleRootEvidence(database: RuntimeDatabase, s
     if (path.has(segmentId)) throw invalid('Context compression source lineage is cyclic.');
     if (visited.has(segmentId)) return;
     path.add(segmentId);
-    const segment = await reader.get('ContextSegment', segmentId);
-    const sources = await reader.list('ContextSegmentSource', { segment_id: segmentId });
+    const [segment, sources] = await Promise.all([
+      reader.get('ContextSegment', segmentId),
+      reader.list('ContextSegmentSource', { segment_id: segmentId })
+    ]);
     const unit: SegmentEvidence = { id: segmentId, kind: id(segment.segment_kind), contentId: id(segment.content_object_id),
       occurrences: [], producerIds: [] };
     if (segment.segment_kind === 'compression') {
@@ -428,18 +434,49 @@ class OccurrenceReader {
   private readonly legacyCompressionIndexes = new Set<string>();
   private readonly scopes = new Map<string, Promise<string[]>>();
   private readonly messageContents: LogicalMessageContentReader;
+  private pendingSnapshotBatch: Array<{
+    query: Parameters<RuntimeDatabase['snapshot']>[0][number];
+    resolve: (value: DomainRow | DomainRow[] | null) => void;
+    reject: (error: unknown) => void;
+  }> = [];
+  private flushScheduled = false;
   public constructor(private readonly database: RuntimeDatabase, private readonly store: ContentAddressedStore,
     private readonly signal?: AbortSignal) {
     this.messageContents = new LogicalMessageContentReader(database, store);
   }
   public check(): void { this.signal?.throwIfAborted(); }
+  private enqueueQuery(query: Parameters<RuntimeDatabase['snapshot']>[0][number]): Promise<DomainRow | DomainRow[] | null> {
+    this.check();
+    return new Promise((resolve, reject) => {
+      this.pendingSnapshotBatch.push({ query, resolve, reject });
+      if (!this.flushScheduled) {
+        this.flushScheduled = true;
+        queueMicrotask(() => { void this.flushSnapshotBatch(); });
+      }
+    });
+  }
+  private async flushSnapshotBatch(): Promise<void> {
+    this.flushScheduled = false;
+    const batch = this.pendingSnapshotBatch;
+    this.pendingSnapshotBatch = [];
+    if (batch.length === 0) return;
+    try {
+      this.check();
+      const result = await this.database.snapshot(batch.map(item => item.query));
+      for (let index = 0; index < batch.length; index += 1) {
+        batch[index]!.resolve(result.snapshot[index] ?? null);
+      }
+    } catch (error) {
+      for (const item of batch) item.reject(error);
+    }
+  }
   public maybe(domain: string, key: string): Promise<DomainRow | null> {
     const cacheKey = `${domain}\0${key}`;
     let pending = this.rows.get(cacheKey);
     if (!pending) {
       pending = (async () => {
         this.check();
-        const value = (await this.database.snapshot([DOMAIN_REPOSITORIES.domain(domain).get(key)])).snapshot[0];
+        const value = await this.enqueueQuery(DOMAIN_REPOSITORIES.domain(domain).get(key));
         const row = value && !Array.isArray(value) ? value : null;
         if (row) this.assertions.push(DOMAIN_REPOSITORIES.domain(domain).assert(key, assertedFields(domain, row)));
         else this.assertions.push(DOMAIN_REPOSITORIES.domain(domain).assertNone({ id: key }));
@@ -460,7 +497,11 @@ class OccurrenceReader {
     if (!pending) {
       pending = (async () => {
         this.check();
-        const rows = await listAllDomainRows(this.database, domain, where);
+        const fastLimit = 256;
+        const page = await this.enqueueQuery(DOMAIN_REPOSITORIES.domain(domain).list({ where, limit: fastLimit }));
+        const rows = Array.isArray(page) && page.length < fastLimit
+          ? page
+          : await listAllDomainRows(this.database, domain, where);
         this.assertions.push(DOMAIN_REPOSITORIES.domain(domain).assertExactIds(where, rows.map(row => id(row.id))));
         for (const row of rows) this.assertions.push(DOMAIN_REPOSITORIES.domain(domain).assert(id(row.id), assertedFields(domain, row)));
         return rows;
@@ -496,8 +537,10 @@ class OccurrenceReader {
     if (!pending) {
       pending = (async () => {
         const request = await this.get('ModelRequest', key);
-        const turn = await this.get('Turn', id(request.turn_id));
-        const content = await this.content(id(request.recipe_object_id));
+        const [turn, content] = await Promise.all([
+          this.get('Turn', id(request.turn_id)),
+          this.content(id(request.recipe_object_id))
+        ]);
         const parsed = object(JSON.parse(content.text), 'Frozen recipe');
         let producerScope: ContextHandleProducerScope | undefined;
         if (parsed.contextHandleScope !== undefined) {
@@ -650,7 +693,12 @@ class OccurrenceReader {
     if (occurrence.kind === 'message' || occurrence.kind === 'compression') {
       values.push(typeof occurrence.content === 'string' ? occurrence.content : Buffer.from(occurrence.content).toString('utf8'));
       if (occurrence.modelRequestId) {
-        const evidence = await this.request(occurrence.modelRequestId);
+        const [evidence] = await Promise.all([
+          this.request(occurrence.modelRequestId),
+          ...(this.onProducerScope && !this.selectedFacts
+            ? [this.list('ModelContextProjection', { owner_kind: 'model_request', owner_id: occurrence.modelRequestId })]
+            : [])
+        ]);
         await this.adoptProducerScope(evidence);
         if (!this.selectedFacts && evidence.inputBindings) projectedFacts.push(evidence.inputBindings);
         if (occurrence.kind === 'compression' && (evidence.recipe.kind !== 'reliable-context-compression'
@@ -662,64 +710,90 @@ class OccurrenceReader {
         // These tables are lookup evidence only: unused parallel entries never enter the result.
         if (this.selectedFacts) catalogs.push(...await this.nativeLookups(evidence));
         if (evidence.reminder) values.push(evidence.reminder);
-        for (const contentId of evidence.reinjectedContentIds ?? []) values.push((await this.content(contentId)).text);
+        const reinjectedContents = await Promise.all((evidence.reinjectedContentIds ?? []).map(contentId => this.content(contentId)));
+        for (const content of reinjectedContents) values.push(content.text);
       }
-    } else {
-      const call = await this.get('ToolCall', occurrence.toolCallId);
-      const source = await this.toolSource(occurrence.toolCallId);
-      const evidence = await this.request(id(source.model_request_id));
+    } else if (occurrence.kind === 'tool_call') {
+      const [call, source, admissions] = await Promise.all([
+        this.get('ToolCall', occurrence.toolCallId),
+        this.toolSource(occurrence.toolCallId),
+        this.list('ToolCallEvent', { tool_call_id: occurrence.toolCallId, event_kind: 'native_admission' })
+      ]);
+      const requestId = id(source.model_request_id);
+      const [evidence, argumentsContent, admissionContents] = await Promise.all([
+        this.request(requestId),
+        this.content(id(call.arguments_object_id)),
+        Promise.all(admissions.map(admission => this.content(id(admission.content_object_id)))),
+        ...(this.onProducerScope && !this.selectedFacts
+          ? [this.list('ModelContextProjection', { owner_kind: 'model_request', owner_id: requestId })]
+          : [])
+      ]);
       await this.adoptProducerScope(evidence);
       if (!this.selectedFacts && evidence.inputBindings) projectedFacts.push(evidence.inputBindings);
       if (call.turn_id !== evidence.request.turn_id) throw invalid('ToolCall source belongs to another Turn.');
       catalogs.push(evidence.catalog);
-      if (occurrence.kind === 'tool_call') {
-        values.push((await this.content(id(call.arguments_object_id))).text);
-        const admissions = await this.list('ToolCallEvent', { tool_call_id: occurrence.toolCallId, event_kind: 'native_admission' });
-        if (admissions.length > 0) {
-          if (evidence.reminder) values.push(evidence.reminder);
-          for (const contentId of evidence.reinjectedContentIds ?? []) values.push((await this.content(contentId)).text);
-        }
-        for (const admission of admissions) {
-          const value = object(JSON.parse((await this.content(id(admission.content_object_id))).text), 'Native admission');
-          if (typeof value.checkpointId !== 'string') continue;
-          const checkpoint = await this.maybe('ModelStreamCheckpoint', value.checkpointId);
-          if (!checkpoint) continue; // Bounded stream proofs may have been pruned after admission.
-          const checkpointContent = await this.content(id(checkpoint.content_object_id));
-          const envelope = object(JSON.parse(checkpointContent.text), 'Native checkpoint');
-          const proof = parseNativeToolCallCheckpoint(envelope.content, String(checkpointContent.metadata.content_type));
-          if (proof.providerCallId !== source.provider_call_id || proof.toolName !== call.tool_name) throw invalid('Native call proof conflicts with its source.');
-          const catalog = await readNativeToolCallCatalog(this.database, this.store, proof);
-          this.origins.set(catalog, { source: 'native_admission', requestId: id(evidence.request.id),
-            contentObjectId: id(checkpoint.content_object_id), eventId: id(admission.id) });
-          catalogs.push(catalog); values.push(proof.arguments, proof.resolvedArguments);
-        }
-        if (this.selectedFacts) catalogs.push(...await this.nativeLookups(evidence));
-      } else {
-        const result = await this.get('ToolModelResult', occurrence.toolModelResultId);
-        if (result.tool_call_id !== occurrence.toolCallId) throw invalid('Tool result belongs to another call.');
-        const revision = await this.get('MessageRevision', id(result.message_revision_id));
-        const rawText = (await this.content(id(revision.content_object_id))).text;
-        const raw: unknown = JSON.parse(rawText);
-        values.push(isCollaborationHandleTool(id(call.tool_name)) ? { kind: 'agent_collaboration', detail: raw } : raw);
-        const projections = await this.list('ToolCallEvent', { tool_call_id: occurrence.toolCallId, event_kind: NATIVE_PROJECTION });
-        if (projections.length > 1) throw invalid('Native result has multiple frozen projections.');
-        if (projections.length) {
-          const projectionContent = await this.content(id(projections[0].content_object_id));
-          const projection = await parseNativeChildProjection(this.database, this.store,
-            projectionContent.text, String(projectionContent.metadata.content_type), this.memo);
-          await this.validateProjection(projection, evidence, occurrence.toolCallId, occurrence.toolModelResultId);
-          const catalog = projection.modelHandleCatalog;
-          this.origins.set(catalog, { source: 'native_projection', requestId: id(evidence.request.id),
-            contentObjectId: id(projections[0].content_object_id), eventId: id(projections[0].id) });
-          catalogs.push(catalog);
-          // Projected P# tokens belong to this exact frozen table. Feeding them back through
-          // every other lookup would turn an unrelated table's unused P# into false evidence.
-          projectedFacts.push(...this.select([projection.output], [catalog], empty()));
-        }
-        // An ordinary result can introduce canonical targets absent from its producing request.
-        // Preserve its raw occurrence; the next consuming recipe allocates and freezes the actual
-        // input bindings. Only the exact native result event proves already-projected short refs.
+      values.push(argumentsContent.text);
+      if (admissions.length > 0) {
+        if (evidence.reminder) values.push(evidence.reminder);
+        const reinjectedContents = await Promise.all((evidence.reinjectedContentIds ?? []).map(contentId => this.content(contentId)));
+        for (const content of reinjectedContents) values.push(content.text);
       }
+      for (let index = 0; index < admissions.length; index += 1) {
+        const admission = admissions[index]!;
+        const value = object(JSON.parse(admissionContents[index]!.text), 'Native admission');
+        if (typeof value.checkpointId !== 'string') continue;
+        const checkpoint = await this.maybe('ModelStreamCheckpoint', value.checkpointId);
+        if (!checkpoint) continue; // Bounded stream proofs may have been pruned after admission.
+        const checkpointContent = await this.content(id(checkpoint.content_object_id));
+        const envelope = object(JSON.parse(checkpointContent.text), 'Native checkpoint');
+        const proof = parseNativeToolCallCheckpoint(envelope.content, String(checkpointContent.metadata.content_type));
+        if (proof.providerCallId !== source.provider_call_id || proof.toolName !== call.tool_name) throw invalid('Native call proof conflicts with its source.');
+        const catalog = await readNativeToolCallCatalog(this.database, this.store, proof);
+        this.origins.set(catalog, { source: 'native_admission', requestId: id(evidence.request.id),
+          contentObjectId: id(checkpoint.content_object_id), eventId: id(admission.id) });
+        catalogs.push(catalog); values.push(proof.arguments, proof.resolvedArguments);
+      }
+      if (this.selectedFacts) catalogs.push(...await this.nativeLookups(evidence));
+    } else {
+      const [call, source, result, projections] = await Promise.all([
+        this.get('ToolCall', occurrence.toolCallId),
+        this.toolSource(occurrence.toolCallId),
+        this.get('ToolModelResult', occurrence.toolModelResultId),
+        this.list('ToolCallEvent', { tool_call_id: occurrence.toolCallId, event_kind: NATIVE_PROJECTION })
+      ]);
+      if (result.tool_call_id !== occurrence.toolCallId) throw invalid('Tool result belongs to another call.');
+      if (projections.length > 1) throw invalid('Native result has multiple frozen projections.');
+      const requestId = id(source.model_request_id);
+      const [evidence, revisionContent, projectionContent] = await Promise.all([
+        this.request(requestId),
+        this.get('MessageRevision', id(result.message_revision_id))
+          .then(revision => this.content(id(revision.content_object_id))),
+        projections.length ? this.content(id(projections[0].content_object_id)) : Promise.resolve(undefined),
+        ...(this.onProducerScope && !this.selectedFacts
+          ? [this.list('ModelContextProjection', { owner_kind: 'model_request', owner_id: requestId })]
+          : [])
+      ]);
+      await this.adoptProducerScope(evidence);
+      if (!this.selectedFacts && evidence.inputBindings) projectedFacts.push(evidence.inputBindings);
+      if (call.turn_id !== evidence.request.turn_id) throw invalid('ToolCall source belongs to another Turn.');
+      catalogs.push(evidence.catalog);
+      const raw: unknown = JSON.parse(revisionContent.text);
+      values.push(isCollaborationHandleTool(id(call.tool_name)) ? { kind: 'agent_collaboration', detail: raw } : raw);
+      if (projections.length && projectionContent) {
+        const projection = await parseNativeChildProjection(this.database, this.store,
+          projectionContent.text, String(projectionContent.metadata.content_type), this.memo);
+        await this.validateProjection(projection, evidence, occurrence.toolCallId, occurrence.toolModelResultId);
+        const catalog = projection.modelHandleCatalog;
+        this.origins.set(catalog, { source: 'native_projection', requestId: id(evidence.request.id),
+          contentObjectId: id(projections[0].content_object_id), eventId: id(projections[0].id) });
+        catalogs.push(catalog);
+        // Projected P# tokens belong to this exact frozen table. Feeding them back through
+        // every other lookup would turn an unrelated table's unused P# into false evidence.
+        projectedFacts.push(...this.select([projection.output], [catalog], empty()));
+      }
+      // An ordinary result can introduce canonical targets absent from its producing request.
+      // Preserve its raw occurrence; the next consuming recipe allocates and freezes the actual
+      // input bindings. Only the exact native result event proves already-projected short refs.
     }
     return [...this.select(values, catalogs, base), ...projectedFacts];
   }
@@ -728,20 +802,29 @@ class OccurrenceReader {
     const requestId = id(evidence.request.id);
     if (this.nativeScope?.requestId !== requestId) this.nativeScope = { requestId, catalog: (async () => {
       let catalog = evidence.catalog;
-      for (const source of await this.list('ToolCallSourceLink', { model_request_id: requestId })) {
-        for (const event of await this.list('ToolCallEvent', { tool_call_id: source.tool_call_id, event_kind: NATIVE_PROJECTION })) {
-          const projectionContent = await this.content(id(event.content_object_id));
-          const projection = await parseNativeChildProjection(this.database, this.store,
-            projectionContent.text, String(projectionContent.metadata.content_type), this.memo);
-          await this.validateProjection(projection, evidence, id(source.tool_call_id));
-          const incoming = this.memo.persistent(projection.modelHandleCatalog);
-          // One native request has one strict private scope, even for published window-local maps.
-          const merged = mergeModelHandleCatalogs(catalog, incoming);
-          catalog = evidence.catalog.identityContractRevision === undefined && incoming.identityContractRevision === undefined
-            ? { entries: merged.entries } : merged;
-          this.reserve(incoming);
-          await yieldToEventLoop(); this.check();
-        }
+      const sources = await this.list('ToolCallSourceLink', { model_request_id: requestId });
+      const eventsBySource = await Promise.all(sources.map(source =>
+        this.list('ToolCallEvent', { tool_call_id: source.tool_call_id, event_kind: NATIVE_PROJECTION })
+      ));
+      const allEvents = sources.flatMap((source, index) =>
+        eventsBySource[index]!.map(event => ({ source, event }))
+      );
+      const projectionContents = await Promise.all(allEvents.map(({ event }) =>
+        this.content(id(event.content_object_id))
+      ));
+      for (let index = 0; index < allEvents.length; index += 1) {
+        const { source, event } = allEvents[index]!;
+        const projectionContent = projectionContents[index]!;
+        const projection = await parseNativeChildProjection(this.database, this.store,
+          projectionContent.text, String(projectionContent.metadata.content_type), this.memo);
+        await this.validateProjection(projection, evidence, id(source.tool_call_id));
+        const incoming = this.memo.persistent(projection.modelHandleCatalog);
+        // One native request has one strict private scope, even for published window-local maps.
+        const merged = mergeModelHandleCatalogs(catalog, incoming);
+        catalog = evidence.catalog.identityContractRevision === undefined && incoming.identityContractRevision === undefined
+          ? { entries: merged.entries } : merged;
+        this.reserve(incoming);
+        await yieldToEventLoop(); this.check();
       }
       if (catalog !== evidence.catalog) this.origins.set(catalog, { source: 'native_request_scope', requestId,
         contentObjectId: id(evidence.request.recipe_object_id) });

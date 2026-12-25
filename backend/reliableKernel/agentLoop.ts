@@ -1,7 +1,13 @@
 import { freezeToolDefinitions, resolveFrozenToolDefinitions } from './frozenToolDefinitions';
 import { rememberPreparedModelHandleBase, resolveFrozenModelHandleCatalog, retainPreparedModelHandleBase } from './frozenModelHandleCatalog';
 import { performance } from 'node:perf_hooks';
-import { readConversationContextHandleStateRow, readCurrentConversationContextHandleState } from './conversationContextHandleState';
+import {
+  CONTEXT_HANDLE_STATE_DOMAIN,
+  conversationContextHandleStateId,
+  readCatalogForRow,
+  readConversationContextHandleStateRow,
+  readCurrentConversationContextHandleState
+} from './conversationContextHandleState';
 import { acceptedNoticeMetadata, type AcceptedAnswerNotice } from './answerPresentation';
 import { CHILD_ANSWER_SOURCE_DELETED_CONTENT_TYPE } from './deliverySettlementSteps';
 import { readRequestTurnAuthority } from './requestCompressionSettings';
@@ -20,7 +26,7 @@ import {
   UnknownModelHandleReferenceError,
   type ModelHandleCatalog
 } from './modelHandleCatalog';
-import { forkInheritedChildTargets, forkSourceConversationIds, isForkConversation, readConversationContextHandleState } from './conversationChildHandles';
+import { forkInheritedChildTargets, forkSourceConversationIds, readConversationContextHandleState } from './conversationChildHandles';
 import { historicalProcessHandleCard } from './historicalProcessHandleCard';
 import { readConversationChildTaskRuntimeStatus, type ConversationChildTaskRuntimeStatus } from './conversationChildTaskProjection';
 import { isReadonlyAgentCollaborationTool } from '../world/modules/tools/definitions/agentCollaboration';
@@ -69,6 +75,7 @@ import {
   NATIVE_CHAIN_REBASED_TERMINAL_STATE,
   PROVIDER_PARTIAL_OUTPUT_SNAPSHOT_TYPE,
   type FullRequestProviderAdapter,
+  type PreparedCurrentTurnInputFacts,
   type PreparedModelRequestRecipe,
   type PreparedOrdinaryRequestContext,
   type ProviderDispatchControls,
@@ -105,7 +112,6 @@ import {
 } from './turnReminderProjection';
 import { DOMAIN_REPOSITORIES, type DomainRow, type RepositoryKeysetCursor } from './repositories';
 import { listAllDomainRows } from './repositoryPagination';
-import { readOrderedTurnInputMessages } from './turnInputMessages';
 import { orderRuntimeDeliveriesForInjection } from './runtimeDeliveryOrder';
 import { RuntimeDatabase } from './runtimeDatabase';
 import {
@@ -193,7 +199,7 @@ export interface ReliableAgentToolBatchConfirmationInput {
 /** Dispatcher owns capability-specific EffectIntent/Receipt semantics and may durably pause the Turn. */
 export interface ReliableAgentToolDispatcher {
   /** turnId selects definitions through that Turn's immutable authority snapshot. */
-  definitions(turnId?: string): Promise<readonly ReliableAgentToolDefinition[]> | readonly ReliableAgentToolDefinition[];
+  definitions(turnId?: string, authoritySnapshotId?: string): Promise<readonly ReliableAgentToolDefinition[]> | readonly ReliableAgentToolDefinition[];
   /** Compiles display/gate/scheduling for a Provider batch from one immutable authority read. */
   freezeCalls?(inputs: ReadonlyArray<ReliableAgentToolDispatchInput & {
     definition: ReliableAgentToolDefinition;
@@ -375,6 +381,7 @@ interface CurrentTurnRequestState {
   structure: MaterializedContextStructure;
   references: FrozenCurrentTurnInputReference[];
   decodedContents: ReadonlyMap<string, string>;
+  inputFacts: PreparedCurrentTurnInputFacts;
   compressionBoundaryId?: string;
 }
 
@@ -584,7 +591,7 @@ export class ReliableAgentLoop {
       // settlement and Context append replays that one round idempotently. Only after the replayed
       // round is complete do we advance to request_seq + 1. There is no process-local round cap:
       // safety limits belong to explicit token/cost/time policy, never an invisible failed Turn.
-      await this.openEmptyContextWithDeliveredInput(turnId);
+      const { conversationId } = await this.openEmptyContextWithDeliveredInput(turnId);
       const resumeState = await this.readResumeState(turnId);
       let requestSequence = resumeState.requestSequence;
       let openTaskCompletionCheckConsumed = resumeState.openTaskCompletionCheckConsumed;
@@ -592,8 +599,6 @@ export class ReliableAgentLoop {
       let endedTurnsClosed = false;
       agentRounds: for (;;) {
         const round = requestSequence.toString();
-        let facts = await this.readRoundFacts(turnId);
-        const conversationId = requireId(facts.turn.conversation_id, 'Turn.conversation_id');
         if (!this.database.conversationOwners.owns(conversationId)) {
           throw new ExecutionHandoffError(`Conversation ${conversationId} is not owned by this Runtime Host.`);
         }
@@ -605,14 +610,44 @@ export class ReliableAgentLoop {
         if (await this.database.conversationOwners.executionEligibility(conversationId) === 'ineligible') {
           throw new ExecutionEligibilityLostError(conversationId);
         }
-        if ((await readConversationContextHandleStateRow(this.database, conversationId)).state === 'pending') {
+        const idempotencyKey = `agent-loop:${turnId}:round:${round}`;
+        const expectedModelRequestId = modelRequestIdFor(turnId, idempotencyKey);
+        const roundSnap = await this.database.snapshot([
+          DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
+          DOMAIN_REPOSITORIES.domain('AuthoritySnapshot').list({ where: { turn_id: turnId }, limit: 2 }),
+          DOMAIN_REPOSITORIES.domain('ConversationContextHeadLink').list({ where: { conversation_id: conversationId }, limit: 2 }),
+          DOMAIN_REPOSITORIES.domain(CONTEXT_HANDLE_STATE_DOMAIN).get(conversationContextHandleStateId(conversationId)),
+          DOMAIN_REPOSITORIES.domain('ModelRequest').get(expectedModelRequestId),
+          ...TERMINATION_INPUT_KINDS.map((inputKind) =>
+            DOMAIN_REPOSITORIES.domain('PendingTurnInput').list({
+              where: { turn_id: turnId, state: 'pending', input_kind: inputKind },
+              orderBy: { column: 'position', direction: 'asc' },
+              limit: 1
+            }))
+        ]);
+        const roundTurn = roundSnap.snapshot[0];
+        if (!roundTurn || Array.isArray(roundTurn)) throw new Error(`Turn ${turnId} does not exist.`);
+        const roundAuthorities = rows(roundSnap.snapshot[1]);
+        const roundHeads = rows(roundSnap.snapshot[2]);
+        if (roundAuthorities.length !== 1) throw new Error(`Turn ${turnId} must have exactly one AuthoritySnapshot.`);
+        if (roundHeads.length !== 1) throw new Error(`Conversation ${conversationId} must have exactly one Context head.`);
+        let facts = { turn: roundTurn, authority: roundAuthorities[0], head: roundHeads[0] };
+        const rawHandleStateRow = roundSnap.snapshot[3];
+        let handleStateRow: DomainRow | undefined = rawHandleStateRow
+          && !Array.isArray(rawHandleStateRow)
+          && rawHandleStateRow.conversation_id === conversationId
+          && rawHandleStateRow.context_root_id === facts.head.root_id
+          && (rawHandleStateRow.state === 'ready' || rawHandleStateRow.state === 'pending')
+          ? rawHandleStateRow
+          : await readConversationContextHandleStateRow(this.database, conversationId);
+        if (handleStateRow.state === 'pending') {
           if (await this.terminateIfRequested(turnId, 'context-handle-upgrade-wait')) {
             return { turnId, terminalStatus: 'interrupted', modelRequestIds, assistantMessageIds, toolCallIds };
           }
           return { turnId, terminalStatus: 'waiting', modelRequestIds, assistantMessageIds, toolCallIds,
             waitingContextHandleUpgrade: true };
         }
-        await this.cancelSupersededCompressionRequests(
+        const cancelledCompression = await this.cancelSupersededCompressionRequests(
           turnId,
           requireId(facts.head.root_id, 'ConversationContextHeadLink.root_id')
         );
@@ -626,13 +661,17 @@ export class ReliableAgentLoop {
             toolCallIds
           };
         }
-        if (await this.terminateIfRequested(turnId, `round:${round}:before-model-request`)) {
-          return { turnId, terminalStatus: 'interrupted', modelRequestIds, assistantMessageIds, toolCallIds };
+        const preloadedPendingTerminations = roundSnap.snapshot.slice(5).flatMap((value) => rows(value));
+        if (cancelledCompression || preloadedPendingTerminations.length > 0) {
+          if (await this.terminateIfRequested(turnId, `round:${round}:before-model-request`)) {
+            return { turnId, terminalStatus: 'interrupted', modelRequestIds, assistantMessageIds, toolCallIds };
+          }
         }
-        const idempotencyKey = `agent-loop:${turnId}:round:${round}`;
-        const expectedModelRequestId = modelRequestIdFor(turnId, idempotencyKey);
-        let request = await this.maybeGet('ModelRequest', expectedModelRequestId);
+        let request: DomainRow | null = cancelledCompression
+          ? await this.maybeGet('ModelRequest', expectedModelRequestId)
+          : (roundSnap.snapshot[4] && !Array.isArray(roundSnap.snapshot[4]) ? roundSnap.snapshot[4] : null);
         let preparedContext: PreparedOrdinaryRequestContext | undefined;
+        let dispatchBarrierCommitSeq: string | undefined;
         if (!request) {
           // A new root must not freeze an unresolved native call: close committed results left by
           // an interrupted/failed chain (this Turn or an earlier one) before anything else lands.
@@ -642,36 +681,41 @@ export class ReliableAgentLoop {
             sourcePrefix: `agent-loop:${turnId}:round:${round}:native-closure`,
             scope: endedTurnsClosed ? 'turn' : 'conversation'
           }) > 0) {
-            facts = await this.readRoundFacts(turnId);
+            facts = await this.readRoundFacts(turnId, conversationId);
+            handleStateRow = undefined;
           }
           endedTurnsClosed = true;
           // Runtime input is admitted only at a new request boundary. On recovery an existing
           // request may still be waiting for its tool results; inserting runtime_context before
           // those results would split the atomic assistant-tool/result pair.
-          if (await this.absorbRuntimeDeliveryInputs(turnId) > 0) {
-            facts = await this.readRoundFacts(turnId);
+          if (await this.absorbRuntimeDeliveryInputs(turnId, 'take', conversationId) > 0) {
+            facts = await this.readRoundFacts(turnId, conversationId);
+            handleStateRow = undefined;
           }
-          const toolDefinitions = await this.tools.definitions(turnId);
+          const authoritySnapshotId = requireId(facts.authority.id, 'AuthoritySnapshot.id');
+          const toolDefinitions = await this.tools.definitions(turnId, authoritySnapshotId);
           const recoveredCompression = await this.compressionCoordinator.readAutomaticCompressionContinuation?.({
             turnId, ordinaryRequestId: expectedModelRequestId,
-            authoritySnapshotId: requireId(facts.authority.id, 'AuthoritySnapshot.id'),
+            authoritySnapshotId,
             headRootId: requireId(facts.head.root_id, 'ConversationContextHeadLink.root_id')
           });
           const settingsSnapshotContentObjectId = recoveredCompression
             ? recoveredCompression.settingsSnapshotContentObjectId
-            : await this.modelProvider.freezeRequestSettings(turnId, requireId(facts.authority.id, 'AuthoritySnapshot.id'));
+            : await this.modelProvider.freezeRequestSettings(turnId, authoritySnapshotId);
           const recoveredRebase = recoveredCompression?.recoveryDecision
             ? recoveredCompression.nativeRebase ?? planNativeCompressionRebase({ nativeEnabled: true, updates: [] })
             : undefined;
           preparedContext = {};
           let frozenRecipe = await this.freezeOrdinaryRequestRecipe({
             settingsSnapshotContentObjectId,
+            conversationId,
             turnId,
             round,
             headRootId: requireId(facts.head.root_id, 'ConversationContextHeadLink.root_id'),
-            authoritySnapshotId: requireId(facts.authority.id, 'AuthoritySnapshot.id'),
+            authoritySnapshotId,
             tools: toolDefinitions,
             includeOpenTaskCompletionCheck,
+            ...(handleStateRow ? { knownHandleStateRow: handleStateRow } : {}),
             ...(recoveredRebase ? { nativeRebase: {
               cacheReset: recoveredRebase.cacheReset, forceFullReason: recoveredRebase.forceFullReason,
               ...(recoveredRebase.freshConfigurationUpdate ? { freshConfigurationUpdate: recoveredRebase.freshConfigurationUpdate } : {})
@@ -681,7 +725,7 @@ export class ReliableAgentLoop {
             turnId,
             settingsSnapshotContentObjectId,
             contextRootId: requireId(facts.head.root_id, 'ConversationContextHeadLink.root_id'),
-            authoritySnapshotId: requireId(facts.authority.id, 'AuthoritySnapshot.id'),
+            authoritySnapshotId,
             recipe: frozenRecipe,
             idempotencyKey
           }, preparedContext);
@@ -720,11 +764,11 @@ export class ReliableAgentLoop {
               if (++capacityPasses > 32) throw new ModelRequestPreflightError('compressed_context_too_large',
                 'Automatic compression exceeded its bounded continuation count.', capacityPasses, 32);
             }
-            facts = await this.readRoundFacts(turnId);
+            facts = await this.readRoundFacts(turnId, conversationId);
             // Delivery that became model-visible while Compact was running belongs after the
             // canonical output. It is absorbed only after the new head CAS has succeeded.
-            if (await this.absorbRuntimeDeliveryInputs(turnId) > 0) {
-              facts = await this.readRoundFacts(turnId);
+            if (await this.absorbRuntimeDeliveryInputs(turnId, 'take', conversationId) > 0) {
+              facts = await this.readRoundFacts(turnId, conversationId);
             }
             // A compression on a native turn always rebases the fresh chain; without detected
             // updates the plan carries no configuration_update but still resets the cache.
@@ -733,6 +777,7 @@ export class ReliableAgentLoop {
             preparedContext = {};
             frozenRecipe = await this.freezeOrdinaryRequestRecipe({
               settingsSnapshotContentObjectId,
+              conversationId,
               turnId,
               round,
               headRootId: requireId(facts.head.root_id, 'ConversationContextHeadLink.root_id'),
@@ -833,7 +878,8 @@ export class ReliableAgentLoop {
           if (created.modelRequestId !== expectedModelRequestId) {
             throw new Error('ModelProvider returned an unexpected stable ModelRequest identity.');
           }
-          request = await this.requireExisting('ModelRequest', expectedModelRequestId);
+          dispatchBarrierCommitSeq = created.commitSeq;
+          request = created.modelRequest ?? await this.requireExisting('ModelRequest', expectedModelRequestId);
         }
         const preparedModelRequestRecipe = await this.assertModelRequestRound(
           request,
@@ -852,9 +898,11 @@ export class ReliableAgentLoop {
           }
           const modelRequestId = expectedModelRequestId;
           modelRequestIds.push(modelRequestId);
-          if (await this.terminateIfRequested(turnId, `round:${round}:model-request:${modelRequestId}`)) {
+          const beforeDispatchTerm = await this.checkTerminateIfRequested(turnId, `round:${round}:model-request:${modelRequestId}`);
+          if (beforeDispatchTerm.terminated) {
             return { turnId, terminalStatus: 'interrupted', modelRequestIds, assistantMessageIds, toolCallIds };
           }
+          dispatchBarrierCommitSeq = beforeDispatchTerm.snapshotCommitSeq ?? dispatchBarrierCommitSeq;
           let dispatched: NormalizedProviderOutput | typeof NATIVE_CHAIN_REBASED_TERMINAL_STATE;
           if (request.status === 'terminal') {
             if (await this.recoverProviderContextOverflow(turnId, request)) {
@@ -873,7 +921,8 @@ export class ReliableAgentLoop {
                 modelRequestId,
                 request,
                 preparedModelRequestRecipe,
-                preparedContext
+                preparedContext,
+                dispatchBarrierCommitSeq
               );
             } catch (error) {
               if (isExecutionHandoffError(error)) throw error;
@@ -961,8 +1010,9 @@ export class ReliableAgentLoop {
               // Like the native path: a stop observed first means this Turn publishes no answer.
               await this.notifyFinalOutput(turnId, modelRequestId, providerOutputMessage(output));
               this.observeLifecycle({ turnId, stage: 'turn_terminal_started', round, modelRequestId });
+              let terminalCommandResult;
               try {
-                await this.turns.terminal({
+                terminalCommandResult = await this.turns.terminal({
                   source: { kind: 'internal', key: `agent-loop:${turnId}:complete:${modelRequestId}` },
                   turnId,
                   terminalStatus: 'completed',
@@ -983,10 +1033,12 @@ export class ReliableAgentLoop {
               }
               this.observeLifecycle({ turnId, stage: 'turn_terminal_completed', round, modelRequestId });
               this.observeOpenTasksAtFinal(turnId, round, modelRequestId, modelRequestRecipe);
-              const terminalTurn = await this.requireExisting('Turn', turnId);
+              const terminalStatus = terminalCommandResult.terminalRecorded
+                ? 'completed'
+                : await this.readLoopTerminalStatus(turnId, await this.requireExisting('Turn', turnId));
               return {
                 turnId,
-                terminalStatus: await this.readLoopTerminalStatus(turnId, terminalTurn),
+                terminalStatus,
                 modelRequestIds,
                 assistantMessageIds,
                 toolCallIds
@@ -1079,8 +1131,9 @@ export class ReliableAgentLoop {
             }
             await this.notifyFinalOutput(turnId, modelRequestId, providerOutputMessage(output));
             this.observeLifecycle({ turnId, stage: 'turn_terminal_started', round, modelRequestId });
+            let nativeTerminalResult;
             try {
-              await this.turns.terminal({
+              nativeTerminalResult = await this.turns.terminal({
                 source: { kind: 'internal', key: `agent-loop:${turnId}:complete-native:${modelRequestId}` },
                 turnId,
                 terminalStatus: 'completed',
@@ -1098,10 +1151,12 @@ export class ReliableAgentLoop {
               throw error;
             }
             this.observeLifecycle({ turnId, stage: 'turn_terminal_completed', round, modelRequestId });
-            const terminalTurn = await this.requireExisting('Turn', turnId);
+            const terminalStatus = nativeTerminalResult.terminalRecorded
+              ? 'completed'
+              : await this.readLoopTerminalStatus(turnId, await this.requireExisting('Turn', turnId));
             return {
               turnId,
-              terminalStatus: await this.readLoopTerminalStatus(turnId, terminalTurn),
+              terminalStatus,
               modelRequestIds,
               assistantMessageIds,
               toolCallIds
@@ -1230,12 +1285,14 @@ export class ReliableAgentLoop {
 
   private async freezeOrdinaryRequestRecipe(input: {
     settingsSnapshotContentObjectId?: string;
+    conversationId?: string;
     turnId: string;
     round: string;
     headRootId: string;
     authoritySnapshotId: string;
     tools: readonly ReliableAgentToolDefinition[];
     includeOpenTaskCompletionCheck: boolean;
+    knownHandleStateRow?: DomainRow;
     /** Outcome of a just-committed native compression rebase, frozen into the successor request. */
     nativeRebase?: {
       cacheReset?: boolean;
@@ -1244,7 +1301,7 @@ export class ReliableAgentLoop {
     };
   }, contextHolder?: PreparedOrdinaryRequestContext): Promise<PlainJsonValue> {
     const [runtimeStatus, turnTaskCard, previousTaskCard] = await Promise.all([
-      this.readRuntimeStatusCard(input.turnId),
+      this.readRuntimeStatusCard(input.turnId, input.conversationId, input.knownHandleStateRow),
       readCurrentTurnTaskCard(this.database, input.turnId),
       this.readPreviousTaskCardReminderStateForRound(input.turnId, input.round)
     ]);
@@ -1264,11 +1321,14 @@ export class ReliableAgentLoop {
     );
     const preparedContext = this.modelProvider.prepareOrdinaryRequestContext(materialized, contextHolder);
     preparedContext.contextHandleState = runtimeStatus.contextHandleState;
+    const conversationId = requireId(materialized.root.conversation_id, 'ContextSequenceRoot.conversation_id');
     const [currentTurnState, nativeFreeze] = await Promise.all([
-      this.readCurrentTurnInputReference(input.turnId, structure),
+      this.readCurrentTurnInputReference(input.turnId, structure, conversationId),
       this.readNativeRecipeFreeze({ ...input, scopeReset: runtimeStatus.requiresNativeReset, structure })
     ]);
-    const conversationId = requireId(materialized.root.conversation_id, 'ContextSequenceRoot.conversation_id');
+    if (preparedContext.value) {
+      preparedContext.value.currentTurnInputFacts = currentTurnState.inputFacts;
+    }
     const preparedAttachmentProjection = await this.modelProvider.prepareAttachmentCatalogProjection(
       conversationId,
       materialized.segments.map((segment) => ({ segmentId: segment.segmentId })),
@@ -1694,32 +1754,84 @@ export class ReliableAgentLoop {
 
   private async readCurrentTurnInputReference(
     turnId: string,
-    current: MaterializedContextStructure
+    current: MaterializedContextStructure,
+    knownConversationId?: string
   ): Promise<CurrentTurnRequestState> {
     const firstSegment = current.records[0]?.segment;
     const compressionBoundaryId = firstSegment?.segment_kind === 'compression'
       ? requireId(firstSegment.id, 'ContextSegment.id')
       : undefined;
-    const inputs = await readOrderedTurnInputMessages(this.database, turnId);
+    const linkFastLimit = 256;
+    const linkSnap = await this.database.snapshot(knownConversationId === undefined
+      ? [
+          DOMAIN_REPOSITORIES.domain('MessageTurnLink').list({ where: { turn_id: turnId, role: 'input' }, limit: linkFastLimit }),
+          DOMAIN_REPOSITORIES.domain('Turn').get(turnId)
+        ]
+      : [
+          DOMAIN_REPOSITORIES.domain('MessageTurnLink').list({ where: { turn_id: turnId, role: 'input' }, limit: linkFastLimit })
+        ]);
+    const linksPage = rows(linkSnap.snapshot[0]);
+    const links = linksPage.length < linkFastLimit
+      ? linksPage
+      : await listAllDomainRows(this.database, 'MessageTurnLink', { turn_id: turnId, role: 'input' });
     const decodedContents = new Map<string, string>();
-    if (inputs.length === 0) {
-      return { structure: current, ...(compressionBoundaryId ? { compressionBoundaryId } : {}), references: [], decodedContents };
+    const inputsByRevisionId: PreparedCurrentTurnInputFacts['inputsByRevisionId'] = new Map();
+    if (links.length === 0) {
+      return {
+        structure: current,
+        ...(compressionBoundaryId ? { compressionBoundaryId } : {}),
+        references: [],
+        decodedContents,
+        inputFacts: { turnId, orderedMessageIds: [], inputsByRevisionId }
+      };
     }
-    const currentSegmentIds = new Set(current.records.map(record => requireId(record.segment.id, 'ContextSegment.id')));
-    const messageIds = inputs.map(({ link }) => requireId(link.message_id, 'MessageTurnLink.message_id'));
-    const currentLinksSnap = await this.database.snapshot(messageIds.map(messageId =>
-      DOMAIN_REPOSITORIES.domain('MessageCurrentRevisionLink').list({ where: { message_id: messageId }, limit: 2 })
-    ));
-    const messageRevisionIds = messageIds.map((messageId, index) => {
-      const currentLinks = rows(currentLinksSnap.snapshot[index]);
+    let conversationId = knownConversationId;
+    if (conversationId === undefined) {
+      const turn = linkSnap.snapshot[1];
+      if (!turn || Array.isArray(turn)) throw new Error(`Input Turn ${turnId} is missing.`);
+      conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
+    }
+    const rawMessageIds = links.map(link => requireId(link.message_id, 'MessageTurnLink.message_id'));
+    const membershipAndCurrentSnap = await this.database.snapshot([
+      ...rawMessageIds.map(messageId =>
+        DOMAIN_REPOSITORIES.domain('MessagePartOfConversation').list({ where: { message_id: messageId }, limit: 2 })
+      ),
+      ...rawMessageIds.map(messageId =>
+        DOMAIN_REPOSITORIES.domain('MessageCurrentRevisionLink').list({ where: { message_id: messageId }, limit: 2 })
+      )
+    ]);
+    const orderedEntries = links.map((link, index) => {
+      const messageId = rawMessageIds[index]!;
+      const memberships = rows(membershipAndCurrentSnap.snapshot[index]);
+      if (memberships.length !== 1 || memberships[0].conversation_id !== conversationId) {
+        throw new Error(`Turn ${turnId} input Message conflicts with its Conversation membership.`);
+      }
+      const currentLinks = rows(membershipAndCurrentSnap.snapshot[links.length + index]);
       if (currentLinks.length !== 1) throw new Error(`Input Message ${messageId} must have one current revision.`);
-      return requireId(currentLinks[0].revision_id, 'MessageCurrentRevisionLink.revision_id');
+      return {
+        link,
+        membership: memberships[0],
+        messageId,
+        messageRevisionId: requireId(currentLinks[0].revision_id, 'MessageCurrentRevisionLink.revision_id')
+      };
+    }).sort((left, right) => {
+      const a = BigInt(left.membership.message_seq as string);
+      const b = BigInt(right.membership.message_seq as string);
+      return a < b ? -1 : a > b ? 1 : 0;
     });
-    const revisionsSnap = await this.database.snapshot(messageRevisionIds.map(revisionId =>
-      DOMAIN_REPOSITORIES.domain('MessageRevision').get(revisionId)
-    ));
+    const currentSegmentIds = new Set(current.records.map(record => requireId(record.segment.id, 'ContextSegment.id')));
+    const messageIds = orderedEntries.map(entry => entry.messageId);
+    const messageRevisionIds = orderedEntries.map(entry => entry.messageRevisionId);
+    const sourceFastLimit = 64;
+    const revAndSourceSnap = await this.database.snapshot([
+      ...messageRevisionIds.map(revisionId => DOMAIN_REPOSITORIES.domain('MessageRevision').get(revisionId)),
+      ...messageRevisionIds.map(revisionId => DOMAIN_REPOSITORIES.domain('ContextSegmentSource').list({
+        where: { source_kind: 'message_revision', source_id: revisionId },
+        limit: sourceFastLimit
+      }))
+    ]);
     const revisions = messageRevisionIds.map((messageRevisionId, index) => {
-      const revision = revisionsSnap.snapshot[index];
+      const revision = revAndSourceSnap.snapshot[index];
       if (!revision || Array.isArray(revision)) {
         throw new Error(`MessageRevision ${messageRevisionId} does not exist.`);
       }
@@ -1728,16 +1840,19 @@ export class ReliableAgentLoop {
       }
       return revision;
     });
+    const sourcesPerInput = await Promise.all(messageRevisionIds.map(async (messageRevisionId, index) => {
+      const page = rows(revAndSourceSnap.snapshot[messageRevisionIds.length + index]);
+      return page.length < sourceFastLimit
+        ? page
+        : listAllDomainRows(this.database, 'ContextSegmentSource', {
+            source_kind: 'message_revision', source_id: messageRevisionId
+          });
+    }));
     const contentObjectIds = revisions.map(revision => requireId(revision.content_object_id, 'MessageRevision.content_object_id'));
     const uniqueContentObjectIds = [...new Set(contentObjectIds)];
-    const [sourcesPerInput, contentObjectsSnap] = await Promise.all([
-      Promise.all(messageRevisionIds.map(messageRevisionId =>
-        listAllDomainRows(this.database, 'ContextSegmentSource', {
-          source_kind: 'message_revision', source_id: messageRevisionId
-        })
-      )),
-      this.database.snapshot(uniqueContentObjectIds.map(id => DOMAIN_REPOSITORIES.domain('ContentObject').get(id)))
-    ]);
+    const contentObjectsSnap = await this.database.snapshot(
+      uniqueContentObjectIds.map(id => DOMAIN_REPOSITORIES.domain('ContentObject').get(id))
+    );
     const contentObjectsById = new Map<string, ContentObjectMetadata>();
     const contentMetadataList = uniqueContentObjectIds.map((id, index) => {
       const row = contentObjectsSnap.snapshot[index];
@@ -1758,18 +1873,36 @@ export class ReliableAgentLoop {
       const contentObjectId = contentObjectIds[index]!;
       const contentObject = contentObjectsById.get(contentObjectId)!;
       const content = buffersById.get(contentObjectId)!;
+      const contentType = logicalMessageContentType(contentObject.content_type);
+      inputsByRevisionId.set(messageRevisionId, {
+        messageId,
+        messageRevisionId,
+        contentObjectId,
+        contentType,
+        content: decodedContents.get(contentObjectId)!
+      });
       const presentInCurrentWindow = sourcesPerInput[index]!.some(source =>
         currentSegmentIds.has(requireId(source.segment_id, 'ContextSegmentSource.segment_id')));
       return {
         kind: 'current_turn_input', messageId, messageRevisionId, contentObjectId,
-        estimatedTokens: estimateStoredMessageContentTokens(content, logicalMessageContentType(contentObject.content_type)),
+        estimatedTokens: estimateStoredMessageContentTokens(content, contentType),
         reinject: !presentInCurrentWindow
       };
     });
-    return { structure: current, ...(compressionBoundaryId ? { compressionBoundaryId } : {}), references, decodedContents };
+    return {
+      structure: current,
+      ...(compressionBoundaryId ? { compressionBoundaryId } : {}),
+      references,
+      decodedContents,
+      inputFacts: { turnId, orderedMessageIds: messageIds, inputsByRevisionId }
+    };
   }
 
-  private async readRuntimeStatusCard(turnId: string): Promise<{
+  private async readRuntimeStatusCard(
+    turnId: string,
+    knownConversationId?: string,
+    knownHandleStateRow?: DomainRow
+  ): Promise<{
     statusCard?: FrozenRuntimeStatusCard;
     /** Complete identity state, including retired addresses, frozen into the next request. */
     contextHandles: ModelHandleCatalog;
@@ -1780,23 +1913,39 @@ export class ReliableAgentLoop {
     /** For a fork: what copied collaboration refs mean here, read once for the recipe. */
     forkIdentity?: ForkIdentityFacts;
   }> {
-    const turn = await this.requireExisting('Turn', turnId);
-    const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
+    const conversationId = knownConversationId
+      ?? requireId((await this.requireExisting('Turn', turnId)).conversation_id, 'Turn.conversation_id');
+    const processLinkFastLimit = 256;
     const [handleState, runtime] = await Promise.all([
-      readCurrentConversationContextHandleState(this.database, this.contentStore, conversationId),
+      knownHandleStateRow && knownHandleStateRow.state === 'ready'
+        ? readCatalogForRow(this.database, this.contentStore, knownHandleStateRow).then((catalog) => ({
+            row: knownHandleStateRow,
+            catalog,
+            requiresNativeReset: BigInt(String(knownHandleStateRow.requires_native_reset)) > 0n
+          }))
+        : readCurrentConversationContextHandleState(this.database, this.contentStore, conversationId),
       (async () => {
-        const [fork, runningProcesses] = await Promise.all([
-          isForkConversation(this.database, conversationId),
-          (async () => {
-            const links = await listAllDomainRows(this.database, 'ProcessCompletionSourceLink', { source_turn_id: turnId });
-            const snapshot = links.length === 0 ? null : await this.database.snapshot(links.map(link =>
-              DOMAIN_REPOSITORIES.domain('Process').get(requireId(link.process_id, 'ProcessCompletionSourceLink.process_id'))));
-            return (snapshot?.snapshot ?? []).flatMap(row =>
-              row && !Array.isArray(row) && row.status === 'running'
-                ? [{ processId: requireId(row.id, 'Process.id'), status: 'running' as const }]
-                : []);
-          })()
+        const metaSnap = await this.database.snapshot([
+          DOMAIN_REPOSITORIES.domain('ConversationBranchLink').list({
+            where: { target_conversation_id: conversationId },
+            limit: 1
+          }),
+          DOMAIN_REPOSITORIES.domain('ProcessCompletionSourceLink').list({
+            where: { source_turn_id: turnId },
+            limit: processLinkFastLimit
+          })
         ]);
+        const fork = rows(metaSnap.snapshot[0]).length === 1;
+        const linksPage = rows(metaSnap.snapshot[1]);
+        const links = linksPage.length < processLinkFastLimit
+          ? linksPage
+          : await listAllDomainRows(this.database, 'ProcessCompletionSourceLink', { source_turn_id: turnId });
+        const processSnapshot = links.length === 0 ? null : await this.database.snapshot(links.map(link =>
+          DOMAIN_REPOSITORIES.domain('Process').get(requireId(link.process_id, 'ProcessCompletionSourceLink.process_id'))));
+        const runningProcesses = (processSnapshot?.snapshot ?? []).flatMap(row =>
+          row && !Array.isArray(row) && row.status === 'running'
+            ? [{ processId: requireId(row.id, 'Process.id'), status: 'running' as const }]
+            : []);
         // Process and fork cards keep their settled child details. Ordinary idle requests
         // need only the child snapshot's existing state facts, before any detail/body reads.
         const [projection, forkIdentity] = await Promise.all([
@@ -1890,11 +2039,20 @@ export class ReliableAgentLoop {
     const definitions = await this.readModelRequestToolDefinitions(input.modelRequestId, recipe);
     const definitionsByName = new Map(definitions.map((definition) => [definition.name, definition]));
     const catalog = await resolveFrozenModelHandleCatalog(this.database, this.contentStore, recipe);
-    const existingLinks = await listAllDomainRows(
-      this.database,
-      'ToolCallSourceLink',
-      { model_request_id: input.modelRequestId }
-    );
+    const sourceLinkFastLimit = 256;
+    const linksPage = rows((await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('ToolCallSourceLink').list({
+        where: { model_request_id: input.modelRequestId },
+        limit: sourceLinkFastLimit
+      })
+    ])).snapshot[0]);
+    const existingLinks = linksPage.length < sourceLinkFastLimit
+      ? linksPage
+      : await listAllDomainRows(
+          this.database,
+          'ToolCallSourceLink',
+          { model_request_id: input.modelRequestId }
+        );
     // Native streamed admission legitimately persists a subset of links before the terminal read;
     // each one is still validated against its ordinal below. Ordinary batches stay all-or-nothing.
     const nativePartialBatch = asRecord(recipe.nativeResponses) !== undefined;
@@ -1909,6 +2067,16 @@ export class ReliableAgentLoop {
       requireNonNegativeSafeNumber(link.provider_ordinal, 'ToolCallSourceLink.provider_ordinal'),
       link
     ]));
+    const existingPoliciesByCallId = new Map<string, DomainRow[]>();
+    if (existingLinks.length > 0) {
+      const existingCallIds = existingLinks.map((link) => requireId(link.tool_call_id, 'ToolCallSourceLink.tool_call_id'));
+      const policySnap = await this.database.snapshot(existingCallIds.map((toolCallId) =>
+        DOMAIN_REPOSITORIES.domain('ToolCallPolicySnapshot').list({ where: { tool_call_id: toolCallId }, limit: 2 })
+      ));
+      existingCallIds.forEach((toolCallId, idx) => {
+        existingPoliciesByCallId.set(toolCallId, rows(policySnap.snapshot[idx]));
+      });
+    }
     const calls: Array<FrozenProviderToolCall | undefined> = new Array(input.output.toolCalls.length);
     const pending: Array<{
       index: number;
@@ -1947,9 +2115,10 @@ export class ReliableAgentLoop {
           || existingLink.provider_call_id !== (call.providerCallId ?? null)
           || existingLink.thought_signature !== (call.thoughtSignature ?? null)
         ) throw new Error(`Provider ToolCall source replay conflicts at ordinal ${call.providerOrdinal}.`);
-        const rows = await this.list('ToolCallPolicySnapshot', { tool_call_id: toolCallId }, 2);
-        if (rows.length !== 1) throw new Error(`ToolCall ${toolCallId} must have one frozen policy snapshot.`);
-        calls[index] = { ...resolvedCall, toolCallId, policy: frozenPolicyFromRow(rows[0]) };
+        const policyRows = existingPoliciesByCallId.get(toolCallId)
+          ?? await this.list('ToolCallPolicySnapshot', { tool_call_id: toolCallId }, 2);
+        if (policyRows.length !== 1) throw new Error(`ToolCall ${toolCallId} must have one frozen policy snapshot.`);
+        calls[index] = { ...resolvedCall, toolCallId, policy: frozenPolicyFromRow(policyRows[0]) };
         continue;
       }
       const definition = definitionsByName.get(call.name) ?? unknownToolDefinition(call.name);
@@ -2590,24 +2759,29 @@ export class ReliableAgentLoop {
     modelRequestId: string,
     request: DomainRow,
     preparedRecipe: PreparedModelRequestRecipe,
-    preparedContext?: PreparedOrdinaryRequestContext
+    preparedContext?: PreparedOrdinaryRequestContext,
+    knownCommitSeq?: string
   ): Promise<NormalizedProviderOutput | typeof NATIVE_CHAIN_REBASED_TERMINAL_STATE> {
     const providerId = requireText(request.provider_id, 'ModelRequest.provider_id');
     const modelId = requireText(request.model_id, 'ModelRequest.model_id');
     const requestSeq = requirePositiveInteger(request.request_seq, 'ModelRequest.request_seq').toString();
     const adapter = await this.providers.resolve(providerId);
     if (adapter.providerId !== providerId) throw new Error(`Provider registry returned ${adapter.providerId} for ${providerId}.`);
-    const dispatchBarrier = await this.database.snapshot([]);
     const recipe = requireRecord(preparedRecipe.recipe, 'ModelRequest recipe');
     const nativeCapabilities = readFrozenNativeCapabilities(recipe);
+    let dispatchBarrierCommitSeq = knownCommitSeq;
     let session: NativeRequestSession | undefined;
     if (nativeCapabilities) {
       const definitions = await this.readModelRequestToolDefinitions(modelRequestId, recipe);
       const definitionsByName = new Map(definitions.map((definition) => [definition.name, definition]));
       const catalog = preparedRecipe.modelHandleCatalog;
-      const projection = await this.list('ModelContextProjection', {
-        owner_kind: 'model_request', owner_id: modelRequestId
-      }, 2);
+      const projectionSnap = await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('ModelContextProjection').list({
+          where: { owner_kind: 'model_request', owner_id: modelRequestId }, limit: 2
+        })
+      ]);
+      dispatchBarrierCommitSeq = projectionSnap.snapshotCommitSeq;
+      const projection = rows(projectionSnap.snapshot[0]);
       if (projection.length !== 1) throw new Error(`Native ModelRequest ${modelRequestId} has no unique frozen Context root.`);
       session = new NativeRequestSession({
         database: this.database,
@@ -2668,6 +2842,9 @@ export class ReliableAgentLoop {
         return this.closeNativeChainForRebase(session, modelRequestId);
       }
     }
+    const dispatchBarrier = dispatchBarrierCommitSeq !== undefined
+      ? { snapshotCommitSeq: dispatchBarrierCommitSeq }
+      : await this.database.snapshot([]);
     const activeSession = session;
     // Native controls consume provider stream sequence numbers but never enter the Webview
     // transient overlay. Cover only controls observed contiguously next to a visible event;
@@ -2861,6 +3038,7 @@ export class ReliableAgentLoop {
     let outcome: 'completed' | 'failed' | 'cancelled' | 'handoff' | 'rebase' = 'completed';
     try {
       await this.modelProvider.dispatch(modelRequestId, wrapped, {
+        initialRequest: request,
         preparedRecipe,
         preparedContext,
         ...(reconnect ? { reconnect: true } : {}),
@@ -3377,12 +3555,20 @@ export class ReliableAgentLoop {
   }
 
   private async readTerminalProviderOutput(modelRequestId: string): Promise<NormalizedProviderOutput> {
-    const request = await this.requireExisting('ModelRequest', modelRequestId);
+    const snap = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('ModelRequest').get(modelRequestId),
+      DOMAIN_REPOSITORIES.domain('ModelStreamCheckpoint').list({
+        where: { model_request_id: modelRequestId },
+        limit: 512
+      })
+    ]);
+    const request = snap.snapshot[0];
+    if (!request || Array.isArray(request)) throw new Error(`ModelRequest ${modelRequestId} does not exist.`);
     if (request.status === 'terminal' && request.terminal_state !== 'completed') {
       const failure = asRecord(request.stream_stats_json)?.failure;
       if (failure !== undefined) throw restoredProviderRequestFailure(failure, String(request.terminal_state));
     }
-    const checkpoints = await this.list('ModelStreamCheckpoint', { model_request_id: modelRequestId }, 512);
+    const checkpoints = rows(snap.snapshot[1]);
     const terminal = checkpoints
       .filter((row) => row.checkpoint_kind === 'terminal_summary')
       .sort((left, right) => compareInteger(right.stream_seq, left.stream_seq))[0];
@@ -3416,7 +3602,24 @@ export class ReliableAgentLoop {
     return recovered.status === 'compressed';
   }
 
-  private async readRoundFacts(turnId: string): Promise<{ turn: DomainRow; authority: DomainRow; head: DomainRow }> {
+  private async readRoundFacts(
+    turnId: string,
+    knownConversationId?: string
+  ): Promise<{ turn: DomainRow; authority: DomainRow; head: DomainRow }> {
+    if (knownConversationId !== undefined) {
+      const snapshot = await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
+        DOMAIN_REPOSITORIES.domain('AuthoritySnapshot').list({ where: { turn_id: turnId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('ConversationContextHeadLink').list({ where: { conversation_id: knownConversationId }, limit: 2 })
+      ]);
+      const turn = snapshot.snapshot[0];
+      if (!turn || Array.isArray(turn)) throw new Error(`Turn ${turnId} does not exist.`);
+      const authorities = rows(snapshot.snapshot[1]);
+      const heads = rows(snapshot.snapshot[2]);
+      if (authorities.length !== 1) throw new Error(`Turn ${turnId} must have exactly one AuthoritySnapshot.`);
+      if (heads.length !== 1) throw new Error(`Conversation ${knownConversationId} must have exactly one Context head.`);
+      return { turn, authority: authorities[0], head: heads[0] };
+    }
     const turn = await this.requireExisting('Turn', turnId);
     const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
     const snapshot = await this.database.snapshot([
@@ -3443,9 +3646,11 @@ export class ReliableAgentLoop {
     return readAgentLoopResumeState(this.database, this.contentStore, turnId);
   }
 
-  private async cancelSupersededCompressionRequests(turnId: string, currentHeadRootId: string): Promise<void> {
+  private async cancelSupersededCompressionRequests(turnId: string, currentHeadRootId: string): Promise<boolean> {
     const activeRequests = (await this.database.activeModelRequests(turnId)).snapshot;
+    if (activeRequests.length === 0) return false;
     const recipes = await this.readModelRequestRecipes(activeRequests);
+    let cancelled = false;
     for (const request of activeRequests) {
       const requestId = requireId(request.id, 'ModelRequest.id');
       const recipe = recipes.get(requestId);
@@ -3454,7 +3659,9 @@ export class ReliableAgentLoop {
       const sourceRootId = requireId(recipe.sourceRootId, 'Compression recipe.sourceRootId');
       if (sourceRootId === currentHeadRootId) continue;
       await this.modelProvider.cancel(requestId, 'compression-source-head-superseded-before-recovery');
+      cancelled = true;
     }
+    return cancelled;
   }
 
   private async assertModelRequestRound(
@@ -3767,15 +3974,18 @@ export class ReliableAgentLoop {
    * A peer followup may start a Conversation's very first Turn. Its delivered input is then the
    * first Context occurrence, so it is absorbed before the round reads the Context head.
    */
-  private async openEmptyContextWithDeliveredInput(turnId: string): Promise<void> {
+  private async openEmptyContextWithDeliveredInput(turnId: string): Promise<{ conversationId: string }> {
     const turn = await this.requireExisting('Turn', turnId);
-    if (turn.status !== 'active') return;
     const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
-    if ((await this.list('ConversationContextHeadLink', { conversation_id: conversationId }, 1)).length > 0) return;
+    if (turn.status !== 'active') return { conversationId };
+    if ((await this.list('ConversationContextHeadLink', { conversation_id: conversationId }, 1)).length > 0) {
+      return { conversationId };
+    }
     if (!this.database.conversationOwners.owns(conversationId)) {
       throw new ExecutionHandoffError(`Conversation ${conversationId} is not owned by this Runtime Host.`);
     }
-    await this.absorbRuntimeDeliveryInputs(turnId);
+    await this.absorbRuntimeDeliveryInputs(turnId, 'take', conversationId);
+    return { conversationId };
   }
 
   /**
@@ -3783,27 +3993,81 @@ export class ReliableAgentLoop {
    * ending (`routed: 'leave'`) still takes in results of its own work, but leaves results routed in
    * from another source Turn to its terminal commit, which passes them on to the next Turn.
    */
-  private async absorbRuntimeDeliveryInputs(turnId: string, routed: 'take' | 'leave' = 'take'): Promise<number> {
-    const turn = await this.requireExisting('Turn', turnId);
-    const conversationId = requireId(turn.conversation_id, 'Turn.conversation_id');
-    const deliveries = await orderRuntimeDeliveriesForInjection(this.database, await listAllDomainRows(this.database, 'RuntimeDelivery', {
-      target_conversation_id: conversationId,
-      target_turn_id: turnId,
-      phase: 'current_turn',
-      state: 'pending'
-    }));
+  private async absorbRuntimeDeliveryInputs(
+    turnId: string,
+    routed: 'take' | 'leave' = 'take',
+    knownConversationId?: string
+  ): Promise<number> {
+    const conversationId = knownConversationId
+      ?? requireId((await this.requireExisting('Turn', turnId)).conversation_id, 'Turn.conversation_id');
+    const fastLimit = 256;
+    const firstSnap = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('RuntimeDelivery').list({
+        where: {
+          target_conversation_id: conversationId,
+          target_turn_id: turnId,
+          phase: 'current_turn',
+          state: 'pending'
+        },
+        limit: fastLimit
+      }),
+      DOMAIN_REPOSITORIES.domain('PendingTurnInput').list({
+        where: {
+          turn_id: turnId,
+          state: 'pending',
+          input_kind: 'runtime_delivery'
+        },
+        limit: fastLimit
+      })
+    ]);
+    const deliveriesPage = rows(firstSnap.snapshot[0]);
+    const rawDeliveries = deliveriesPage.length < fastLimit
+      ? deliveriesPage
+      : await listAllDomainRows(this.database, 'RuntimeDelivery', {
+          target_conversation_id: conversationId,
+          target_turn_id: turnId,
+          phase: 'current_turn',
+          state: 'pending'
+        });
+    const deliveries = rawDeliveries.length > 0
+      ? await orderRuntimeDeliveriesForInjection(this.database, rawDeliveries)
+      : [];
     for (const delivery of deliveries) {
       await this.runtimeDeliveries.advance(
         requireId(delivery.id, 'RuntimeDelivery.id'),
         routed === 'take' ? { boundaryTurnId: turnId } : {}
       );
     }
-    const pending = (await listAllDomainRows(this.database, 'PendingTurnInput', {
-      turn_id: turnId,
-      state: 'pending',
-      input_kind: 'runtime_delivery'
-    }))
-      .sort((left, right) => compareInteger(left.position, right.position));
+    let pendingRaw: DomainRow[];
+    if (deliveries.length === 0) {
+      const pendingPage = rows(firstSnap.snapshot[1]);
+      pendingRaw = pendingPage.length < fastLimit
+        ? pendingPage
+        : await listAllDomainRows(this.database, 'PendingTurnInput', {
+            turn_id: turnId,
+            state: 'pending',
+            input_kind: 'runtime_delivery'
+          });
+    } else {
+      const pendingPage = rows((await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('PendingTurnInput').list({
+          where: {
+            turn_id: turnId,
+            state: 'pending',
+            input_kind: 'runtime_delivery'
+          },
+          limit: fastLimit
+        })
+      ])).snapshot[0]);
+      pendingRaw = pendingPage.length < fastLimit
+        ? pendingPage
+        : await listAllDomainRows(this.database, 'PendingTurnInput', {
+            turn_id: turnId,
+            state: 'pending',
+            input_kind: 'runtime_delivery'
+          });
+    }
+    const pending = pendingRaw.sort((left, right) => compareInteger(left.position, right.position));
     if (pending.length === 0) return 0;
     const currentTurn = await this.requireExisting('Turn', turnId);
     if (currentTurn.status !== 'active') return 0;
@@ -3895,13 +4159,25 @@ export class ReliableAgentLoop {
     stage: string,
     pendingToolCallId?: string
   ): Promise<boolean> {
+    return (await this.checkTerminateIfRequested(turnId, stage, pendingToolCallId)).terminated;
+  }
+
+  private async checkTerminateIfRequested(
+    turnId: string,
+    stage: string,
+    pendingToolCallId?: string
+  ): Promise<{ terminated: boolean; snapshotCommitSeq?: string }> {
     for (;;) {
       const terminationFacts = await this.readTurnTerminationFacts(turnId);
       const turn = terminationFacts.turn;
-      if (turn.status !== 'active') return turn.status === 'terminated';
+      if (turn.status !== 'active') {
+        return { terminated: turn.status === 'terminated', snapshotCommitSeq: terminationFacts.snapshotCommitSeq };
+      }
       const request = terminationFacts.pending
         .sort((left, right) => compareInteger(left.position, right.position))[0];
-      if (!request) return false;
+      if (!request) {
+        return { terminated: false, snapshotCommitSeq: terminationFacts.snapshotCommitSeq };
+      }
 
       // Cancellation may race between ModelRequest/ToolCall creation and external dispatch. Close
       // every durable wait, then absorb any concurrently delivered runtime context before the
@@ -3925,7 +4201,7 @@ export class ReliableAgentLoop {
         pendingToolCallId,
         stopped.toolOutputRequests
       );
-      await this.absorbRuntimeDeliveryInputs(turnId, 'leave');
+      await this.absorbRuntimeDeliveryInputs(turnId, 'leave', requireId(turn.conversation_id, 'Turn.conversation_id'));
       try {
         await this.turns.terminal({
           source: { kind: 'internal', key: `agent-loop:${turnId}:termination-request:${request.id}` },
@@ -3933,7 +4209,7 @@ export class ReliableAgentLoop {
           terminalStatus: 'interrupted',
           reason: await this.terminationRequestReason(request, stage)
         });
-        return true;
+        return { terminated: true };
       } catch (error) {
         if (isTurnTerminalInputConflictError(error)) continue;
         throw error;
@@ -4205,7 +4481,7 @@ export class ReliableAgentLoop {
 
   private async readTurnTerminationFacts(
     turnId: string
-  ): Promise<{ turn: DomainRow; pending: DomainRow[] }> {
+  ): Promise<{ turn: DomainRow; pending: DomainRow[]; snapshotCommitSeq: string }> {
     const snapshot = await this.database.snapshot([
       DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
       ...TERMINATION_INPUT_KINDS.map((inputKind) =>
@@ -4219,7 +4495,8 @@ export class ReliableAgentLoop {
     if (!turn || Array.isArray(turn)) throw new Error(`Turn ${turnId} does not exist.`);
     return {
       turn,
-      pending: snapshot.snapshot.slice(1).flatMap((value) => rows(value))
+      pending: snapshot.snapshot.slice(1).flatMap((value) => rows(value)),
+      snapshotCommitSeq: snapshot.snapshotCommitSeq
     };
   }
 

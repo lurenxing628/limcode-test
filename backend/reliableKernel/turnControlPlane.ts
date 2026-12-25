@@ -71,7 +71,7 @@ import { toolArtifactIdentifiesCall } from './copiedToolIdentity';
 import { canonicalPlainJson, normalizePlainJson, type PlainJsonValue } from './plainJson';
 import { sqliteUniqueFailureIncludes, stablePhaseFId } from './phaseFIdentity';
 import { RuntimeDatabase } from './runtimeDatabase';
-import type { ExecutionLeaseFence } from './executionLeaseFence';
+import { currentExecutionLeaseFence, type ExecutionLeaseFence } from './executionLeaseFence';
 import {
   childExecutionAcceptsContinuation,
   requireChildExecutionStatus
@@ -846,9 +846,13 @@ export class TurnControlPlane {
   }
 
   public async terminal(command: TurnTerminalCommand): Promise<TurnCommandResult> {
-    const turn = await this.getTurn(requireId(command.turnId, 'turnId'));
+    const turnId = requireId(command.turnId, 'turnId');
+    const fence = currentExecutionLeaseFence();
+    const conversationId = fence && fence.turnId === turnId
+      ? fence.conversationId
+      : requireId((await this.getTurn(turnId)).conversation_id, 'Turn.conversation_id');
     return this.runOwnedConversationMutation(
-      requireId(turn.conversation_id, 'Turn.conversation_id'),
+      conversationId,
       () => this.recordTerminal(command)
     );
   }
@@ -1929,7 +1933,45 @@ export class TurnControlPlane {
           runtimeDeliveryIntentLink: intentDependentEntityId(scopedIds.intent, 'runtime_delivery_intent_link')
         }
       : scopedIds;
-    const duplicate = await this.findReceipt(source);
+    const ordinaryInput = plan.operation === 'input' && !command.membership;
+    const needsDefaultAgent = !plan.inheritSourceAuthority && !command.executorAgentId;
+    const needsProjectLinks = !plan.inheritSourceAuthority;
+    const startQueries: Parameters<RuntimeDatabase['snapshot']>[0] = [
+      DOMAIN_REPOSITORIES.domain('CommandReceipt').list({
+        where: { source_kind: source.kind, source_key: source.key },
+        limit: 2
+      }),
+      DOMAIN_REPOSITORIES.domain('Conversation').get(command.conversationId)
+    ];
+    let nextQueryIndex = startQueries.length;
+    const sourceTurnQueryIndex = plan.sourceTurnId ? nextQueryIndex++ : -1;
+    if (plan.sourceTurnId) {
+      startQueries.push(DOMAIN_REPOSITORIES.domain('Turn').get(requireId(plan.sourceTurnId, 'sourceTurnId')));
+    }
+    const defaultAgentQueryIndex = needsDefaultAgent ? nextQueryIndex++ : -1;
+    if (needsDefaultAgent) {
+      startQueries.push(DOMAIN_REPOSITORIES.domain('AgentConversationLink').list({
+        where: { conversation_id: command.conversationId, role: DEFAULT_AGENT_CONVERSATION_ROLE },
+        limit: 2
+      }));
+    }
+    const projectLinksQueryIndex = needsProjectLinks ? nextQueryIndex++ : -1;
+    if (needsProjectLinks) {
+      startQueries.push(DOMAIN_REPOSITORIES.domain('ConversationProjectLink').list({
+        where: { conversation_id: command.conversationId, role: 'primary' },
+        limit: 2
+      }));
+    }
+    const queuedIntentQueryIndex = ordinaryInput ? nextQueryIndex++ : -1;
+    if (ordinaryInput) {
+      startQueries.push(DOMAIN_REPOSITORIES.domain('TurnIntent').list({
+        where: { conversation_id: command.conversationId, state: TURN_INTENT_STATE_QUEUED, turn_id: null },
+        limit: 1
+      }));
+    }
+    const startSnap = await this.database.snapshot(startQueries);
+    const receiptRows = Array.isArray(startSnap.snapshot[0]) ? startSnap.snapshot[0] as DomainRow[] : [];
+    const duplicate = receiptRows[0];
     if (duplicate) {
       return this.replayStartResult(
         duplicate,
@@ -1940,15 +1982,30 @@ export class TurnControlPlane {
       );
     }
 
-    const conversation = await this.getConversation(command.conversationId);
+    const conversation = startSnap.snapshot[1];
+    if (!conversation || Array.isArray(conversation)) {
+      throw new Error(`Conversation ${command.conversationId} does not exist.`);
+    }
     if (plan.runtimeMaintenance) await this.requireConversationIdle(command.conversationId);
     if (plan.sourceTurnId) {
       const sourceTurnId = requireId(plan.sourceTurnId, 'sourceTurnId');
-      const sourceTurn = await this.getTurn(sourceTurnId);
+      const sourceTurn = startSnap.snapshot[sourceTurnQueryIndex];
+      if (!sourceTurn || Array.isArray(sourceTurn)) {
+        throw new Error(`Turn ${sourceTurnId} does not exist.`);
+      }
       if (sourceTurn.conversation_id !== conversation.id) {
         throw new Error(`Source Turn ${sourceTurnId} does not belong to Conversation ${conversation.id}.`);
       }
     }
+    const preloadedDefaultAgentRows = defaultAgentQueryIndex >= 0 && Array.isArray(startSnap.snapshot[defaultAgentQueryIndex])
+      ? startSnap.snapshot[defaultAgentQueryIndex] as DomainRow[]
+      : undefined;
+    const preloadedProjectLinkRows = projectLinksQueryIndex >= 0 && Array.isArray(startSnap.snapshot[projectLinksQueryIndex])
+      ? startSnap.snapshot[projectLinksQueryIndex] as DomainRow[]
+      : undefined;
+    const preloadedQueuedIntentRows = queuedIntentQueryIndex >= 0 && Array.isArray(startSnap.snapshot[queuedIntentQueryIndex])
+      ? startSnap.snapshot[queuedIntentQueryIndex] as DomainRow[]
+      : undefined;
     const retryRewind = plan.rewindSourceOutput
       ? await this.prepareRetryRewindMutation({
           conversationId: conversation.id as string,
@@ -1974,7 +2031,11 @@ export class TurnControlPlane {
           plan.sourceTurnId,
           command.executorAgentId,
           command.modelOverride,
-          command.membership
+          command.membership,
+          {
+            defaultAgentRows: preloadedDefaultAgentRows,
+            projectLinkRows: preloadedProjectLinkRows
+          }
         );
     if (plan.runtimeMaintenance && plan.inheritSourceAuthority) {
       compiled = await this.withNextTurnWorkEnvironment(compiled, conversation.id as string);
@@ -2045,10 +2106,11 @@ export class TurnControlPlane {
     const authorityContent = preparedBatch[batchIndex++]!;
 
     // A fresh ordinary input must not take an idle lease ahead of an already durable queue.
-    const ordinaryInput = plan.operation === 'input' && !command.membership;
-    const waitForQueue = ordinaryInput && (await this.listRows('TurnIntent', {
-      conversation_id: conversation.id, state: TURN_INTENT_STATE_QUEUED, turn_id: null
-    }, 1)).length > 0;
+    const waitForQueue = ordinaryInput && (preloadedQueuedIntentRows
+      ? preloadedQueuedIntentRows.length > 0
+      : (await this.listRows('TurnIntent', {
+          conversation_id: conversation.id, state: TURN_INTENT_STATE_QUEUED, turn_id: null
+        }, 1)).length > 0);
     const messageContext = messageContent && !waitForQueue
       ? await this.contextSequence.prepareMessageAppendMutation({
           conversationId: conversation.id as string,
@@ -2133,6 +2195,7 @@ export class TurnControlPlane {
       receiptId: ids.receipt,
       conversationId: conversation.id as string,
       turnId: null,
+      receiptPreflight: { receipt: duplicate ?? null },
       requiresConversationIdle: Boolean(retryRewind || plan.runtimeMaintenance),
       steps: [
         ...(compiled.initialContextAssertions ?? []),
@@ -2357,16 +2420,46 @@ export class TurnControlPlane {
     sourceTurnId?: string,
     requestedExecutorAgentId?: string,
     modelOverride?: TurnModelOverride,
-    membership?: TurnExecutionMembership
+    membership?: TurnExecutionMembership,
+    preloaded?: {
+      defaultAgentRows?: DomainRow[];
+      projectLinkRows?: DomainRow[];
+    }
   ): Promise<PreparedCurrentTurnAuthority> {
     const childExecutionId = membership
       ? requireId(membership.childExecutionId, 'membership.childExecutionId')
       : undefined;
+    const resolveDefaultAgent = async (): Promise<DomainRow | undefined> => {
+      if (requestedExecutorAgentId) return undefined;
+      if (preloaded?.defaultAgentRows) {
+        if (preloaded.defaultAgentRows.length !== 1) {
+          throw new Error(`Conversation ${conversationId} must have exactly one default Agent.`);
+        }
+        return preloaded.defaultAgentRows[0];
+      }
+      return this.getDefaultAgent(conversationId);
+    };
+    const resolveWorkspace = async () => {
+      if (preloaded?.projectLinkRows) {
+        if (preloaded.projectLinkRows.length > 1) {
+          throw new Error(`Conversation ${conversationId} has multiple primary project links.`);
+        }
+        const link = preloaded.projectLinkRows[0];
+        if (!link) return undefined;
+        const projectContextId = requireText(link.project_context_id, 'ConversationProjectLink.project_context_id');
+        const project = await this.requireExisting('ProjectContext', projectContextId);
+        return {
+          uri: requireText(project.uri, 'ProjectContext.uri'),
+          name: requireText(project.name, 'ProjectContext.name')
+        };
+      }
+      return projectFolderForConversation(this.database, conversationId);
+    };
     // A Turn the user starts in a child conversation keeps the child's bounds: the tools and skills
     // inherited at spawn, and the work environments of its latest Turn, as a continuation would.
     const [defaultAgent, workspace, boundary, inheritedWorkEnvironmentPolicy, initialContext] = await Promise.all([
-      requestedExecutorAgentId ? Promise.resolve(undefined) : this.getDefaultAgent(conversationId),
-      projectFolderForConversation(this.database, conversationId),
+      resolveDefaultAgent(),
+      resolveWorkspace(),
       childExecutionId
         ? readChildExecutionBoundary(this.database, this.contentStore, childExecutionId)
         : Promise.resolve(undefined),
@@ -2428,19 +2521,40 @@ export class TurnControlPlane {
   ): Promise<TurnWorkEnvironmentPreview | undefined> {
     const conversationId = requireId(conversationIdInput, 'conversationId');
     if (!this.authorityCompiler.previewWorkEnvironment) return undefined;
-    const [agents, workspace, children] = await Promise.all([
-      this.listRows('AgentConversationLink', { conversation_id: conversationId, role: DEFAULT_AGENT_CONVERSATION_ROLE }, 2),
-      projectFolderForConversation(this.database, conversationId),
-      this.listRows('ChildExecution', { child_conversation_id: conversationId }, 2)
+    const previewSnap = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('AgentConversationLink').list({
+        where: { conversation_id: conversationId, role: DEFAULT_AGENT_CONVERSATION_ROLE },
+        limit: 2
+      }),
+      DOMAIN_REPOSITORIES.domain('ConversationProjectLink').list({
+        where: { conversation_id: conversationId, role: 'primary' },
+        limit: 2
+      }),
+      DOMAIN_REPOSITORIES.domain('ChildExecution').list({
+        where: { child_conversation_id: conversationId },
+        limit: 2
+      })
     ]);
-    if ((!executorAgentIdInput && agents.length !== 1) || children.length > 1) return undefined;
-    const inheritedWorkEnvironmentPolicy = children[0]
-      ? await readChildExecutionWorkEnvironmentBoundary(
-          this.database,
-          this.contentStore,
-          requireId(children[0].id, 'ChildExecution.id')
-        )
-      : undefined;
+    const agents = Array.isArray(previewSnap.snapshot[0]) ? previewSnap.snapshot[0] as DomainRow[] : [];
+    const projectLinks = Array.isArray(previewSnap.snapshot[1]) ? previewSnap.snapshot[1] as DomainRow[] : [];
+    const children = Array.isArray(previewSnap.snapshot[2]) ? previewSnap.snapshot[2] as DomainRow[] : [];
+    if ((!executorAgentIdInput && agents.length !== 1) || children.length > 1 || projectLinks.length > 1) return undefined;
+    const [workspace, inheritedWorkEnvironmentPolicy] = await Promise.all([
+      projectLinks[0]
+        ? this.requireExisting('ProjectContext', requireText(projectLinks[0].project_context_id, 'ConversationProjectLink.project_context_id'))
+            .then((project) => ({
+              uri: requireText(project.uri, 'ProjectContext.uri'),
+              name: requireText(project.name, 'ProjectContext.name')
+            }))
+        : Promise.resolve(undefined),
+      children[0]
+        ? readChildExecutionWorkEnvironmentBoundary(
+            this.database,
+            this.contentStore,
+            requireId(children[0].id, 'ChildExecution.id')
+          )
+        : Promise.resolve(undefined)
+    ]);
     return this.authorityCompiler.previewWorkEnvironment({
       conversationId,
       // A per-message Agent (or an inherited executor) resolves its own scoped work-environment policy.
@@ -3475,12 +3589,27 @@ export class TurnControlPlane {
     requireTerminalStatus(commandInput.terminalStatus);
     const terminationId = commandEntityId(source, 'terminal', 'turn_termination', turnId);
     const receiptId = commandEntityId(source, 'terminal', 'command_receipt', turnId);
-    const duplicate = await this.findReceipt(source);
+    const pendingInputFastLimit = 256;
+    const preflight = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('CommandReceipt').list({
+        where: { source_kind: source.kind, source_key: source.key },
+        limit: 2
+      }),
+      DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
+      DOMAIN_REPOSITORIES.domain('PendingTurnInput').list({
+        where: { turn_id: turnId, state: 'pending' },
+        limit: pendingInputFastLimit
+      })
+    ]);
+    const duplicate = (Array.isArray(preflight.snapshot[0]) ? preflight.snapshot[0] as DomainRow[] : [])[0];
     if (duplicate) return this.replayTerminalResult(duplicate, receiptId, turnId, terminationId);
-    const turn = await this.getTurn(turnId);
+    const turn = preflight.snapshot[1];
+    if (!turn || Array.isArray(turn)) throw new Error(`Turn ${turnId} does not exist.`);
     const conversationId = turn.conversation_id as string;
     if (turn.status === TURN_STATUS_TERMINATED) {
-      const committed = await this.commitWithReceipt({ source, receiptId, conversationId, turnId, steps: [] });
+      const committed = await this.commitWithReceipt({
+        source, receiptId, conversationId, turnId, receiptPreflight: { receipt: null }, steps: []
+      });
       return committed.deduplicated
         ? this.replayTerminalResult(committed.receipt, receiptId, turnId, terminationId)
         : {
@@ -3521,10 +3650,14 @@ export class TurnControlPlane {
     // The read builds the expected set; assertExactIds below is the writer-side authority. A
     // delivery/interrupt committed after this read makes the whole terminal transaction roll back.
     // queue_next_turn is intentionally absent: it is a legal post-terminal continuation handoff.
-    const terminalInputSnapshot = (await listAllDomainRows(this.database, 'PendingTurnInput', {
-      turn_id: turnId,
-      state: 'pending'
-    })).filter((input) => TERMINAL_BLOCKING_INPUT_KINDS.includes(
+    const pendingInputsPage = Array.isArray(preflight.snapshot[2]) ? preflight.snapshot[2] as DomainRow[] : [];
+    const pendingInputs = pendingInputsPage.length < pendingInputFastLimit
+      ? pendingInputsPage
+      : await listAllDomainRows(this.database, 'PendingTurnInput', {
+          turn_id: turnId,
+          state: 'pending'
+        });
+    const terminalInputSnapshot = pendingInputs.filter((input) => TERMINAL_BLOCKING_INPUT_KINDS.includes(
       String(input.input_kind) as typeof TERMINAL_BLOCKING_INPUT_KINDS[number]
     ));
     const terminalInputSteps = prepareTerminalInputFence(
@@ -3542,6 +3675,7 @@ export class TurnControlPlane {
         receiptId,
         conversationId,
         turnId,
+        receiptPreflight: { receipt: null },
         steps: [
           DOMAIN_REPOSITORIES.domain('Turn').assert(turnId, { status: TURN_STATUS_ACTIVE }),
           ...(handoffQueuedIntentId ? [
@@ -3649,8 +3783,12 @@ export class TurnControlPlane {
     }
   }
 
-  private async commitWithReceipt(options: TurnCommandCommitOptions): Promise<CommandCommit> {
-    const existing = await this.findReceipt(options.source);
+  private async commitWithReceipt(
+    options: TurnCommandCommitOptions & { receiptPreflight?: { receipt: DomainRow | null } }
+  ): Promise<CommandCommit> {
+    const existing = options.receiptPreflight
+      ? options.receiptPreflight.receipt ?? undefined
+      : await this.findReceipt(options.source);
     if (existing) return deduplicatedCommit(existing);
     const receipt = {
       id: options.receiptId,
