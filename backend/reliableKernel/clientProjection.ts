@@ -323,7 +323,9 @@ export function projectTurnClientRecord(
   };
 }
 
-export function projectAnswerBridgeRecord(database: Database.Database, answerBridgeId: string): DomainRow {
+export function projectAnswerBridgeRecords(database: Database.Database, answerBridgeIds: readonly string[]): DomainRow[] {
+  const uniqueIds = [...new Set(answerBridgeIds)];
+  if (uniqueIds.length === 0) return [];
   const rows = queryPlainRows(database, `
     SELECT bridge.*,
            submission.submission_seq AS current_submission_seq,
@@ -336,11 +338,21 @@ export function projectAnswerBridgeRecord(database: Database.Database, answerBri
       FROM answer_bridge AS bridge
       LEFT JOIN answer_submission AS submission ON submission.id = bridge.current_submission_id
       LEFT JOIN answer_payload AS payload ON payload.submission_id = submission.id
-     WHERE bridge.id = @answerBridgeId
-     LIMIT 1
-  `, { answerBridgeId });
-  if (rows.length !== 1) throw new Error(`AnswerBridge ${answerBridgeId} does not exist.`);
-  return rows[0];
+     WHERE bridge.id IN (SELECT value FROM json_each(@ids))
+  `, { ids: JSON.stringify(uniqueIds) });
+  const byId = new Map<string, DomainRow>();
+  for (const row of rows) byId.set(String(row.id), row);
+  return uniqueIds.map((id) => {
+    const row = byId.get(id);
+    if (!row) throw new Error(`AnswerBridge ${id} does not exist.`);
+    return row;
+  });
+}
+
+export function projectAnswerBridgeRecord(database: Database.Database, answerBridgeId: string): DomainRow {
+  const [record] = projectAnswerBridgeRecords(database, [answerBridgeId]);
+  if (!record) throw new Error(`AnswerBridge ${answerBridgeId} does not exist.`);
+  return record;
 }
 
 /** Client AnswerSubmission records: the committed row plus its derived `outcome`. */
@@ -485,6 +497,36 @@ function childToolAction(toolName: string): string {
   }
 }
 
+const CHILD_TOOL_ARGUMENT_PREVIEW_CACHE_MAX_ENTRIES = 1_024;
+const childToolArgumentPreviewCaches = new WeakMap<Database.Database, Map<string, string | undefined>>();
+
+function childToolArgumentPreviewCacheFor(database: Database.Database): Map<string, string | undefined> {
+  let cache = childToolArgumentPreviewCaches.get(database);
+  if (!cache) {
+    cache = new Map<string, string | undefined>();
+    childToolArgumentPreviewCaches.set(database, cache);
+  }
+  return cache;
+}
+
+export function clearChildToolArgumentPreviewCache(database: Database.Database): void {
+  childToolArgumentPreviewCaches.get(database)?.clear();
+}
+
+function cacheChildToolArgumentPreview(
+  cache: Map<string, string | undefined>,
+  key: string,
+  value: string | undefined
+): string | undefined {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > CHILD_TOOL_ARGUMENT_PREVIEW_CACHE_MAX_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  return value;
+}
+
 function childToolArgumentPreview(
   database: Database.Database,
   tool: Record<string, unknown>,
@@ -492,39 +534,60 @@ function childToolArgumentPreview(
 ): string | undefined {
   try {
     const contentObjectId = String(tool.arguments_object_id);
+    const toolName = String(tool.tool_name);
+    const cacheKey = `${toolName}\0${contentObjectId}`;
+    const cache = childToolArgumentPreviewCacheFor(database);
+    if (cache.has(cacheKey)) {
+      const cached = cache.get(cacheKey);
+      cache.delete(cacheKey);
+      cache.set(cacheKey, cached);
+      return cached;
+    }
     const raw = prepareCached(database, 'SELECT * FROM content_object WHERE id = ?').get(contentObjectId);
     if (!raw) return undefined;
     const metadata = DOMAIN_REPOSITORIES.codec('ContentObject').decode(raw as Record<string, unknown>);
     if (
       typeof metadata.byte_length !== 'bigint'
       || metadata.byte_length > BigInt(CHILD_ACTIVITY_ARGUMENTS_MAX_BYTES)
-    ) return undefined;
+    ) return cacheChildToolArgumentPreview(cache, cacheKey, undefined);
     const parsed = JSON.parse(content.readVerifiedBytes(metadata).toString('utf8')) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    const toolName = String(tool.tool_name);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return cacheChildToolArgumentPreview(cache, cacheKey, undefined);
+    }
     const args = commandEnvelope(toolName, parsed) ?? parsed as Record<string, unknown>;
     if ((toolName === 'bash' || toolName === 'shell') && typeof args.command === 'string') {
-      return compactChildActivitySummary(args.command);
+      return cacheChildToolArgumentPreview(cache, cacheKey, compactChildActivitySummary(args.command));
     }
     if (toolName === 'run_agent' && typeof args.prompt === 'string') {
       const skills = Array.isArray(args.skills)
         ? args.skills.filter((name): name is string => typeof name === 'string' && Boolean(name.trim()))
         : [];
-      return compactChildActivitySummary(skills.length > 0 ? `技能 ${skills.join(', ')} · ${args.prompt}` : args.prompt);
+      return cacheChildToolArgumentPreview(
+        cache,
+        cacheKey,
+        compactChildActivitySummary(skills.length > 0 ? `技能 ${skills.join(', ')} · ${args.prompt}` : args.prompt)
+      );
     }
     if (toolName === 'skills' && typeof args.name === 'string') {
-      return compactChildActivitySummary(args.name);
+      return cacheChildToolArgumentPreview(cache, cacheKey, compactChildActivitySummary(args.name));
     }
     if (Array.isArray(args.paths)) {
       const paths = args.paths.filter((value): value is string => typeof value === 'string' && Boolean(value.trim()));
       if (paths.length > 0) {
-        return compactChildActivitySummary(`${paths[0]}${paths.length > 1 ? ` +${paths.length - 1}` : ''}`);
+        return cacheChildToolArgumentPreview(
+          cache,
+          cacheKey,
+          compactChildActivitySummary(`${paths[0]}${paths.length > 1 ? ` +${paths.length - 1}` : ''}`)
+        );
       }
     }
     for (const key of ['path', 'query', 'pattern', 'title', 'question', 'explanation', 'summary']) {
       const value = args[key];
-      if (typeof value === 'string' && value.trim()) return compactChildActivitySummary(value);
+      if (typeof value === 'string' && value.trim()) {
+        return cacheChildToolArgumentPreview(cache, cacheKey, compactChildActivitySummary(value));
+      }
     }
+    return cacheChildToolArgumentPreview(cache, cacheKey, undefined);
   } catch {
     // Activity is a best-effort bounded view. Malformed/large arguments remain available only in
     // the child Conversation and must never make a Runtime transaction or parent feed fail.
@@ -539,6 +602,77 @@ function compactChildActivitySummary(value: string): string {
     : normalized;
 }
 
+export function projectProcessRecords(
+  database: Database.Database,
+  processRows: readonly DomainRow[],
+  content: ClientProjectionContentAccess
+): DomainRow[] {
+  if (processRows.length === 0) return [];
+  const ids = [...new Set(processRows.map((row) => String(row.id)))];
+  const idsJson = JSON.stringify(ids);
+  const sourceRows = prepareCached(database, `
+    SELECT origin.process_id AS _process_id,
+           arguments.*,
+           call.tool_name AS command_tool_name
+      FROM process_origin_link AS origin
+      JOIN tool_call AS call ON call.id = origin.tool_call_id
+      JOIN content_object AS arguments ON arguments.id = call.arguments_object_id
+     WHERE origin.process_id IN (SELECT value FROM json_each(@ids))
+  `).all({ ids: idsJson }) as Array<Record<string, unknown>>;
+  const sourcesByProcess = new Map<string, Array<Record<string, unknown>>>();
+  for (const sourceRow of sourceRows) {
+    const processId = String(sourceRow._process_id);
+    const list = sourcesByProcess.get(processId);
+    if (list) list.push(sourceRow);
+    else sourcesByProcess.set(processId, [sourceRow]);
+  }
+  const detachedRows = prepareCached(database, `
+    SELECT DISTINCT operation.owner_id AS process_id
+      FROM operation
+      JOIN attempt ON attempt.operation_id = operation.id
+      JOIN effect_intent ON effect_intent.attempt_id = attempt.id
+     WHERE operation.owner_kind = 'process'
+       AND operation.owner_id IN (SELECT value FROM json_each(@ids))
+       AND effect_intent.effect_kind = 'process_exit'
+  `).all({ ids: idsJson }) as Array<{ process_id: string }>;
+  const detachedProcessIds = new Set(detachedRows.map((row) => String(row.process_id)));
+  const contentCodec = DOMAIN_REPOSITORIES.codec('ContentObject');
+  return processRows.map((record) => {
+    const processId = String(record.id);
+    const source = sourcesByProcess.get(processId) ?? [];
+    if (source.length > 1) throw new Error(`Process ${processId} has multiple argument sources.`);
+    let requestedBackground = false;
+    let commandPreview: string | null = null;
+    let argumentsProjectionState: 'ready' | 'missing' | 'error' = source.length === 1 ? 'ready' : 'missing';
+    if (source.length === 1) {
+      try {
+        const { _process_id: _ignoredProcessId, command_tool_name, ...contentRow } = source[0];
+        const metadata = contentCodec.decode(contentRow);
+        const parsed = JSON.parse(content.readVerifiedBytes(metadata).toString('utf8')) as unknown;
+        const rawArgs = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? parsed as Record<string, unknown> : undefined;
+        const inner = rawArgs && commandEnvelope(String(command_tool_name), rawArgs);
+        const argumentsRecord = inner ? validateCommandToolArguments(inner) : rawArgs;
+        requestedBackground = argumentsRecord?.foregroundWaitMs === 0;
+        if (typeof argumentsRecord?.command === 'string' && argumentsRecord.command.length > 0) {
+          commandPreview = argumentsRecord.command.length <= 240
+            ? argumentsRecord.command
+            : `${argumentsRecord.command.slice(0, 239)}…`;
+        }
+      } catch {
+        argumentsProjectionState = 'error';
+      }
+    }
+    const detached = detachedProcessIds.has(processId);
+    return {
+      ...record,
+      background_kind: requestedBackground ? 'requested' : detached ? 'detached' : null,
+      command_arguments_state: argumentsProjectionState,
+      command_preview: commandPreview
+    };
+  });
+}
+
 export function projectProcessRecord(
   database: Database.Database,
   processId: string,
@@ -547,56 +681,69 @@ export function projectProcessRecord(
   const raw = prepareCached(database, 'SELECT * FROM process WHERE id = ?').get(processId);
   if (!raw) throw new Error(`Process ${processId} does not exist.`);
   const record = DOMAIN_REPOSITORIES.codec('Process').decode(raw as Record<string, unknown>);
-  const source = prepareCached(database, `
-    SELECT arguments.*, call.tool_name AS command_tool_name
-      FROM process_origin_link AS origin
-      JOIN tool_call AS call ON call.id = origin.tool_call_id
-      JOIN content_object AS arguments ON arguments.id = call.arguments_object_id
-     WHERE origin.process_id = ?
-     LIMIT 2
-  `).all(processId) as Array<Record<string, unknown>>;
-  if (source.length > 1) throw new Error(`Process ${processId} has multiple argument sources.`);
-  let requestedBackground = false;
-  let commandPreview: string | null = null;
-  let argumentsProjectionState: 'ready' | 'missing' | 'error' = source.length === 1 ? 'ready' : 'missing';
-  if (source.length === 1) {
-    try {
-      const { command_tool_name, ...contentRow } = source[0];
-      const metadata = DOMAIN_REPOSITORIES.codec('ContentObject').decode(contentRow);
-      const parsed = JSON.parse(content.readVerifiedBytes(metadata).toString('utf8')) as unknown;
-      const rawArgs = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? parsed as Record<string, unknown> : undefined;
-      const inner = rawArgs && commandEnvelope(String(command_tool_name), rawArgs);
-      const argumentsRecord = inner ? validateCommandToolArguments(inner) : rawArgs;
-      requestedBackground = argumentsRecord?.foregroundWaitMs === 0;
-      if (typeof argumentsRecord?.command === 'string' && argumentsRecord.command.length > 0) {
-        commandPreview = argumentsRecord.command.length <= 240
-          ? argumentsRecord.command
-          : `${argumentsRecord.command.slice(0, 239)}…`;
-      }
-    } catch {
-      argumentsProjectionState = 'error';
-    }
-  }
-  const detached = prepareCached(database, `
-    SELECT 1
-      FROM operation
-      JOIN attempt ON attempt.operation_id = operation.id
-      JOIN effect_intent ON effect_intent.attempt_id = attempt.id
-     WHERE operation.owner_kind = 'process'
-       AND operation.owner_id = ?
-       AND effect_intent.effect_kind = 'process_exit'
-     LIMIT 1
-  `).get(processId);
-  return {
-    ...record,
-    background_kind: requestedBackground ? 'requested' : detached ? 'detached' : null,
-    command_arguments_state: argumentsProjectionState,
-    command_preview: commandPreview
-  };
+  return projectProcessRecords(database, [record], content)[0];
 }
 
 const PEER_TITLE_CONTENT_MAX_BYTES = 256_000n;
+
+function projectCollaborationMessageRows(
+  database: Database.Database,
+  records: readonly DomainRow[],
+  content: ClientProjectionContentAccess
+): DomainRow[] {
+  if (records.length === 0) return [];
+  const ids = [...new Set(records.map((row) => String(row.id)))];
+  const payloadRows = prepareCached(database, `
+    SELECT link.message_id AS _message_id,
+           payload.*
+      FROM collaboration_message_payload_link AS link
+      JOIN content_object AS payload ON payload.id = link.content_object_id
+     WHERE link.message_id IN (SELECT value FROM json_each(@ids))
+  `).all({ ids: JSON.stringify(ids) }) as Array<Record<string, unknown>>;
+  const payloadsByMessage = new Map<string, Array<Record<string, unknown>>>();
+  for (const payloadRow of payloadRows) {
+    const messageId = String(payloadRow._message_id);
+    const list = payloadsByMessage.get(messageId);
+    if (list) list.push(payloadRow);
+    else payloadsByMessage.set(messageId, [payloadRow]);
+  }
+  const contentCodec = DOMAIN_REPOSITORIES.codec('ContentObject');
+  const limit = RELIABLE_KERNEL_COLLABORATION_TEXT_PREVIEW_MAX_CHARACTERS;
+  return records.map((record) => {
+    const messageId = String(record.id);
+    const payloads = payloadsByMessage.get(messageId) ?? [];
+    if (payloads.length !== 1) throw new Error(`CollaborationMessage ${messageId} requires exactly one payload.`);
+    const { _message_id: _ignoredMessageId, ...contentRow } = payloads[0];
+    const metadata = contentCodec.decode(contentRow);
+    if (metadata.content_type !== 'text/vnd.limcode.collaboration-message' || typeof metadata.byte_length !== 'bigint' || metadata.byte_length > BigInt(AGENT_MESSAGE_MAX_TEXT_BYTES)) {
+      throw new Error(`CollaborationMessage ${messageId} payload violates its content contract.`);
+    }
+    const normalized = content.readVerifiedBytes(metadata).toString('utf8').replace(/\s+/g, ' ').trim();
+    const characters = Array.from(normalized);
+    return {
+      ...record,
+      text_preview: characters.length <= limit ? normalized : `${characters.slice(0, limit - 1).join('')}…`
+    };
+  });
+}
+
+export function projectCollaborationMessageRecords(
+  database: Database.Database,
+  messageIds: readonly string[],
+  content: ClientProjectionContentAccess
+): DomainRow[] {
+  const uniqueIds = [...new Set(messageIds)];
+  if (uniqueIds.length === 0) return [];
+  const rows = queryAllByIds(database, 'collaboration_message', 'id', uniqueIds);
+  const byId = new Map<string, DomainRow>();
+  for (const row of rows) byId.set(String(row.id), row);
+  const ordered = uniqueIds.map((id) => {
+    const row = byId.get(id);
+    if (!row) throw new Error(`CollaborationMessage ${id} does not exist.`);
+    return row;
+  });
+  return projectCollaborationMessageRows(database, ordered, content);
+}
 
 /** Bounded envelope preview; the full body stays in CAS behind the explicit message read path. */
 export function projectCollaborationMessageRecord(
@@ -604,28 +751,9 @@ export function projectCollaborationMessageRecord(
   messageId: string,
   content: ClientProjectionContentAccess
 ): DomainRow {
-  const raw = prepareCached(database, 'SELECT * FROM collaboration_message WHERE id = ?').get(messageId);
-  if (!raw) throw new Error(`CollaborationMessage ${messageId} does not exist.`);
-  const record = DOMAIN_REPOSITORIES.codec('CollaborationMessage').decode(raw as Record<string, unknown>);
-  const payloads = prepareCached(database, `
-    SELECT payload.*
-      FROM collaboration_message_payload_link AS link
-      JOIN content_object AS payload ON payload.id = link.content_object_id
-     WHERE link.message_id = ?
-     LIMIT 2
-  `).all(messageId) as Array<Record<string, unknown>>;
-  if (payloads.length !== 1) throw new Error(`CollaborationMessage ${messageId} requires exactly one payload.`);
-  const metadata = DOMAIN_REPOSITORIES.codec('ContentObject').decode(payloads[0]);
-  if (metadata.content_type !== 'text/vnd.limcode.collaboration-message' || typeof metadata.byte_length !== 'bigint' || metadata.byte_length > BigInt(AGENT_MESSAGE_MAX_TEXT_BYTES)) {
-    throw new Error(`CollaborationMessage ${messageId} payload violates its content contract.`);
-  }
-  const normalized = content.readVerifiedBytes(metadata).toString('utf8').replace(/\s+/g, ' ').trim();
-  const characters = Array.from(normalized);
-  const limit = RELIABLE_KERNEL_COLLABORATION_TEXT_PREVIEW_MAX_CHARACTERS;
-  return {
-    ...record,
-    text_preview: characters.length <= limit ? normalized : `${characters.slice(0, limit - 1).join('')}…`
-  };
+  const [record] = projectCollaborationMessageRecords(database, [messageId], content);
+  if (!record) throw new Error(`CollaborationMessage ${messageId} does not exist.`);
+  return record;
 }
 
 /**
@@ -740,20 +868,29 @@ export function executeClientProjectionSnapshot(
   activeConversationId: string | null,
   commitSeq: bigint,
   content: ClientProjectionContentAccess,
-  messageCountCache?: ConversationHistoryMessageCounts
+  messageCountCache?: ConversationHistoryMessageCounts,
+  readCaches?: ClientProjectionReadCaches,
+  beforeDataVersionInput?: bigint
 ): SnapshotBarrier<ClientProjectionSnapshot> {
   const conversationId = activeConversationId === null ? null : requireRuntimeId(activeConversationId);
-  database.exec('BEGIN');
+  const ownTransaction = !database.inTransaction;
+  if (ownTransaction) database.exec('BEGIN');
   try {
-    const beforeDataVersion = messageCountCache?.dataVersion();
+    const beforeDataVersion = beforeDataVersionInput ?? messageCountCache?.dataVersion() ?? readCaches?.dataVersion();
     const conversations = queryPlainRows(database, `
       SELECT id, title, status, created_at, updated_at
         FROM conversation
        ORDER BY updated_at DESC, id DESC
        LIMIT @limit
     `, { limit: BigInt(CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE) });
-    const counts = messageCountCache?.synchronizeSnapshot(beforeDataVersion!, messageCountCache.dataVersion())
+    const afterDataVersion = messageCountCache?.dataVersion() ?? readCaches?.dataVersion();
+    const counts = messageCountCache && beforeDataVersion !== undefined && afterDataVersion !== undefined
+      && messageCountCache.synchronizeSnapshot(beforeDataVersion, afterDataVersion)
       ? messageCountCache
+      : undefined;
+    const syncedCaches = readCaches && beforeDataVersion !== undefined && afterDataVersion !== undefined
+      && readCaches.synchronizeSnapshot(beforeDataVersion, afterDataVersion)
+      ? readCaches
       : undefined;
     const emptyWindow = {
       conversationId,
@@ -799,7 +936,7 @@ export function executeClientProjectionSnapshot(
       collaborationPeerConversations: []
     };
     if (conversationId === null) {
-      database.exec('COMMIT');
+      if (ownTransaction) database.exec('COMMIT');
       return {
         snapshotCommitSeq: commitSeq.toString(),
         snapshot: {
@@ -824,27 +961,7 @@ export function executeClientProjectionSnapshot(
        ORDER BY created_at DESC, id DESC
        LIMIT @limit
     `, params);
-    const queuedTurnIntents = queryPlainRows(database, `
-      SELECT intent.*,
-             (
-               SELECT CAST(revision.revision_seq AS TEXT)
-                 FROM turn_intent_revision AS revision
-                WHERE revision.intent_id = intent.id
-                ORDER BY revision.revision_seq DESC
-                LIMIT 1
-             ) AS current_revision_seq
-        FROM turn_intent AS intent
-       WHERE intent.conversation_id = @conversationId
-         AND intent.state = 'queued'
-         AND intent.turn_id IS NULL
-         AND NOT EXISTS (
-           SELECT 1
-             FROM child_execution_intent_link AS child_link
-            WHERE child_link.turn_intent_id = intent.id
-         )
-       ORDER BY intent.created_at ASC, intent.id ASC
-       LIMIT @limit
-    `, params);
+    const queuedTurnIntents = queryQueuedTurnIntentsForSnapshot(database, conversationId, params.limit, syncedCaches);
     const conversationProjectLinks = queryPlainRows(database, `
       SELECT * FROM conversation_project_link
        WHERE conversation_id = @conversationId
@@ -938,7 +1055,9 @@ export function executeClientProjectionSnapshot(
        ORDER BY head.updated_at DESC, head.id DESC
        LIMIT 1
     `, params);
-    const currentTaskList = projectCurrentTaskList(database, conversationId, content);
+    const currentTaskList = syncedCaches
+      ? syncedCaches.readCurrentTaskList(database, conversationId, content)
+      : projectCurrentTaskList(database, conversationId, content);
     let turns = queryClientRootTurns(database, conversationId)
       .map((turn) => turn.status === 'active'
         ? projectTurnClientRecord(database, String(turn.id), content)
@@ -951,9 +1070,7 @@ export function executeClientProjectionSnapshot(
     // Processes and child executions are independently visible summaries. Their active rows are
     // pinned even after their source Message leaves the normal 200-message suffix. The source
     // ToolCall bundle is added below so these roots never point at a clipped owner.
-    let processRows = queryClientProcesses(database, conversationId)
-      .map((row) => projectProcessRecord(database, String(row.id), content));
-    let processIds = processRows.map((row) => String(row.id));
+    let processIds = queryClientProcesses(database, conversationId).map((row) => String(row.id));
     let processOriginLinks = queryAllByIds(database, 'process_origin_link', 'process_id', processIds);
 
     let childExecutions = queryClientChildExecutions(database, conversationId);
@@ -1014,9 +1131,11 @@ export function executeClientProjectionSnapshot(
       ...queryAllByIds(database, 'process_origin_link', 'tool_call_id', toolCallIds)
     ]);
     processIds = [...new Set(processOriginLinks.map((row) => String(row.process_id)))];
-    processRows = queryAllByIds(database, 'process', 'id', processIds)
-      .map((row) => projectProcessRecord(database, String(row.id), content))
-      .sort((left, right) => String(right.started_at).localeCompare(String(left.started_at)) || String(right.id).localeCompare(String(left.id)));
+    const processRows = projectProcessRecords(
+      database,
+      queryAllByIds(database, 'process', 'id', processIds),
+      content
+    ).sort((left, right) => String(right.started_at).localeCompare(String(left.started_at)) || String(right.id).localeCompare(String(left.id)));
     const processReceipts = queryAllByIds(database, 'process_receipt', 'process_id', processIds);
 
     childParentLinks = mergeRowsById([
@@ -1049,8 +1168,10 @@ export function executeClientProjectionSnapshot(
       'message_id',
       messageRows.map((row) => String(row.id))
     );
+    const visibleMessageIdList = messageRows.map((row) => String(row.id));
+    const visibleMessageIdSet = new Set(visibleMessageIdList);
     const modelRequests = mergeRowsById([
-      ...queryConversationModelRequests(database, conversationId, messageRows.map((row) => String(row.id))),
+      ...queryConversationModelRequests(database, conversationId, visibleMessageIdList, syncedCaches),
       ...queryAllByIds(
         database,
         'model_request',
@@ -1067,7 +1188,7 @@ export function executeClientProjectionSnapshot(
       'model_request_message_link',
       'model_request_id',
       modelRequests.map((row) => String(row.id))
-    ).filter((row) => messageRows.some((message) => message.id === row.message_id));
+    ).filter((row) => visibleMessageIdSet.has(String(row.message_id)));
 
     // A retained source bundle owns its Turn even when that Turn is older than the normal Turn
     // summary. This is the reverse closure missing from the old per-type query.
@@ -1123,8 +1244,9 @@ export function executeClientProjectionSnapshot(
       ...queryAllByIds(database, 'interaction_request', 'id', interactionRequestIds)
     ]);
     const interactionOwnerLinks = queryAllByIds(database, 'interaction_owner_link', 'request_id', interactionRequestIds);
+    const toolCallIdSet = new Set(toolCallIds);
     const allInteractionToolCallLinks = queryAllByIds(database, 'interaction_tool_call_link', 'request_id', interactionRequestIds)
-      .filter((row) => toolCallIds.includes(String(row.tool_call_id)));
+      .filter((row) => toolCallIdSet.has(String(row.tool_call_id)));
     const interactionResponses = queryAllByIds(database, 'interaction_response', 'request_id', interactionRequestIds);
 
     const projectedAgentConversationLinks = [
@@ -1145,35 +1267,57 @@ export function executeClientProjectionSnapshot(
       const activity = projectChildExecutionActivityRecord(database, String(child.id), content);
       return activity ? [activity] : [];
     });
-    const childAnswerBridges = queryAllByIds(database, 'answer_bridge', 'child_execution_id', childIds)
-      .map((bridge) => projectAnswerBridgeRecord(database, String(bridge.id)));
+    const childAnswerBridgeRows = queryAllByIds(database, 'answer_bridge', 'child_execution_id', childIds);
+    const childAnswerBridges = projectAnswerBridgeRecords(
+      database,
+      childAnswerBridgeRows.map((bridge) => String(bridge.id))
+    );
     // Collaboration cards sit at the Turns this snapshot loads, so the selection follows those
     // Turns instead of a fixed count of the newest messages.
     const timelineWindow = readTimelineWindow(database, conversationId, CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE);
-    const timelineRecords = buildTimelineExchangeRecords(database, conversationId, timelineWindow, content,
-      queryClientRuntimeDeliveries(database, conversationId).map(row => String(row.id)));
-    const collaborationMessages = mergeRowsById([
-      ...queryCollaborationMessagesForTurns(database, conversationId, turnIds)
-        .map((row) => projectCollaborationMessageRecord(database, String(row.id), content)),
-      ...(timelineRecords.CollaborationMessage ?? [])
+    const clientRuntimeDeliveries = queryClientRuntimeDeliveries(database, conversationId);
+    const timelineCore = resolveTimelineExchangeCore(
+      database,
+      conversationId,
+      timelineWindow,
+      clientRuntimeDeliveries.map((row) => String(row.id))
+    );
+    const turnCollaborationRows = queryCollaborationMessagesForTurns(database, conversationId, turnIds);
+    const turnCollaborationIds = new Set(turnCollaborationRows.map((row) => String(row.id)));
+    const extraTimelineMessageIds = timelineCore.messageIds.filter((id) => !turnCollaborationIds.has(id));
+    const allRawCollaborationRows = mergeRowsById([
+      ...turnCollaborationRows,
+      ...(extraTimelineMessageIds.length > 0
+        ? queryAllByIds(database, 'collaboration_message', 'id', extraTimelineMessageIds)
+        : [])
     ]);
+    const collaborationMessages = projectCollaborationMessageRows(database, allRawCollaborationRows, content);
     const collaborationIds = collaborationMessages.map(row => String(row.id));
     const collaborationMessageSourceLinks = queryAllByIds(database, 'collaboration_message_source_link', 'message_id', collaborationIds);
     const collaborationMessageTargetLinks = queryAllByIds(database, 'collaboration_message_target_link', 'message_id', collaborationIds);
+    const targetInboxPairs = new Set(
+      collaborationMessageTargetLinks.map((link) => `${String(link.inbox_item_id)}\0${String(link.conversation_id)}`)
+    );
     // Each card carries its own delivery: an incoming one is placed by it (it may be older than the
     // newest deliveries) and an outgoing one shows whether the peer received it.
     const deliveries = mergeRowsById([
-      ...(timelineRecords.RuntimeDelivery ?? []),
-      ...queryClientRuntimeDeliveries(database, conversationId),
+      ...timelineCore.deliveries,
+      ...clientRuntimeDeliveries,
       ...queryAllByIds(database, 'runtime_delivery', 'inbox_item_id', collaborationMessageTargetLinks
         .map((link) => String(link.inbox_item_id)))
-        .filter((delivery) => collaborationMessageTargetLinks.some((link) =>
-          link.inbox_item_id === delivery.inbox_item_id && link.conversation_id === delivery.target_conversation_id))
+        .filter((delivery) => targetInboxPairs.has(`${String(delivery.inbox_item_id)}\0${String(delivery.target_conversation_id)}`))
     ]);
     const deliveryIds = deliveries.map((row) => String(row.id));
     const deliveryInputLinks = queryAllByIds(database, 'runtime_delivery_input_link', 'delivery_id', deliveryIds);
+    const deliveryInputLinksByDelivery = new Map<string, DomainRow[]>();
+    for (const link of deliveryInputLinks) {
+      const deliveryId = String(link.delivery_id);
+      const list = deliveryInputLinksByDelivery.get(deliveryId);
+      if (list) list.push(link);
+      else deliveryInputLinksByDelivery.set(deliveryId, [link]);
+    }
     const projectedDeliveries = deliveries.map((delivery) => {
-      const matching = deliveryInputLinks.filter((link) => link.delivery_id === delivery.id);
+      const matching = deliveryInputLinksByDelivery.get(String(delivery.id)) ?? [];
       if (matching.length > 1) throw new Error(`RuntimeDelivery ${String(delivery.id)} has multiple input links.`);
       return {
         ...delivery,
@@ -1193,11 +1337,11 @@ export function executeClientProjectionSnapshot(
       ...inboxItems.flatMap((row) => row.source_kind === 'answer_submission' ? [String(row.source_id)] : [])
     ]);
     const projectedBridgeIds = new Set(childAnswerBridges.map((row) => String(row.id)));
+    const extraAnswerBridgeIds = [...new Set(answerSubmissions.map((row) => String(row.answer_bridge_id)))]
+      .filter((id) => !projectedBridgeIds.has(id));
     const answerBridges = [
       ...childAnswerBridges,
-      ...[...new Set(answerSubmissions.map((row) => String(row.answer_bridge_id)))]
-        .filter((id) => !projectedBridgeIds.has(id))
-        .map((id) => projectAnswerBridgeRecord(database, id))
+      ...projectAnswerBridgeRecords(database, extraAnswerBridgeIds)
     ];
     const projectedChildIds = new Set(childExecutions.map((row) => String(row.id)));
     const answeringChildren = queryAllByIds(database, 'child_execution', 'id', answerBridges
@@ -1294,9 +1438,9 @@ export function executeClientProjectionSnapshot(
         runtimeInboxItems: inboxItems,
         runtimeDeliveries: projectedDeliveries,
         runtimeDeliveryIntentLinks,
-        runtimeDeliveryTimelineLinks: timelineRecords.RuntimeDeliveryTimelineLink ?? [],
+        runtimeDeliveryTimelineLinks: timelineCore.runtimeDeliveryTimelineLinks,
         collaborationSendTimelineLinks: timelineWindow.sends,
-        runtimeDeliveryAnswerPresentations: timelineRecords.RuntimeDeliveryAnswerPresentation ?? [],
+        runtimeDeliveryAnswerPresentations: timelineCore.runtimeDeliveryAnswerPresentations,
         collaborationMessages,
         collaborationMessageSourceLinks,
         collaborationMessageTargetLinks,
@@ -1306,10 +1450,10 @@ export function executeClientProjectionSnapshot(
         collaborationPeerConversations
       }
     };
-    database.exec('COMMIT');
+    if (ownTransaction) database.exec('COMMIT');
     return { snapshotCommitSeq: commitSeq.toString(), snapshot };
   } catch (error) {
-    database.exec('ROLLBACK');
+    if (ownTransaction) database.exec('ROLLBACK');
     throw error;
   }
 }
@@ -1820,6 +1964,214 @@ export class ConversationHistoryMessageCounts {
   }
 }
 
+export class ClientProjectionReadCaches {
+  private externalVersion: bigint | undefined;
+  private queuedTurnIntentsLoaded = false;
+  private readonly queuedTurnIntentsByConversation = new Map<string, Set<string>>();
+  private readonly currentTaskLists = new Map<string, Record<string, unknown> | null>();
+  private readonly unlinkedTerminalModelRequests = new Map<string, readonly string[]>();
+
+  public constructor(private readonly writer: Database.Database) {}
+
+  public dataVersion(): bigint {
+    return BigInt(this.writer.pragma('data_version', { simple: true }) as number | bigint);
+  }
+
+  public synchronizeSnapshot(before: bigint, after: bigint): boolean {
+    if (before !== after || this.externalVersion !== after) this.clear();
+    this.externalVersion = before === after ? after : undefined;
+    return before === after;
+  }
+
+  public clear(): void {
+    this.queuedTurnIntentsLoaded = false;
+    this.queuedTurnIntentsByConversation.clear();
+    this.currentTaskLists.clear();
+    this.unlinkedTerminalModelRequests.clear();
+  }
+
+  public beforeMutation(mutation: RepositoryMutation): void {
+    if (mutation.domain === 'TurnIntent' || mutation.domain === 'Conversation') {
+      this.queuedTurnIntentsLoaded = false;
+      this.queuedTurnIntentsByConversation.clear();
+    }
+    if (mutation.domain === 'Conversation' && mutation.kind === 'delete') {
+      this.currentTaskLists.delete(mutation.id);
+      this.unlinkedTerminalModelRequests.delete(mutation.id);
+    } else if (mutation.domain === 'Conversation' && mutation.kind === 'deleteWhere') {
+      this.currentTaskLists.clear();
+      this.unlinkedTerminalModelRequests.clear();
+    } else if (mutation.domain === 'ModelRequestMessageLink') {
+      this.unlinkedTerminalModelRequests.clear();
+    } else if (mutation.domain === 'ModelRequest') {
+      if (
+        mutation.kind === 'delete'
+        || (mutation.kind === 'insert' && mutation.row.status === 'terminal')
+        || (mutation.kind === 'update' && 'status' in mutation.patch)
+      ) {
+        this.unlinkedTerminalModelRequests.clear();
+      }
+    } else if (
+      mutation.domain === 'Turn'
+      && (mutation.kind === 'delete'
+        || (mutation.kind === 'update' && ('conversation_id' in mutation.patch || 'created_at' in mutation.patch)))
+    ) {
+      this.unlinkedTerminalModelRequests.clear();
+    }
+  }
+
+  public invalidateCommitChanges(changes: readonly { domain: string; id: string; kind: string }[]): void {
+    if (this.currentTaskLists.size === 0) return;
+    for (const change of changes) {
+      if (change.domain === 'ConversationTaskList' || (change.domain === 'Conversation' && change.kind === 'remove')) {
+        this.currentTaskLists.delete(change.id);
+      }
+    }
+  }
+
+  public hasQueuedTurnIntent(database: Database.Database, conversationId: string): boolean {
+    this.ensureQueuedTurnIntentsLoaded(database);
+    const ids = this.queuedTurnIntentsByConversation.get(conversationId);
+    return ids !== undefined && ids.size > 0;
+  }
+
+  public queuedTurnIntentIds(database: Database.Database, conversationId: string): readonly string[] {
+    this.ensureQueuedTurnIntentsLoaded(database);
+    const ids = this.queuedTurnIntentsByConversation.get(conversationId);
+    return ids && ids.size > 0 ? [...ids] : [];
+  }
+
+  public readCurrentTaskList(
+    database: Database.Database,
+    conversationId: string,
+    content: ClientProjectionContentAccess
+  ): Record<string, unknown> | null {
+    if (this.currentTaskLists.has(conversationId)) {
+      const cached = this.currentTaskLists.get(conversationId) ?? null;
+      this.currentTaskLists.delete(conversationId);
+      this.currentTaskLists.set(conversationId, cached);
+      return cached;
+    }
+    const fresh = projectCurrentTaskList(database, conversationId, content);
+    this.currentTaskLists.set(conversationId, fresh);
+    if (this.currentTaskLists.size > 512) {
+      const oldest = this.currentTaskLists.keys().next().value;
+      if (oldest !== undefined) this.currentTaskLists.delete(oldest);
+    }
+    return fresh;
+  }
+
+  public readUnlinkedTerminalModelRequestIds(
+    database: Database.Database,
+    conversationId: string
+  ): readonly string[] {
+    const cached = this.unlinkedTerminalModelRequests.get(conversationId);
+    if (cached !== undefined) {
+      this.unlinkedTerminalModelRequests.delete(conversationId);
+      this.unlinkedTerminalModelRequests.set(conversationId, cached);
+      return cached;
+    }
+    const rows = prepareCached(database, `
+      SELECT request.id
+        FROM model_request AS request
+        JOIN turn AS owner_turn ON owner_turn.id = request.turn_id
+       WHERE owner_turn.conversation_id = @conversationId
+         AND request.status = 'terminal'
+         AND NOT EXISTS (
+           SELECT 1
+             FROM model_request_message_link AS any_link
+            WHERE any_link.model_request_id = request.id
+         )
+       ORDER BY owner_turn.created_at DESC, request.request_seq DESC, request.id DESC
+       LIMIT ${CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE}
+    `).all({ conversationId }) as Array<{ id: string }>;
+    const ids = rows.map((row) => String(row.id));
+    this.unlinkedTerminalModelRequests.set(conversationId, ids);
+    if (this.unlinkedTerminalModelRequests.size > 512) {
+      const oldest = this.unlinkedTerminalModelRequests.keys().next().value;
+      if (oldest !== undefined) this.unlinkedTerminalModelRequests.delete(oldest);
+    }
+    return ids;
+  }
+
+  private ensureQueuedTurnIntentsLoaded(database: Database.Database): void {
+    if (this.queuedTurnIntentsLoaded) return;
+    this.queuedTurnIntentsByConversation.clear();
+    const rows = prepareCached(database, `
+      SELECT id, conversation_id
+        FROM turn_intent
+       WHERE state = 'queued'
+         AND turn_id IS NULL
+    `).all() as Array<{ id: string; conversation_id: string }>;
+    for (const row of rows) {
+      const conversationId = String(row.conversation_id);
+      const id = String(row.id);
+      let ids = this.queuedTurnIntentsByConversation.get(conversationId);
+      if (!ids) {
+        ids = new Set<string>();
+        this.queuedTurnIntentsByConversation.set(conversationId, ids);
+      }
+      ids.add(id);
+    }
+    this.queuedTurnIntentsLoaded = true;
+  }
+}
+
+function queryQueuedTurnIntentsForSnapshot(
+  database: Database.Database,
+  conversationId: string,
+  limit: bigint,
+  caches?: ClientProjectionReadCaches
+): Array<Record<string, unknown>> {
+  if (caches) {
+    const queuedIds = caches.queuedTurnIntentIds(database, conversationId);
+    if (queuedIds.length === 0) return [];
+    return queryPlainRows(database, `
+      SELECT intent.*,
+             (
+               SELECT CAST(revision.revision_seq AS TEXT)
+                 FROM turn_intent_revision AS revision
+                WHERE revision.intent_id = intent.id
+                ORDER BY revision.revision_seq DESC
+                LIMIT 1
+             ) AS current_revision_seq
+        FROM turn_intent AS intent
+       WHERE intent.id IN (SELECT value FROM json_each(@ids))
+         AND intent.conversation_id = @conversationId
+         AND intent.state = 'queued'
+         AND intent.turn_id IS NULL
+         AND NOT EXISTS (
+           SELECT 1
+             FROM child_execution_intent_link AS child_link
+            WHERE child_link.turn_intent_id = intent.id
+         )
+       ORDER BY intent.created_at ASC, intent.id ASC
+       LIMIT @limit
+    `, { ids: JSON.stringify(queuedIds), conversationId, limit });
+  }
+  return queryPlainRows(database, `
+    SELECT intent.*,
+           (
+             SELECT CAST(revision.revision_seq AS TEXT)
+               FROM turn_intent_revision AS revision
+              WHERE revision.intent_id = intent.id
+              ORDER BY revision.revision_seq DESC
+              LIMIT 1
+           ) AS current_revision_seq
+      FROM turn_intent AS intent
+     WHERE intent.conversation_id = @conversationId
+       AND intent.state = 'queued'
+       AND intent.turn_id IS NULL
+       AND NOT EXISTS (
+         SELECT 1
+           FROM child_execution_intent_link AS child_link
+          WHERE child_link.turn_intent_id = intent.id
+       )
+     ORDER BY intent.created_at ASC, intent.id ASC
+     LIMIT @limit
+  `, { conversationId, limit });
+}
+
 function readUncachedConversationMessageSummary(
   database: Database.Database,
   conversationId: string
@@ -1838,7 +2190,8 @@ function readUncachedConversationMessageSummary(
 export function executeConversationHistoryProjection(
   database: Database.Database,
   input: ConversationHistoryProjectionInput,
-  messageCountCache?: ConversationHistoryMessageCounts
+  messageCountCache?: ConversationHistoryMessageCounts,
+  beforeDataVersionInput?: bigint
 ): ConversationHistoryProjectionResult {
   if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > CLIENT_PAGE_MAX_ROWS) {
     throw new RangeError(`Conversation history page limit must be from 1 to ${CLIENT_PAGE_MAX_ROWS}.`);
@@ -1857,9 +2210,10 @@ export function executeConversationHistoryProjection(
     throw new TypeError('Project conversation history requires projectFolderUri.');
   }
   const scope = conversationHistoryScopeSql(input, 'conversation');
-  database.exec('BEGIN');
+  const ownTransaction = !database.inTransaction;
+  if (ownTransaction) database.exec('BEGIN');
   try {
-    const before = messageCountCache?.dataVersion();
+    const before = beforeDataVersionInput ?? messageCountCache?.dataVersion();
     const totalQuery = conversationHistoryTotalQuery(input);
     const totalRow = prepareCached(database, totalQuery.sql).get(totalQuery.params) as { total: bigint };
     // The total query establishes the reader snapshot. Local writes invalidate at their mutation
@@ -1870,7 +2224,7 @@ export function executeConversationHistoryProjection(
     const { seedRows, hasMore } = page;
     const seedIds = seedRows.map((row) => String(row.id));
     if (seedIds.length === 0) {
-      database.exec('COMMIT');
+      if (ownTransaction) database.exec('COMMIT');
       return {
         pageIndex: page.pageIndex,
         seedRows: [], conversations: [], origins: [], turns: [], leases: [], agentLinks: [],
@@ -1983,7 +2337,7 @@ export function executeConversationHistoryProjection(
       ]).filter((row) => conversationIds.includes(String(row.conversation_id)))
     ]).sort((left, right) => String(left.id).localeCompare(String(right.id)));
     const leases = queryAllByIds(database, 'execution_lease', 'turn_id', turns.map((row) => String(row.id)));
-    database.exec('COMMIT');
+    if (ownTransaction) database.exec('COMMIT');
     return {
       pageIndex: page.pageIndex,
       seedRows,
@@ -2008,7 +2362,7 @@ export function executeConversationHistoryProjection(
       hasMore
     };
   } catch (error) {
-    database.exec('ROLLBACK');
+    if (ownTransaction) database.exec('ROLLBACK');
     throw error;
   }
 }
@@ -2130,7 +2484,8 @@ export function executeClientKeysetPage(
     throw new TypeError('Client keyset cursor requires both afterSortKey and afterId.');
   }
   const afterId = input.afterId === undefined ? undefined : requireRuntimeId(input.afterId);
-  database.exec('BEGIN');
+  const ownTransaction = !database.inTransaction;
+  if (ownTransaction) database.exec('BEGIN');
   try {
     let candidates: Array<Record<string, unknown>>;
     let sortKey: (row: Record<string, unknown>) => string;
@@ -2189,23 +2544,33 @@ export function executeClientKeysetPage(
 
     let hasMore = candidates.length > input.limit;
     const boundedCandidates = candidates.slice(0, input.limit);
-    const rows: Array<Record<string, unknown>> = [];
-    for (const rawCandidate of boundedCandidates) {
-      const candidate = input.query === 'message' ? projectLogicalMessageMetadata(database, rawCandidate, content) : rawCandidate;
-      const tentative = [...rows, candidate];
-      const last = tentative[tentative.length - 1];
-      const responseProbe = {
-        rows: tentative,
+    const projectedCandidates = input.query === 'message'
+      ? boundedCandidates.map((rawCandidate) => projectLogicalMessageMetadata(database, rawCandidate, content))
+      : boundedCandidates;
+    const fitsPrefix = (count: number): boolean => {
+      if (count <= 0) return true;
+      const slice = projectedCandidates.slice(0, count);
+      const last = slice[slice.length - 1];
+      return wireJsonBytes({
+        rows: slice,
         nextSortKey: sortKey(last),
         nextId: String(last.id),
         hasMore: true
-      };
-      if (wireJsonBytes(responseProbe) > CLIENT_PAGE_MAX_BYTES) {
-        hasMore = true;
-        break;
+      }) <= CLIENT_PAGE_MAX_BYTES;
+    };
+    let selectedCount = projectedCandidates.length;
+    if (selectedCount > 0 && !fitsPrefix(selectedCount)) {
+      hasMore = true;
+      let low = 0;
+      let high = selectedCount - 1;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (fitsPrefix(mid)) low = mid;
+        else high = mid - 1;
       }
-      rows.push(candidate);
+      selectedCount = low;
     }
+    const rows = projectedCandidates.slice(0, selectedCount);
     if (rows.length === 0 && boundedCandidates.length > 0) {
       throw new Error('A single client keyset summary exceeds maxPageBytes.');
     }
@@ -2218,10 +2583,10 @@ export function executeClientKeysetPage(
     };
     result.responseBytes = wireJsonBytes(result);
     if (result.responseBytes > CLIENT_PAGE_MAX_BYTES) throw new Error('Client keyset response exceeds maxPageBytes.');
-    database.exec('COMMIT');
+    if (ownTransaction) database.exec('COMMIT');
     return result;
   } catch (error) {
-    database.exec('ROLLBACK');
+    if (ownTransaction) database.exec('ROLLBACK');
     throw error;
   }
 }
@@ -2250,7 +2615,8 @@ export function executeClientVisibleMessageHistoryPage(
   const cursorId = requireRuntimeId(backwards ? input.beforeId : input.afterId);
   const operator = backwards ? '<' : '>';
   const order = backwards ? 'DESC' : 'ASC';
-  database.exec('BEGIN');
+  const ownTransaction = !database.inTransaction;
+  if (ownTransaction) database.exec('BEGIN');
   try {
     // Select the bounded candidate range first. Visible floors are counted in this same snapshot.
     const candidates = queryPlainRows(database, `
@@ -2290,7 +2656,7 @@ export function executeClientVisibleMessageHistoryPage(
         records: {}, hasMoreBefore: false, hasMoreAfter: false, responseBytes: 0
       };
       settleClientWireResponseBytes(empty);
-      database.exec('COMMIT');
+      if (ownTransaction) database.exec('COMMIT');
       return empty;
     }
     const laterThanBackwardPage = backwards && Boolean(prepareCached(database, `
@@ -2346,9 +2712,71 @@ export function executeClientVisibleMessageHistoryPage(
       }
     }
     if (!selected) throw new Error('A single visible Message history summary exceeds maxPageBytes.');
-    database.exec('COMMIT');
+    if (ownTransaction) database.exec('COMMIT');
     return selected;
-  } catch (error) { database.exec('ROLLBACK'); throw error; }
+  } catch (error) { if (ownTransaction) database.exec('ROLLBACK'); throw error; }
+}
+
+interface TimelineExchangeCore {
+  runtimeDeliveryTimelineLinks: DomainRow[];
+  runtimeDeliveryAnswerPresentations: DomainRow[];
+  deliveries: DomainRow[];
+  inboxes: DomainRow[];
+  messageIds: string[];
+}
+
+function resolveTimelineExchangeCore(
+  database: Database.Database,
+  conversationId: string,
+  window: Pick<TimelineWindow, 'receives' | 'sends'>,
+  extraDeliveryIds: readonly string[] = []
+): TimelineExchangeCore {
+  const canonicalReceives = canonicalDeliveryTimelineLinks(
+    database,
+    conversationId,
+    window.receives.map((row) => String(row.inbox_item_id))
+  );
+  const deliveryIds = [...new Set([...canonicalReceives.map((row) => String(row.delivery_id)), ...extraDeliveryIds])];
+  let deliveries = queryAllByIds(database, 'runtime_delivery', 'id', deliveryIds);
+  const seenCanonicalInboxes = new Set(canonicalReceives.map((row) => String(row.inbox_item_id)));
+  const extraCanonicalInboxes = deliveries
+    .filter((row) => row.target_conversation_id === conversationId && !seenCanonicalInboxes.has(String(row.inbox_item_id)))
+    .map((row) => String(row.inbox_item_id));
+  const extraCanonical = extraCanonicalInboxes.length > 0
+    ? canonicalDeliveryTimelineLinks(database, conversationId, extraCanonicalInboxes)
+    : [];
+  const runtimeDeliveryTimelineLinks = mergeRowsById([...canonicalReceives, ...extraCanonical]);
+  if (extraCanonical.length > 0) {
+    deliveries = mergeRowsById([
+      ...deliveries,
+      ...queryAllByIds(database, 'runtime_delivery', 'id', extraCanonical.map((row) => String(row.delivery_id)))
+    ]);
+  }
+  const presentations = canonicalAnswerPresentations(
+    database,
+    conversationId,
+    deliveries
+      .filter((row) => row.target_conversation_id === conversationId)
+      .map((row) => String(row.inbox_item_id))
+  );
+  if (presentations.length > 0) {
+    deliveries = mergeRowsById([
+      ...deliveries,
+      ...queryAllByIds(database, 'runtime_delivery', 'id', presentations.map((row) => String(row.delivery_id)))
+    ]);
+  }
+  const inboxes = queryAllByIds(database, 'runtime_inbox_item', 'id', deliveries.map((row) => String(row.inbox_item_id)));
+  const messageIds = [...new Set([
+    ...window.sends.map((row) => String(row.message_id)),
+    ...inboxes.filter((row) => row.source_kind === 'collaboration_message').map((row) => String(row.source_id))
+  ])];
+  return {
+    runtimeDeliveryTimelineLinks,
+    runtimeDeliveryAnswerPresentations: presentations,
+    deliveries,
+    inboxes,
+    messageIds
+  };
 }
 
 /** Materialize every dependency for a bounded, independently keyed set of accepted exchanges. */
@@ -2363,24 +2791,13 @@ function buildTimelineExchangeRecords(
   const include = (domain: string, rows: readonly DomainRow[]): void => {
     if (rows.length) records[domain] = mergeRowsById(rows).map(row => boundClientRecordSummary(row, domain));
   };
-  const canonicalReceives = canonicalDeliveryTimelineLinks(database, conversationId, window.receives.map(row => String(row.inbox_item_id)));
-  include('RuntimeDeliveryTimelineLink', canonicalReceives);
+  const core = resolveTimelineExchangeCore(database, conversationId, window, extraDeliveryIds);
+  include('RuntimeDeliveryTimelineLink', core.runtimeDeliveryTimelineLinks);
   include('CollaborationSendTimelineLink', window.sends);
-  const deliveryIds = [...new Set([...canonicalReceives.map(row => String(row.delivery_id)), ...extraDeliveryIds])];
-  let deliveries = queryAllByIds(database, 'runtime_delivery', 'id', deliveryIds);
-  const extraCanonical = canonicalDeliveryTimelineLinks(database, conversationId, deliveries
-    .filter(row => row.target_conversation_id === conversationId).map(row => String(row.inbox_item_id)));
-  include('RuntimeDeliveryTimelineLink', [...canonicalReceives, ...extraCanonical]);
-  deliveries = mergeRowsById([...deliveries, ...queryAllByIds(database, 'runtime_delivery', 'id', extraCanonical.map(row => String(row.delivery_id)))]);
-  const presentations = canonicalAnswerPresentations(database, conversationId, deliveries
-    .filter(row => row.target_conversation_id === conversationId).map(row => String(row.inbox_item_id)));
-  include('RuntimeDeliveryAnswerPresentation', presentations);
-  deliveries = mergeRowsById([...deliveries, ...queryAllByIds(database, 'runtime_delivery', 'id', presentations.map(row => String(row.delivery_id)))]);
-  const inboxes = queryAllByIds(database, 'runtime_inbox_item', 'id', deliveries.map(row => String(row.inbox_item_id)));
-  const messageIds = [...new Set([
-    ...window.sends.map(row => String(row.message_id)),
-    ...inboxes.filter(row => row.source_kind === 'collaboration_message').map(row => String(row.source_id))
-  ])];
+  include('RuntimeDeliveryAnswerPresentation', core.runtimeDeliveryAnswerPresentations);
+  let deliveries = core.deliveries;
+  const inboxes = core.inboxes;
+  const messageIds = core.messageIds;
   const sources = queryAllByIds(database, 'collaboration_message_source_link', 'message_id', messageIds);
   const targets = queryAllByIds(database, 'collaboration_message_target_link', 'message_id', messageIds);
   const latest = prepareCached(database, `SELECT * FROM runtime_delivery
@@ -2391,20 +2808,32 @@ function buildTimelineExchangeRecords(
   })]);
   const allInboxes = mergeRowsById([...inboxes,
     ...queryAllByIds(database, 'runtime_inbox_item', 'id', deliveries.map(row => String(row.inbox_item_id)))]);
+  const deliveryInputLinks = queryAllByIds(
+    database,
+    'runtime_delivery_input_link',
+    'delivery_id',
+    deliveries.map((row) => String(row.id))
+  );
+  const inputLinksByDelivery = new Map<string, DomainRow[]>();
+  for (const link of deliveryInputLinks) {
+    const deliveryId = String(link.delivery_id);
+    const list = inputLinksByDelivery.get(deliveryId);
+    if (list) list.push(link);
+    else inputLinksByDelivery.set(deliveryId, [link]);
+  }
   include('RuntimeDelivery', deliveries.map(delivery => {
-    const links = queryPlainRows(database, 'SELECT handled_at FROM runtime_delivery_input_link WHERE delivery_id = @id LIMIT 2', { id: String(delivery.id) });
+    const links = inputLinksByDelivery.get(String(delivery.id)) ?? [];
     if (links.length > 1) throw new Error('Timeline delivery has multiple input links.');
     return { ...delivery, parent_handling_state: deriveCommittedParentHandling(delivery,
       links[0] ? { handled_at: links[0].handled_at as string | null } : null) };
   }));
   include('RuntimeInboxItem', allInboxes);
-  include('CollaborationMessage', messageIds.map(id => projectCollaborationMessageRecord(database, id, content)));
+  include('CollaborationMessage', projectCollaborationMessageRecords(database, messageIds, content));
   include('CollaborationMessageSourceLink', sources);
   include('CollaborationMessageTargetLink', targets);
   const answerIds = allInboxes.filter(row => row.source_kind === 'answer_submission').map(row => String(row.source_id));
   const answers = projectAnswerSubmissionRecords(database, answerIds);
-  const bridges = queryAllByIds(database, 'answer_bridge', 'id', answers.map(row => String(row.answer_bridge_id)))
-    .map(row => projectAnswerBridgeRecord(database, String(row.id)));
+  const bridges = projectAnswerBridgeRecords(database, answers.map(row => String(row.answer_bridge_id)));
   const children = queryAllByIds(database, 'child_execution', 'id', bridges.map(row => String(row.child_execution_id)));
   include('AnswerSubmission', answers);
   include('AnswerBridge', bridges);
@@ -2416,7 +2845,7 @@ function buildTimelineExchangeRecords(
   include('CollaborationPeerConversation', projectCollaborationPeerConversations(database, conversationId,
     [...sources.map(row => String(row.conversation_id)), ...targets.map(row => String(row.conversation_id)),
       ...children.map(row => String(row.child_conversation_id)),
-      ...presentations.flatMap(row => typeof row.child_conversation_id === 'string' ? [row.child_conversation_id] : [])], content));
+      ...core.runtimeDeliveryAnswerPresentations.flatMap(row => typeof row.child_conversation_id === 'string' ? [row.child_conversation_id] : [])], content));
   return records;
 }
 
@@ -2437,7 +2866,8 @@ export function executeClientCollaborationHistoryPage(
   if (cursor.kind === 'message') {
     return executeCollaborationMessageInventoryPage(database, { conversationId, limit: input.limit, direction, cursor }, content);
   }
-  database.exec('BEGIN');
+  const ownTransaction = !database.inTransaction;
+  if (ownTransaction) database.exec('BEGIN');
   try {
     let page: ClientCollaborationHistoryPageResult;
     if (cursor.kind === 'exchange') {
@@ -2521,9 +2951,9 @@ export function executeClientCollaborationHistoryPage(
         count = Math.max(1, Math.floor(count / 2));
       }
     }
-    database.exec('COMMIT');
+    if (ownTransaction) database.exec('COMMIT');
     return page;
-  } catch (error) { database.exec('ROLLBACK'); throw error; }
+  } catch (error) { if (ownTransaction) database.exec('ROLLBACK'); throw error; }
 }
 
 /** Source transitions are reversible; no transcript time or Message floor is invented. */
@@ -2558,7 +2988,8 @@ function executeCollaborationMessageInventoryPage(
   const before = input.direction === 'before';
   const boundaryMessageSeq = before ? input.cursor.beforeMessageSeq : input.cursor.afterMessageSeq;
   const boundaryId = before ? input.cursor.beforeId : input.cursor.afterId;
-  database.exec('BEGIN');
+  const ownTransaction = !database.inTransaction;
+  if (ownTransaction) database.exec('BEGIN');
   try {
     // The epoch-5 Source/Target links index conversation_id with created_at, not message_seq.
     // Sorting all links for every page is unbounded. Inspect one fixed global-sequence window
@@ -2623,7 +3054,7 @@ function executeCollaborationMessageInventoryPage(
         records: {}, ...pageEdges(lastInspected, furtherGlobalExists), scanProgress: furtherGlobalExists, scannedRows: scanned.length
       });
       settleClientWireResponseBytes(empty);
-      database.exec('COMMIT');
+      if (ownTransaction) database.exec('COMMIT');
       return empty;
     }
     // Each envelope's CAS preview and each peer's title are read once for this page; trimming the
@@ -2731,10 +3162,10 @@ function executeCollaborationMessageInventoryPage(
     if (!page) {
       throw new Error('A single collaboration history summary exceeds maxPageBytes.');
     }
-    database.exec('COMMIT');
+    if (ownTransaction) database.exec('COMMIT');
     return page;
   } catch (error) {
-    database.exec('ROLLBACK');
+    if (ownTransaction) database.exec('ROLLBACK');
     throw error;
   }
 }
@@ -2822,8 +3253,8 @@ function buildClientVisibleMessageHistoryRecords(
 
   const processOriginLinks = readRows(database, 'process_origin_link', 'tool_call_id', toolCallIds);
   const processIds = [...new Set(processOriginLinks.map((row) => String(row.process_id)))];
-  const processes = readRows(database, 'process', 'id', processIds)
-    .map((row) => facts.has('Process') ? row : projectProcessRecord(database, String(row.id), content));
+  const rawProcesses = readRows(database, 'process', 'id', processIds);
+  const processes = facts.has('Process') ? rawProcesses : projectProcessRecords(database, rawProcesses, content);
   include('ProcessOriginLink', processOriginLinks);
   include('Process', processes);
   include('ProcessReceipt', readRows(database, 'process_receipt', 'process_id', processIds));
@@ -2848,8 +3279,10 @@ function buildClientVisibleMessageHistoryRecords(
     childExecutions.map((row) => String(row.child_conversation_id))
   ));
 
-  const answerBridges = readRows(database, 'answer_bridge', 'child_execution_id', childExecutionIds)
-    .map((row) => facts.has('AnswerBridge') ? row : projectAnswerBridgeRecord(database, String(row.id)));
+  const rawAnswerBridges = readRows(database, 'answer_bridge', 'child_execution_id', childExecutionIds);
+  const answerBridges = facts.has('AnswerBridge')
+    ? rawAnswerBridges
+    : projectAnswerBridgeRecords(database, rawAnswerBridges.map((row) => String(row.id)));
   include('AnswerBridge', answerBridges);
   const answerIds = answerBridges.flatMap(row => row.current_submission_id ? [String(row.current_submission_id)] : []);
   include('AnswerSubmission', cachedRows('AnswerSubmission', 'id', answerIds,
@@ -3413,48 +3846,70 @@ function queryConversationIdChunks(
 function queryConversationModelRequests(
   database: Database.Database,
   conversationId: string,
-  visibleMessageIds: readonly string[]
+  visibleMessageIds: readonly string[],
+  caches?: ClientProjectionReadCaches
 ): Array<Record<string, unknown>> {
-  const parameters: Record<string, string | bigint> = {
-    conversationId
-  };
-  const visiblePlaceholders = [...new Set(visibleMessageIds)].map((messageId, index) => {
-    parameters[`visibleMessage${index}`] = messageId;
-    return `@visibleMessage${index}`;
-  });
-  const visibleLinkUnion = visiblePlaceholders.length > 0
-    ? `UNION
-       SELECT visible_link.model_request_id AS id
-         FROM model_request_message_link AS visible_link
-        WHERE visible_link.message_id IN (${visiblePlaceholders.join(',')})`
-    : '';
-  return queryIdListRows(database, `
-    WITH independent_request_tail AS (
-      SELECT request.id
-        FROM model_request AS request
-        JOIN turn AS owner_turn ON owner_turn.id = request.turn_id
-       WHERE owner_turn.conversation_id = @conversationId
-         AND (
-           request.status <> 'terminal'
-           OR NOT EXISTS (
+  const nonterminalRows = prepareCached(database, `
+    SELECT request.id
+      FROM model_request AS request INDEXED BY ix_model_request_02
+      CROSS JOIN turn AS owner_turn ON owner_turn.id = request.turn_id
+     WHERE (request.status < 'terminal' OR request.status > 'terminal')
+       AND owner_turn.conversation_id = @conversationId
+     ORDER BY owner_turn.created_at DESC, request.request_seq DESC, request.id DESC
+     LIMIT ${CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE}
+  `).all({ conversationId }) as Array<{ id: string }>;
+  const nonterminalIds = nonterminalRows.map((row) => String(row.id));
+  const unlinkedTerminalIds = caches
+    ? caches.readUnlinkedTerminalModelRequestIds(database, conversationId)
+    : (prepareCached(database, `
+        SELECT request.id
+          FROM model_request AS request
+          JOIN turn AS owner_turn ON owner_turn.id = request.turn_id
+         WHERE owner_turn.conversation_id = @conversationId
+           AND request.status = 'terminal'
+           AND NOT EXISTS (
              SELECT 1
                FROM model_request_message_link AS any_link
               WHERE any_link.model_request_id = request.id
            )
-         )
+         ORDER BY owner_turn.created_at DESC, request.request_seq DESC, request.id DESC
+         LIMIT ${CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE}
+      `).all({ conversationId }) as Array<{ id: string }>).map((row) => String(row.id));
+
+  let independentIds = [...new Set([...nonterminalIds, ...unlinkedTerminalIds])];
+  if (independentIds.length > CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE) {
+    independentIds = (prepareCached(database, `
+      SELECT request.id
+        FROM model_request AS request
+        JOIN turn AS owner_turn ON owner_turn.id = request.turn_id
+       WHERE request.id IN (SELECT value FROM json_each(@ids))
+         AND owner_turn.conversation_id = @conversationId
        ORDER BY owner_turn.created_at DESC, request.request_seq DESC, request.id DESC
        LIMIT ${CLIENT_ACTIVE_RECORD_LIMIT_PER_TYPE}
-    ), selected_request_ids(id) AS (
-      SELECT id FROM independent_request_tail
-      ${visibleLinkUnion}
-    )
+    `).all({ ids: JSON.stringify(independentIds), conversationId }) as Array<{ id: string }>)
+      .map((row) => String(row.id));
+  }
+
+  const uniqueVisibleMessageIds = [...new Set(visibleMessageIds)];
+  const visibleLinkedIds = uniqueVisibleMessageIds.length > 0
+    ? (prepareCached(database, `
+        SELECT DISTINCT visible_link.model_request_id AS id
+          FROM model_request_message_link AS visible_link
+         WHERE visible_link.message_id IN (SELECT value FROM json_each(@messageIds))
+      `).all({ messageIds: JSON.stringify(uniqueVisibleMessageIds) }) as Array<{ id: string }>)
+        .map((row) => String(row.id))
+    : [];
+
+  const selectedIds = [...new Set([...independentIds, ...visibleLinkedIds])];
+  if (selectedIds.length === 0) return [];
+  return queryPlainRows(database, `
     SELECT request.*
-      FROM selected_request_ids
-      CROSS JOIN model_request AS request ON request.id = selected_request_ids.id
-      CROSS JOIN turn AS owner_turn ON owner_turn.id = request.turn_id
-     WHERE owner_turn.conversation_id = @conversationId
+      FROM model_request AS request
+      JOIN turn AS owner_turn ON owner_turn.id = request.turn_id
+     WHERE request.id IN (SELECT value FROM json_each(@selectedIds))
+       AND owner_turn.conversation_id = @conversationId
      ORDER BY owner_turn.created_at DESC, request.request_seq DESC, request.id DESC
-  `, parameters, { count: visiblePlaceholders.length }).reverse();
+  `, { selectedIds: JSON.stringify(selectedIds), conversationId }).reverse();
 }
 
 function wireJsonBytes(value: unknown): number {

@@ -1,6 +1,12 @@
+export type ExternalDataVersionSubscribe = (
+  listener: (version: string) => void,
+  options?: { pollIntervalMs?: number; onError?: (error: unknown) => void }
+) => () => void;
+
 export interface ExternalDataVersionWatcherOptions {
   pollIntervalMs?: number;
   autoSchedule?: boolean;
+  subscribe?: ExternalDataVersionSubscribe;
   onError?: (error: unknown) => void;
 }
 
@@ -15,10 +21,13 @@ const DEFAULT_POLL_INTERVAL_MS = 1_000;
 export class ExternalDataVersionWatcher {
   private readonly pollIntervalMs: number;
   private readonly autoSchedule: boolean;
+  private readonly subscribe?: ExternalDataVersionSubscribe;
   private readonly onError: (error: unknown) => void;
   private lastAppliedVersion: string | undefined;
   private timer: NodeJS.Timeout | undefined;
+  private unsubscribe: (() => void) | undefined;
   private pollInFlight: Promise<boolean> | undefined;
+  private pendingObservedVersion: string | undefined;
   private started = false;
   private stopped = false;
 
@@ -32,6 +41,7 @@ export class ExternalDataVersionWatcher {
       throw new RangeError('External data-version poll interval must be a positive integer.');
     }
     this.autoSchedule = options.autoSchedule !== false;
+    this.subscribe = options.subscribe;
     this.onError = options.onError ?? (() => undefined);
   }
 
@@ -51,6 +61,7 @@ export class ExternalDataVersionWatcher {
     const poll = this.runPoll()
       .finally(() => {
         if (this.pollInFlight === poll) this.pollInFlight = undefined;
+        this.drainPendingObservedVersion();
       });
     this.pollInFlight = poll;
     return poll;
@@ -64,12 +75,49 @@ export class ExternalDataVersionWatcher {
   /** Stops admitting work without waiting for an already blocked external database read. */
   public cancel(): void {
     this.stopped = true;
+    this.pendingObservedVersion = undefined;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    if (this.unsubscribe) {
+      const unsubscribe = this.unsubscribe;
+      this.unsubscribe = undefined;
+      unsubscribe();
+    }
+  }
+
+  private observeVersion(version: string): Promise<boolean> {
+    if (!this.started || this.stopped) return Promise.resolve(false);
+    const normalized = requireVersion(version);
+    if (normalized === this.lastAppliedVersion) return Promise.resolve(false);
+    if (this.pollInFlight) {
+      this.pendingObservedVersion = normalized;
+      return this.pollInFlight;
+    }
+    const poll = this.applyVersion(normalized)
+      .finally(() => {
+        if (this.pollInFlight === poll) this.pollInFlight = undefined;
+        this.drainPendingObservedVersion();
+      });
+    this.pollInFlight = poll;
+    return poll;
+  }
+
+  private drainPendingObservedVersion(): void {
+    if (!this.started || this.stopped || this.pollInFlight) return;
+    const pending = this.pendingObservedVersion;
+    if (pending === undefined) return;
+    this.pendingObservedVersion = undefined;
+    if (pending !== this.lastAppliedVersion) {
+      void this.observeVersion(pending).catch((error) => this.onError(error));
+    }
   }
 
   private async runPoll(): Promise<boolean> {
     const observedVersion = requireVersion(await this.readVersion());
+    return await this.applyVersion(observedVersion);
+  }
+
+  private async applyVersion(observedVersion: string): Promise<boolean> {
     if (this.stopped || observedVersion === this.lastAppliedVersion) return false;
     await this.refresh();
     if (this.stopped) return false;
@@ -78,7 +126,21 @@ export class ExternalDataVersionWatcher {
   }
 
   private schedule(): void {
-    if (!this.autoSchedule || !this.started || this.stopped || this.timer) return;
+    if (!this.autoSchedule || !this.started || this.stopped) return;
+    if (this.subscribe) {
+      if (this.unsubscribe) return;
+      this.unsubscribe = this.subscribe(
+        (version) => {
+          void this.observeVersion(version).catch((error) => this.onError(error));
+        },
+        {
+          pollIntervalMs: this.pollIntervalMs,
+          onError: (error) => this.onError(error)
+        }
+      );
+      return;
+    }
+    if (this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.pollNow()

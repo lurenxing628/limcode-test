@@ -53,13 +53,15 @@ import type { ContentObjectMetadata } from './contentAddressedStore';
 import { requireCasObjectIdentity, type SynchronousCasByteAccess } from './casObjectAccess';
 import { RuntimeSynchronousCasByteAccess } from './synchronousCasAccess';
 import { preparedContentObjectSteps } from './contentObjectTransaction';
-import { createConversationRuntimeWorkProbe } from './conversationRuntimePendingWork';
+import { createConversationRuntimeWorkStatusProbe } from './conversationRuntimePendingWork';
 import { executeConversationChildTaskSnapshot } from './childTaskFactsSnapshot';
 import { readContextHandleEvidenceFrontier } from './contextHandleEvidenceFrontier';
 import { readSelectedContextAuthoritySource } from './selectedContextAuthoritySource';
 import { executeRuntimeContentUsage } from './runtimeContentUsage';
 import { inventoryRelocatedWork } from './relocatedWorkInventory';
 import {
+  clearChildToolArgumentPreviewCache,
+  ClientProjectionReadCaches,
   ConversationHistoryMessageCounts,
   deriveCommittedParentHandling,
   executeClientCollaborationHistoryPage,
@@ -253,7 +255,39 @@ const port = requireParentPort();
 const data = workerData as DatabaseWorkerData;
 const casByteAccess = new RuntimeSynchronousCasByteAccess(data.binding);
 let historyMessageCounts: ConversationHistoryMessageCounts;
+let clientProjectionCaches: ClientProjectionReadCaches;
+const CLEAN_TERMINAL_PROCESS_LINK_DOMAINS = new Set<string>([
+  'Conversation',
+  'Process',
+  'ProcessReceipt',
+  'ProcessCompletionDispatch',
+  'ProcessOutputChunk',
+  'ProcessCompletionSourceLink',
+  'Operation',
+  'Attempt',
+  'EffectIntent',
+  'ChildInterruptionTurnLink',
+  'ChildInterruptionProcessCleanup'
+]);
+const CLEAN_TERMINAL_PROCESS_LINK_CACHE_MAX_ENTRIES = 4_096;
+const cleanTerminalProcessLinks = new Set<string>();
+let cleanTerminalProcessLinksVersion: bigint | undefined;
 let sharedContextCasCache: VerifiedContextCasCache | undefined;
+
+const CHANGE_TOPOLOGY: ReadonlyMap<string, number> = (() => {
+  const topology = new Map(DOMAIN_REPOSITORIES.all().map((repository, index) => [repository.schema.key, index]));
+  topology.set('ConversationContextStatus', topology.size);
+  topology.set('ConversationCommandReceipt', topology.size);
+  topology.set('ChildExecutionActivity', topology.size);
+  topology.set('ConversationTaskList', topology.size);
+  topology.set('ConversationExecutionBoundary', topology.size);
+  return topology;
+})();
+
+function clearTransactionChangeCapture(database: Database.Database): void {
+  prepareCached(database, 'DELETE FROM temp.runtime_transaction_change').run();
+  prepareCached(database, 'DELETE FROM temp.runtime_transaction_internal_domain_change').run();
+}
 
 /**
  * Bounded verified-CAS read capability handed to the client projection module. The worker keeps
@@ -312,14 +346,36 @@ async function start(): Promise<void> {
   sharedContextCasCache = contextCasCache;
   const attachmentScopeCache = new AttachmentProjectionScopeCache();
   const taskCards = new CurrentTurnTaskCardCache();
+  clientProjectionCaches = new ClientProjectionReadCaches(writer);
   const postCommit = (result: RuntimeCommitResult): void => {
     taskCards.invalidate(result.changes);
+    clientProjectionCaches.invalidateCommitChanges(result.changes);
     const changes = attachmentScopeCache.takeProjectionChanges();
     if (changes) result.attachmentProjectionChanges = changes;
     post({ type: 'commit', result });
   };
   historyMessageCounts = new ConversationHistoryMessageCounts(writer);
-  const conversationRuntimeWork = createConversationRuntimeWorkProbe(reader);
+  let conversationRuntimeWorkCacheUsable = false;
+  const conversationRuntimeWork = createConversationRuntimeWorkStatusProbe(reader, {
+    hasQueuedTurnIntent: (conversationId) =>
+      conversationRuntimeWorkCacheUsable
+        ? clientProjectionCaches.hasQueuedTurnIntent(reader, conversationId)
+        : Boolean(prepareCached(reader, `
+            SELECT 1 FROM turn_intent
+             WHERE conversation_id = @conversationId AND state = 'queued' AND turn_id IS NULL
+             LIMIT 1
+          `).get({ conversationId })),
+    isCleanTerminalProcessLink: (cacheKey) =>
+      conversationRuntimeWorkCacheUsable && cleanTerminalProcessLinks.has(cacheKey),
+    markCleanTerminalProcessLink: (cacheKey) => {
+      if (!conversationRuntimeWorkCacheUsable) return;
+      if (cleanTerminalProcessLinks.size >= CLEAN_TERMINAL_PROCESS_LINK_CACHE_MAX_ENTRIES) {
+        const oldest = cleanTerminalProcessLinks.keys().next().value;
+        if (oldest !== undefined) cleanTerminalProcessLinks.delete(oldest);
+      }
+      cleanTerminalProcessLinks.add(cacheKey);
+    }
+  });
 
   post({ type: 'ready', workerThreadId: threadId, mode: data.mode });
   const requestQueue = new DatabaseWorkerRequestQueue((request: DatabaseWorkerRequest) => {
@@ -344,6 +400,11 @@ async function start(): Promise<void> {
       if (request.kind.startsWith('maintenance')) {
         attachmentScopeCache.clear();
         historyMessageCounts.clear();
+        clientProjectionCaches.clear();
+        cleanTerminalProcessLinks.clear();
+        cleanTerminalProcessLinksVersion = undefined;
+        clearChildToolArgumentPreviewCache(reader);
+        clearChildToolArgumentPreviewCache(writer);
         taskCards.clear();
       }
       if (request.kind === 'maintenanceRepairHistory') {
@@ -418,8 +479,10 @@ async function start(): Promise<void> {
         return;
       }
       if (request.kind === 'mergeModelAggregates') {
-        assertDatabaseBinding(reader, data.binding);
-        const result = reader.transaction(() => readMergeModelAggregates(reader, request.ids))();
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return readMergeModelAggregates(reader, request.ids);
+        })();
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
@@ -458,13 +521,11 @@ async function start(): Promise<void> {
         return;
       }
       if (request.kind === 'snapshot') {
-        assertDatabaseBinding(reader, data.binding);
         const result = executeSnapshot(reader, request.reads, commitSeq);
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'snapshotAll') {
-        assertDatabaseBinding(reader, data.binding);
         const result = executeSnapshotAll(reader, request.read, commitSeq);
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
@@ -482,7 +543,6 @@ async function start(): Promise<void> {
         return;
       }
       if (request.kind === 'toolFactsSnapshot') {
-        assertDatabaseBinding(reader, data.binding);
         const result = executeToolFactsSnapshot(reader, request.toolCallId, commitSeq);
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
@@ -526,51 +586,81 @@ async function start(): Promise<void> {
         return;
       }
       if (request.kind === 'processOutputRegistrationMismatches') {
-        assertDatabaseBinding(reader, data.binding);
-        const result = executeProcessOutputRegistrationMismatches(reader);
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeProcessOutputRegistrationMismatches(reader);
+        })();
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'effectReceiptReconciliationCandidates') {
-        assertDatabaseBinding(reader, data.binding);
-        respond({ type: 'response', id: request.id, ok: true, result: executeEffectReceiptReconciliationCandidates(reader) });
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeEffectReceiptReconciliationCandidates(reader);
+        })();
+        respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'childConversationOriginCandidates') {
-        assertDatabaseBinding(reader, data.binding);
-        respond({ type: 'response', id: request.id, ok: true, result: executeChildConversationOriginCandidates(reader) });
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeChildConversationOriginCandidates(reader);
+        })();
+        respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'childProcessCleanupMaterializationCandidates') {
-        assertDatabaseBinding(reader, data.binding);
-        respond({ type: 'response', id: request.id, ok: true, result: executeChildProcessCleanupMaterializationCandidates(reader) });
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeChildProcessCleanupMaterializationCandidates(reader);
+        })();
+        respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'contentUsage') {
-        assertDatabaseBinding(reader, data.binding);
-        respond({ type: 'response', id: request.id, ok: true, result: executeRuntimeContentUsage(reader) });
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeRuntimeContentUsage(reader);
+        })();
+        respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'relocatedWorkInventory') {
-        assertDatabaseBinding(reader, data.binding);
         // One read snapshot for all of its queries, like countDomainRows.
-        respond({ type: 'response', id: request.id, ok: true, result: reader.transaction(() => inventoryRelocatedWork(reader))() });
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return inventoryRelocatedWork(reader);
+        })();
+        respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'conversationRuntimeWork') {
-        assertDatabaseBinding(reader, data.binding);
-        const result = conversationRuntimeWork(requireRuntimeId(request.conversationId));
+        const conversationId = requireRuntimeId(request.conversationId);
+        const before = clientProjectionCaches.dataVersion();
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          const after = clientProjectionCaches.dataVersion();
+          const synced = clientProjectionCaches.synchronizeSnapshot(before, after);
+          if (before !== after || cleanTerminalProcessLinksVersion !== after) {
+            cleanTerminalProcessLinks.clear();
+          }
+          cleanTerminalProcessLinksVersion = before === after ? after : undefined;
+          conversationRuntimeWorkCacheUsable = synced && before === after;
+          try {
+            return conversationRuntimeWork(conversationId);
+          } finally {
+            conversationRuntimeWorkCacheUsable = false;
+          }
+        })();
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'contextMaterialization') {
-        assertDatabaseBinding(reader, data.binding);
         const result = executeContextMaterialization(reader, request.rootId, commitSeq);
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'contextContentMaterialization') {
-        assertDatabaseBinding(reader, data.binding);
         const content = { cache: contextCasCache, bytes: new Map<string, Buffer>() };
         const structure = executeContextMaterialization(reader, request.rootId, commitSeq, content);
         const attached = attachContextContent(structure, content.bytes);
@@ -614,14 +704,19 @@ async function start(): Promise<void> {
         return;
       }
       if (request.kind === 'clientProjectionSnapshot') {
-        assertDatabaseBinding(reader, data.binding);
-        const result = executeClientProjectionSnapshot(
-          reader,
-          request.activeConversationId,
-          commitSeq,
-          clientProjectionContent,
-          historyMessageCounts
-        );
+        const beforeDataVersion = historyMessageCounts.dataVersion();
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeClientProjectionSnapshot(
+            reader,
+            request.activeConversationId,
+            commitSeq,
+            clientProjectionContent,
+            historyMessageCounts,
+            clientProjectionCaches,
+            beforeDataVersion
+          );
+        })();
         // A later session's fresh snapshot must not erase changes still owed to older sessions.
         clientNavigation ??= new Map((result.snapshot.navigationSummary.conversations as Array<Record<string, unknown>>)
           .map(record => [String(record.id), record]));
@@ -629,8 +724,19 @@ async function start(): Promise<void> {
         return;
       }
       if (request.kind === 'clientNavigationChanges') {
-        assertDatabaseBinding(reader, data.binding);
-        const result = executeClientProjectionSnapshot(reader, null, commitSeq, clientProjectionContent, historyMessageCounts);
+        const beforeDataVersion = historyMessageCounts.dataVersion();
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeClientProjectionSnapshot(
+            reader,
+            null,
+            commitSeq,
+            clientProjectionContent,
+            historyMessageCounts,
+            clientProjectionCaches,
+            beforeDataVersion
+          );
+        })();
         const records = result.snapshot.navigationSummary.conversations as Array<Record<string, unknown>>;
         const previous = clientNavigation;
         const stable = previous !== undefined && records.length === previous.size && records.every(record => previous.has(String(record.id)));
@@ -647,26 +753,35 @@ async function start(): Promise<void> {
         return;
       }
       if (request.kind === 'clientKeysetPage') {
-        assertDatabaseBinding(reader, data.binding);
-        const result = executeClientKeysetPage(reader, request.input, clientProjectionContent);
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeClientKeysetPage(reader, request.input, clientProjectionContent);
+        })();
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'clientVisibleMessageHistoryPage') {
-        assertDatabaseBinding(reader, data.binding);
-        const result = executeClientVisibleMessageHistoryPage(reader, request.input, clientProjectionContent);
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeClientVisibleMessageHistoryPage(reader, request.input, clientProjectionContent);
+        })();
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'clientCollaborationHistoryPage') {
-        assertDatabaseBinding(reader, data.binding);
-        const result = executeClientCollaborationHistoryPage(reader, request.input, clientProjectionContent);
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeClientCollaborationHistoryPage(reader, request.input, clientProjectionContent);
+        })();
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
       if (request.kind === 'conversationHistoryProjection') {
-        assertDatabaseBinding(reader, data.binding);
-        const result = executeConversationHistoryProjection(reader, request.input, historyMessageCounts);
+        const beforeDataVersion = historyMessageCounts.dataVersion();
+        const result = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return executeConversationHistoryProjection(reader, request.input, historyMessageCounts, beforeDataVersion);
+        })();
         respond({ type: 'response', id: request.id, ok: true, result });
         return;
       }
@@ -695,9 +810,11 @@ async function start(): Promise<void> {
         return;
       }
       if (request.kind === 'countDomainRows') {
-        assertDatabaseBinding(reader, data.binding);
-        const count = reader.transaction(() => RUNTIME_DOMAIN_SCHEMAS.reduce((rows, schema) =>
-          rows + Number(prepareCached(reader, `SELECT COUNT(*) FROM "${schema.table.replace(/"/g, '""')}"`, { rows: 'pluck' }).get() as bigint | number), 0));
+        const count = reader.transaction(() => {
+          assertDatabaseBinding(reader, data.binding);
+          return RUNTIME_DOMAIN_SCHEMAS.reduce((rows, schema) =>
+            rows + Number(prepareCached(reader, `SELECT COUNT(*) FROM "${schema.table.replace(/"/g, '""')}"`, { rows: 'pluck' }).get() as bigint | number), 0);
+        });
         respond({ type: 'response', id: request.id, ok: true, result: String(count()) });
         return;
       }
@@ -745,6 +862,11 @@ async function start(): Promise<void> {
       closed = true;
       requestQueue.close();
       attachmentScopeCache.clear();
+      clientProjectionCaches.clear();
+      cleanTerminalProcessLinks.clear();
+      cleanTerminalProcessLinksVersion = undefined;
+      clearChildToolArgumentPreviewCache(reader);
+      clearChildToolArgumentPreviewCache(writer);
       taskCards.clear();
       detachRuntimeStatementCache(reader);
       detachRuntimeStatementCache(writer);
@@ -896,18 +1018,27 @@ function configureTransactionChangeCapture(database: Database.Database): void {
   // changes to the active child generation re-project one bounded, non-authoritative activity row
   // keyed by ChildExecution. This gives the parent UI live progress without merging transcripts.
   for (const table of ['tool_call', 'model_request'] as const) {
-    for (const operation of ['insert', 'update'] as const) {
-      database.exec(`
-        CREATE TEMP TRIGGER ${quote(`capture_child_activity_from_${table}_${operation}`)}
-        AFTER ${operation.toUpperCase()} ON ${quote(table)}
-        BEGIN
-          INSERT INTO runtime_transaction_change (domain, id, kind)
-          SELECT 'ChildExecutionActivity', membership.child_execution_id, 'upsert'
-            FROM child_execution_turn_link AS membership
-           WHERE membership.turn_id = NEW.turn_id;
-        END
-      `);
-    }
+    database.exec(`
+      CREATE TEMP TRIGGER ${quote(`capture_child_activity_from_${table}_insert`)}
+      AFTER INSERT ON ${quote(table)}
+      BEGIN
+        INSERT INTO runtime_transaction_change (domain, id, kind)
+        SELECT 'ChildExecutionActivity', membership.child_execution_id, 'upsert'
+          FROM child_execution_turn_link AS membership
+         WHERE membership.turn_id = NEW.turn_id;
+      END
+    `);
+    database.exec(`
+      CREATE TEMP TRIGGER ${quote(`capture_child_activity_from_${table}_update`)}
+      AFTER UPDATE OF status ON ${quote(table)}
+      WHEN OLD.status IS NOT NEW.status
+      BEGIN
+        INSERT INTO runtime_transaction_change (domain, id, kind)
+        SELECT 'ChildExecutionActivity', membership.child_execution_id, 'upsert'
+          FROM child_execution_turn_link AS membership
+         WHERE membership.turn_id = NEW.turn_id;
+      END
+    `);
   }
   for (const operation of ['insert', 'update'] as const) {
     database.exec(`
@@ -1043,12 +1174,6 @@ function readTransactionChanges(database: Database.Database): RuntimeChange[] {
         ON latest.sequence = current.sequence
      ORDER BY current.sequence
   `).all() as Array<{ sequence: bigint; domain: string; id: string; kind: 'upsert' | 'remove'; scopes_json: string }>;
-  const topology = new Map(DOMAIN_REPOSITORIES.all().map((repository, index) => [repository.schema.key, index]));
-  topology.set('ConversationContextStatus', topology.size);
-  topology.set('ConversationCommandReceipt', topology.size);
-  topology.set('ChildExecutionActivity', topology.size);
-  topology.set('ConversationTaskList', topology.size);
-  topology.set('ConversationExecutionBoundary', topology.size);
   return rows
     .map(({ scopes_json, ...row }) => ({ ...row,
       ...(scopes_json !== '[]' ? { scope: mergeClientChangeScopes(JSON.parse(scopes_json) as string[]) } : {}) }))
@@ -1075,40 +1200,40 @@ function readTransactionChanges(database: Database.Database): RuntimeChange[] {
       if (row.domain === 'ConversationCommandReceipt') {
         return { ...row, record: projectConversationCommandReceiptRecord(database, row.id) };
       }
+      if (row.domain === 'TurnIntent') {
+        const projected = projectQueuedTurnIntentRecord(database, row.id);
+        if (!projected) return { ...row, kind: 'remove' as const };
+        return { ...row, record: projected };
+      }
+      if (row.domain === 'Turn') {
+        return { ...row, record: projectTurnClientRecord(database, row.id, clientProjectionContent) };
+      }
+      if (row.domain === 'Message') {
+        const projected = projectMessageWindowRecord(database, row.id, clientProjectionContent);
+        if (!projected) return { ...row, kind: 'remove' as const };
+        return { ...row, record: projected };
+      }
+      if (row.domain === 'CompressionBlock') {
+        return { ...row, record: projectCompressionBlockRecord(database, row.id) };
+      }
+      if (row.domain === 'AnswerBridge') {
+        return { ...row, record: projectAnswerBridgeRecord(database, row.id) };
+      }
+      if (row.domain === 'AnswerSubmission') {
+        return { ...row, record: projectAnswerSubmissionRecord(database, row.id) };
+      }
+      if (row.domain === 'Process') {
+        return { ...row, record: projectProcessRecord(database, row.id, clientProjectionContent) };
+      }
+      if (row.domain === 'CollaborationMessage') {
+        return { ...row, record: projectCollaborationMessageRecord(database, row.id, clientProjectionContent) };
+      }
       const repository = DOMAIN_REPOSITORIES.domain(row.domain);
       const raw = prepareCached(database, `SELECT * FROM ${quote(repository.schema.table)} WHERE id = ?`).get(row.id);
       if (!raw) throw new Error(`Committed upsert projection ${row.domain}/${row.id} is missing.`);
       let record = row.domain === 'ModelRequest'
         ? decodeModelRequestAggregateRow(row.id, raw as Record<string, unknown>)
         : repository.codec.decode(raw as Record<string, unknown>);
-      if (row.domain === 'TurnIntent') {
-        const projected = projectQueuedTurnIntentRecord(database, row.id);
-        if (!projected) return { ...row, kind: 'remove' as const };
-        record = projected;
-      }
-      if (row.domain === 'Turn') {
-        record = projectTurnClientRecord(database, row.id, clientProjectionContent);
-      }
-      if (row.domain === 'Message') {
-        const projected = projectMessageWindowRecord(database, row.id, clientProjectionContent);
-        if (!projected) return { ...row, kind: 'remove' as const };
-        record = projected;
-      }
-      if (row.domain === 'CompressionBlock') {
-        record = projectCompressionBlockRecord(database, row.id);
-      }
-      if (row.domain === 'AnswerBridge') {
-        record = projectAnswerBridgeRecord(database, row.id);
-      }
-      if (row.domain === 'AnswerSubmission') {
-        record = projectAnswerSubmissionRecord(database, row.id);
-      }
-      if (row.domain === 'Process') {
-        record = projectProcessRecord(database, row.id, clientProjectionContent);
-      }
-      if (row.domain === 'CollaborationMessage') {
-        record = projectCollaborationMessageRecord(database, row.id, clientProjectionContent);
-      }
       if (row.domain === 'RuntimeDeliveryAnswerPresentation') record = projectAnswerPresentation(database, record);
       if (row.domain === 'RuntimeDeliveryTimelineLink' || row.domain === 'CollaborationSendTimelineLink') {
         record = projectTimelineLinkRecord(database, row.domain, record);
@@ -1130,8 +1255,8 @@ function readTransactionChanges(database: Database.Database): RuntimeChange[] {
     })
     .sort((left, right) => {
       if (left.kind !== right.kind) return left.kind === 'remove' ? -1 : 1;
-      const leftOrder = topology.get(left.domain);
-      const rightOrder = topology.get(right.domain);
+      const leftOrder = CHANGE_TOPOLOGY.get(left.domain);
+      const rightOrder = CHANGE_TOPOLOGY.get(right.domain);
       if (leftOrder === undefined || rightOrder === undefined) throw new Error('Runtime change references an unknown domain.');
       const dependencyOrder = left.kind === 'remove' ? rightOrder - leftOrder : leftOrder - rightOrder;
       if (dependencyOrder !== 0) return dependencyOrder;
@@ -1189,7 +1314,7 @@ function executeTransaction(
   beginMeasuredWrite(database);
 
   try {
-    database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
+    clearTransactionChangeCapture(database);
     executeSteps(database, steps, allocatedSequences, attachmentScopeCache);
     changes = readTransactionChanges(database);
     assertChangedModelRequestAggregates(database, changes);
@@ -1226,7 +1351,7 @@ function executeExecutionLeaseRenewal(
       database.exec('ROLLBACK');
       return { renewal };
     }
-    database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
+    clearTransactionChangeCapture(database);
     const allocatedSequences: RuntimeAllocatedSequence[] = [];
     const steps = [DOMAIN_REPOSITORIES.domain('ExecutionLease').update(input.fence.id, {
       expires_at: renewal.renewedExpiresAt
@@ -1305,7 +1430,7 @@ function beginMaintenanceTransaction(database: Database.Database): MaintenanceTr
     throw error;
   }
   try {
-    database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
+    clearTransactionChangeCapture(database);
     database.exec('DELETE FROM temp.runtime_maintenance_scratch');
   } catch (error) {
     rollbackMaintenanceTransaction(database);
@@ -1346,7 +1471,7 @@ function commitMaintenanceTransaction(
   try {
     assertMaintenanceAggregates(database);
     database.exec('DELETE FROM temp.runtime_maintenance_scratch');
-    database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
+    clearTransactionChangeCapture(database);
     commitMeasuredWrite(database);
   } catch (error) {
     rollbackMaintenanceTransaction(database);
@@ -1394,7 +1519,7 @@ function executeModelStreamEvent(
   if (typeof input.now !== 'string' || input.now.length === 0) throw new TypeError('ModelStreamEvent.now must be non-empty.');
   beginMeasuredWrite(database);
   try {
-    database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
+    clearTransactionChangeCapture(database);
     assertExecutionLeaseFence(database, input.executionFence);
     const requestRaw = prepareCached(database, 'SELECT * FROM model_request WHERE id = ?').get(modelRequestId);
     if (!requestRaw) throw new Error(`ModelRequest ${modelRequestId} does not exist.`);
@@ -1586,7 +1711,7 @@ function executeModelStreamActivity(
   }
   beginMeasuredWrite(database);
   try {
-    database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
+    clearTransactionChangeCapture(database);
     assertExecutionLeaseFence(database, input.executionFence);
     const requestRaw = prepareCached(database, 'SELECT * FROM model_request WHERE id = ?').get(modelRequestId);
     if (!requestRaw) throw new Error(`ModelRequest ${modelRequestId} does not exist.`);
@@ -1655,7 +1780,7 @@ function executeCancelCurrentModelRequest(
   }
   beginMeasuredWrite(database);
   try {
-    database.exec('DELETE FROM temp.runtime_transaction_change; DELETE FROM temp.runtime_transaction_internal_domain_change');
+    clearTransactionChangeCapture(database);
     assertExecutionLeaseFence(database, input.executionFence);
     const requestRaw = prepareCached(database, 'SELECT * FROM model_request WHERE id = ?').get(modelRequestId);
     if (!requestRaw) throw new Error(`ModelRequest ${modelRequestId} does not exist.`);
@@ -2146,6 +2271,10 @@ function executeMutation(
   // Removing proofs before SQL is safe even when the transaction/savepoint rolls back.
   // Inserts use their final encoded segment identity below.
   historyMessageCounts.beforeMutation(mutation);
+  clientProjectionCaches.beforeMutation(mutation);
+  if (CLEAN_TERMINAL_PROCESS_LINK_DOMAINS.has(mutation.domain)) {
+    cleanTerminalProcessLinks.clear();
+  }
   if (mutation.kind !== 'insert') attachmentScopeCache.beforeMutation(mutation);
   if (mutation.kind === 'pruneModelStreamCheckpoints') {
     executeCheckpointPrune(database, mutation, insertedStreamFacts);
@@ -2938,6 +3067,7 @@ function executeContextMaterialization(
   const normalizedRootId = requireRuntimeId(rootId);
   database.exec('BEGIN');
   try {
+    assertDatabaseBinding(database, data.binding);
     const rootRepository = DOMAIN_REPOSITORIES.domain('ContextSequenceRoot');
     const rawRoot = prepareCached(database, 'SELECT * FROM context_sequence_root WHERE id = ?').get(normalizedRootId);
     if (!rawRoot) throw new Error(`ContextSequenceRoot ${normalizedRootId} does not exist.`);
@@ -3154,9 +3284,8 @@ function decodeContextRecords(
   const thinkingBindings = new Map<string, 'drop_block' | 'strip_thinking'>();
   for (let offset = 0; offset < producerSegmentIds.length; offset += 500) {
     const chunk = producerSegmentIds.slice(offset, offset + 500);
-    const placeholders = chunk.map(() => '?').join(',');
-    // Each chunk length is another SQL text, so it is never cached.
-    const sourceRows = prepareUncached(database, `
+    const chunkIdsJson = JSON.stringify(chunk);
+    const sourceRows = prepareCached(database, `
       SELECT DISTINCT source.segment_id AS segment_id, revision.role AS role,
              revision.id AS revision_id, revision.revision_seq AS revision_seq,
              membership.conversation_id AS source_conversation_id,
@@ -3190,7 +3319,7 @@ function decodeContextRecords(
           ON authority.id = model_request.authority_snapshot_id
          AND authority.turn_id = model_request.turn_id
        WHERE source.source_kind = 'message_revision'
-         AND source.segment_id IN (${placeholders})
+         AND source.segment_id IN (SELECT value FROM json_each(@ids))
       UNION ALL
       SELECT DISTINCT source.segment_id, NULL AS role, NULL AS revision_id, NULL AS revision_seq,
              call_turn.conversation_id,
@@ -3207,12 +3336,12 @@ function decodeContextRecords(
                                                   AND authority.turn_id = model_request.turn_id
        WHERE source.source_kind = 'tool_call'
          AND ${content ? '1' : '0'}
-         AND source.segment_id IN (${placeholders})
+         AND source.segment_id IN (SELECT value FROM json_each(@ids))
          AND NOT EXISTS (SELECT 1 FROM context_segment_source AS result_source
                           WHERE result_source.segment_id = source.segment_id
                             AND result_source.source_kind = 'tool_model_result')
        ORDER BY segment_id
-    `).all(...chunk, ...chunk) as Array<{
+    `).all({ ids: chunkIdsJson }) as Array<{
       segment_id: string;
       role: string | null;
       revision_id: string | null;
@@ -3330,8 +3459,8 @@ function readContextFrozenContentMetadata(database: Database.Database, ids: read
   const result = new Map<string, DomainRow>();
   for (let offset = 0; offset < ids.length; offset += 500) {
     const chunk = ids.slice(offset, offset + 500);
-    for (const metadata of prepareUncached(database,
-      `SELECT * FROM content_object WHERE id IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as DomainRow[]) {
+    for (const metadata of prepareCached(database,
+      'SELECT * FROM content_object WHERE id IN (SELECT value FROM json_each(@ids))').all({ ids: JSON.stringify(chunk) }) as DomainRow[]) {
       result.set(requireRuntimeId(metadata.id), metadata);
     }
   }
@@ -3340,10 +3469,10 @@ function readContextFrozenContentMetadata(database: Database.Database, ids: read
 
 /** Immutable origin selectors survive source Conversation deletion and arbitrarily deep forks. */
 function readContextMessageSelectors(database: Database.Database, segmentIds: readonly string[]): Map<string, Set<string>> {
-  const rows = prepareUncached(database, `
+  const rows = prepareCached(database, `
     SELECT segment_id, source_id, source_revision FROM context_segment_source
-     WHERE source_kind = 'message_revision' AND segment_id IN (${segmentIds.map(() => '?').join(',')})
-  `).all(...segmentIds) as Array<{ segment_id: string; source_id: string; source_revision: bigint }>;
+     WHERE source_kind = 'message_revision' AND segment_id IN (SELECT value FROM json_each(@ids))
+  `).all({ ids: JSON.stringify(segmentIds) }) as Array<{ segment_id: string; source_id: string; source_revision: bigint }>;
   const result = new Map<string, Set<string>>();
   for (const source of rows) {
     let selectors = result.get(source.segment_id);
@@ -3441,6 +3570,7 @@ function executeSnapshot(
   if (!Array.isArray(reads)) throw new TypeError('Snapshot reads must be an array.');
   database.exec('BEGIN');
   try {
+    assertDatabaseBinding(database, data.binding);
     const snapshot = reads.map((read) => executeRead(database, read));
     database.exec('COMMIT');
     return { snapshotCommitSeq: commitSeq.toString(), snapshot };
@@ -3462,6 +3592,7 @@ function executeSnapshotAll(
   }
   database.exec('BEGIN');
   try {
+    assertDatabaseBinding(database, data.binding);
     const rows: DomainRow[] = [];
     let afterId = read.afterId;
     let keyset = read.keyset;
@@ -3497,6 +3628,7 @@ function executeToolFactsSnapshot(
   const toolCallId = requireRuntimeId(toolCallIdInput);
   database.exec('BEGIN');
   try {
+    assertDatabaseBinding(database, data.binding);
     const toolCallRead = executeRead(
       database,
       DOMAIN_REPOSITORIES.domain('ToolCall').get(toolCallId)
@@ -3567,14 +3699,6 @@ function executeProcessOutputRegistrationMismatches(
       FROM process NOT INDEXED
       LEFT JOIN process_output_chunk AS chunk ON chunk.process_id = process.id
      WHERE process.status IN ('exited', 'cancelled', 'timed_out', 'output_limit_exceeded')
-       AND (
-         process.retained_chunks <> 0
-         OR process.retained_bytes <> 0
-         OR EXISTS (
-           SELECT 1 FROM process_output_chunk AS any_chunk
-            WHERE any_chunk.process_id = process.id
-         )
-       )
      GROUP BY process.id
     HAVING COUNT(chunk.id) <> process.retained_chunks
         OR COALESCE(SUM(chunk.byte_length), 0) <> process.retained_bytes

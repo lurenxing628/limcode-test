@@ -28,6 +28,7 @@ import type {
   ClientVisibleMessageHistoryPageResult,
   ConversationHistoryProjectionInput,
   ConversationHistoryProjectionResult,
+  ConversationRuntimeWorkStatusResult,
   ClientProjectionSnapshot,
   ContextContentMaterializationSnapshot,
   ContextMaterializationSnapshot,
@@ -112,6 +113,47 @@ export class RuntimeDatabaseWorkerError extends Error {
   }
 }
 
+export interface ExternalDataVersionSubscribeOptions {
+  pollIntervalMs?: number;
+  onError?: (error: unknown) => void;
+}
+
+interface ExternalDataVersionSubscriber {
+  listener: (version: string) => void;
+  pollIntervalMs: number;
+  onError?: (error: unknown) => void;
+}
+
+const RUNTIME_WORK_SWEEP_DOMAINS = new Set<string>([
+  'Conversation',
+  'ExecutionLease',
+  'Turn',
+  'TurnIntent',
+  'PendingTurnInput',
+  'ToolCall',
+  'ToolModelResult',
+  'Operation',
+  'RuntimeDelivery',
+  'RuntimeDeliveryWake',
+  'RuntimeInboxItem',
+  'CollaborationMessage',
+  'ChildExecution',
+  'ChildExecutionParentLink',
+  'ChildExecutionActiveTurnLink',
+  'ChildExecutionIntentLink',
+  'AnswerBridge',
+  'AnswerSubmission',
+  'ProcessCompletionSourceLink',
+  'Process',
+  'ProcessReceipt',
+  'ProcessCompletionDispatch',
+  'Attempt',
+  'EffectIntent',
+  'ProcessOutputChunk',
+  'ChildInterruptionTurnLink',
+  'ChildInterruptionProcessCleanup'
+]);
+
 const OPEN_ROOT_POINTERS = new Map<string, string>();
 const HOST_HEARTBEAT_INTERVAL_MS = 5_000;
 const CONVERSATION_OWNER_SWEEP_DELAY_MS = 50;
@@ -177,8 +219,23 @@ export class RuntimeDatabase {
   private conversationOwnerSweepTimer: NodeJS.Timeout | undefined;
   private conversationOwnerSweepTask: Promise<void> = Promise.resolve();
   private conversationOwnerSweepsStopped = false;
+  private conversationOwnerSweepAll = false;
+  private readonly conversationOwnerSweepIds = new Set<string>();
   /** Process-identity comparisons by (hostBootId, pid) for isHostAliveCached. */
   private readonly hostIdentityComparisons = new Map<string, { result: 'alive' | 'dead'; at: number }>();
+  /** Cached parsed peer liveness files keyed by filename + (mtimeMs, size). */
+  private readonly peerLivenessFileCache = new Map<string, {
+    mtimeMs: number;
+    size: number;
+    record: RuntimeHostLivenessRecord | undefined;
+  }>();
+  /** Shared externalDataVersion poller & in-flight deduplication hub. */
+  private externalDataVersionInFlight: Promise<string> | undefined;
+  private lastExternalDataVersionValue: string | undefined;
+  private readonly externalDataVersionSubscribers = new Set<ExternalDataVersionSubscriber>();
+  private externalDataVersionPollTimer: NodeJS.Timeout | undefined;
+  private externalDataVersionPollIntervalMs: number | undefined;
+  private externalDataVersionPollDispatching = false;
 
   private constructor(
     private readonly authority: RootAuthority,
@@ -205,9 +262,14 @@ export class RuntimeDatabase {
     });
     // Work whose execution lease another live Host holds runs there: it never keeps this Host's
     // claim, which would only stop that Host from taking the Conversation to drive it.
-    this.conversationOwners.setPendingWorkProbe(async (conversationId) =>
-      await this.hasConversationRuntimeWork(conversationId)
-      && !await this.conversationExecutedByLivePeer(conversationId));
+    this.conversationOwners.setPendingWorkProbe(async (conversationId) => {
+      const status = await this.conversationRuntimeWorkStatus(conversationId);
+      if (!status.busy) return false;
+      if (status.leaseHostBootId && status.leaseHostBootId !== this.hostBootId) {
+        return !await this.isHostAliveCached(status.leaseHostBootId);
+      }
+      return true;
+    });
     worker.on('message', (message: DatabaseWorkerResponse) => this.onMessage(message));
     worker.on('error', (error) => {
       this.markClosed(error);
@@ -643,11 +705,119 @@ export class RuntimeDatabase {
    * Connection-local SQLite data version observed by this worker's writer connection. It changes
    * only after another SQLite connection commits, so client feeds can discover commits produced by
    * a different Extension Host without turning local streaming commits into snapshot churn.
+   * Concurrent calls share a single in-flight worker round-trip.
    */
   public async externalDataVersion(): Promise<string> {
-    const version = await this.request<string>({ kind: 'externalDataVersion' });
-    if (!/^\d+$/.test(version)) throw new TypeError('SQLite external data version must be decimal.');
-    return version;
+    if (this.externalDataVersionInFlight) return await this.externalDataVersionInFlight;
+    const task = this.request<string>({ kind: 'externalDataVersion' })
+      .then((version) => {
+        if (!/^\d+$/.test(version)) throw new TypeError('SQLite external data version must be decimal.');
+        this.lastExternalDataVersionValue = version;
+        return version;
+      })
+      .finally(() => {
+        if (this.externalDataVersionInFlight === task) this.externalDataVersionInFlight = undefined;
+      });
+    this.externalDataVersionInFlight = task;
+    return await task;
+  }
+
+  /** Returns the most recently observed external SQLite data version, if any. */
+  public lastObservedExternalDataVersion(): string | undefined {
+    return this.lastExternalDataVersionValue;
+  }
+
+  /**
+   * Subscribes to the single shared external `data_version` poller on this RuntimeDatabase.
+   * Multiple watchers and feeds share one timer (at the minimum requested interval) and one worker
+   * round-trip per tick.
+   */
+  public subscribeExternalDataVersion(
+    listener: (version: string) => void,
+    options: ExternalDataVersionSubscribeOptions = {}
+  ): () => void {
+    if (typeof listener !== 'function') {
+      throw new TypeError('External data-version listener must be a function.');
+    }
+    const pollIntervalMs = options.pollIntervalMs ?? 1_000;
+    if (!Number.isSafeInteger(pollIntervalMs) || pollIntervalMs <= 0) {
+      throw new RangeError('External data-version poll interval must be a positive integer.');
+    }
+    if (this.closed) return () => undefined;
+    const subscriber: ExternalDataVersionSubscriber = {
+      listener,
+      pollIntervalMs,
+      onError: options.onError
+    };
+    this.externalDataVersionSubscribers.add(subscriber);
+    this.reconcileExternalDataVersionPoller();
+    return () => {
+      if (!this.externalDataVersionSubscribers.delete(subscriber)) return;
+      this.reconcileExternalDataVersionPoller();
+    };
+  }
+
+  private reconcileExternalDataVersionPoller(): void {
+    if (this.closed || this.externalDataVersionSubscribers.size === 0) {
+      this.stopExternalDataVersionPoller();
+      return;
+    }
+    let minIntervalMs = Number.POSITIVE_INFINITY;
+    for (const subscriber of this.externalDataVersionSubscribers) {
+      if (subscriber.pollIntervalMs < minIntervalMs) minIntervalMs = subscriber.pollIntervalMs;
+    }
+    if (this.externalDataVersionPollTimer && this.externalDataVersionPollIntervalMs === minIntervalMs) {
+      return;
+    }
+    this.stopExternalDataVersionPoller();
+    this.externalDataVersionPollIntervalMs = minIntervalMs;
+    this.externalDataVersionPollTimer = setInterval(() => {
+      void this.pollExternalDataVersionSubscribers();
+    }, minIntervalMs);
+    this.externalDataVersionPollTimer.unref();
+  }
+
+  private stopExternalDataVersionPoller(): void {
+    if (this.externalDataVersionPollTimer) {
+      clearInterval(this.externalDataVersionPollTimer);
+      this.externalDataVersionPollTimer = undefined;
+    }
+    this.externalDataVersionPollIntervalMs = undefined;
+  }
+
+  private invokeSubscriberError(subscriber: ExternalDataVersionSubscriber, error: unknown): void {
+    try {
+      subscriber.onError?.(error);
+    } catch {
+      // Isolate individual subscriber error handlers so other subscribers still run cleanly.
+    }
+  }
+
+  private async pollExternalDataVersionSubscribers(): Promise<void> {
+    if (this.closed || this.externalDataVersionPollDispatching || this.externalDataVersionSubscribers.size === 0) {
+      return;
+    }
+    this.externalDataVersionPollDispatching = true;
+    try {
+      const version = await this.externalDataVersion();
+      if (this.closed) return;
+      for (const subscriber of [...this.externalDataVersionSubscribers]) {
+        if (!this.externalDataVersionSubscribers.has(subscriber)) continue;
+        try {
+          subscriber.listener(version);
+        } catch (error) {
+          this.invokeSubscriberError(subscriber, error);
+        }
+      }
+    } catch (error) {
+      if (this.closed) return;
+      for (const subscriber of [...this.externalDataVersionSubscribers]) {
+        if (!this.externalDataVersionSubscribers.has(subscriber)) continue;
+        this.invokeSubscriberError(subscriber, error);
+      }
+    } finally {
+      this.externalDataVersionPollDispatching = false;
+    }
   }
 
   public async externalClientChanges(baseline = false) {
@@ -690,9 +860,35 @@ export class RuntimeDatabase {
     const membership = await fs.readFile(path.join(directory, '.client-membership'), 'utf8')
       .catch(error => { if (isNotFoundError(error)) return ''; throw error; });
     const files = await fs.readdir(directory).catch(error => { if (isNotFoundError(error)) return []; throw error; });
+    const ownFile = path.basename(this.hostLivenessPath(this.hostBootId));
+    const liveFiles = new Set<string>();
     for (const file of files) {
-      if (!file.endsWith('.json')) continue;
-      const record = await readHostLiveness(path.join(directory, file));
+      if (!file.endsWith('.json') || file === ownFile) continue;
+      liveFiles.add(file);
+    }
+    for (const cachedFile of this.peerLivenessFileCache.keys()) {
+      if (!liveFiles.has(cachedFile)) this.peerLivenessFileCache.delete(cachedFile);
+    }
+    for (const file of liveFiles) {
+      const filePath = path.join(directory, file);
+      let stat: Awaited<ReturnType<typeof fs.stat>>;
+      try {
+        stat = await fs.stat(filePath);
+      } catch (error) {
+        if (isNotFoundError(error)) {
+          this.peerLivenessFileCache.delete(file);
+          continue;
+        }
+        throw error;
+      }
+      const cached = this.peerLivenessFileCache.get(file);
+      let record: RuntimeHostLivenessRecord | undefined;
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        record = cached.record;
+      } else {
+        record = await readHostLiveness(filePath);
+        this.peerLivenessFileCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, record });
+      }
       if (!record || record.hostBootId === this.hostBootId || !sameLivenessRoot(record, this.binding)) continue;
       peers.push({ ...record, retired: recordedProcessVanished(record.processId) });
     }
@@ -718,16 +914,26 @@ export class RuntimeDatabase {
   }
 
   /**
+   * Fixed worker-side EXISTS probe returning both busy state and any active execution lease's
+   * host_boot_id in a single round-trip.
+   */
+  public async conversationRuntimeWorkStatus(
+    conversationId: string
+  ): Promise<ConversationRuntimeWorkStatusResult> {
+    return this.request<ConversationRuntimeWorkStatusResult>({
+      kind: 'conversationRuntimeWork',
+      conversationId: requireNonEmptyText(conversationId, 'conversationId')
+    });
+  }
+
+  /**
    * Fixed worker-side EXISTS probe: durable pending work for one conversation across
    * active/queued Turns, finalization, delivery/wake, effect, process and child gaps. The
    * conversation owner manager consults it before any idle release; historical terminal facts
    * alone never retain ownership.
    */
   public async hasConversationRuntimeWork(conversationId: string): Promise<boolean> {
-    return this.request<boolean>({
-      kind: 'conversationRuntimeWork',
-      conversationId: requireNonEmptyText(conversationId, 'conversationId')
-    });
+    return (await this.conversationRuntimeWorkStatus(conversationId)).busy;
   }
 
   /**
@@ -743,7 +949,7 @@ export class RuntimeDatabase {
     for (const lease of leases.snapshot) {
       const hostBootId = lease.host_boot_id;
       if (typeof hostBootId !== 'string' || hostBootId.length === 0 || hostBootId === this.hostBootId) continue;
-      if (await this.isHostAlive(hostBootId)) return true;
+      if (await this.isHostAliveCached(hostBootId)) return true;
     }
     return false;
   }
@@ -833,6 +1039,8 @@ export class RuntimeDatabase {
     if (this.closed) return;
     if (failure !== undefined) this.failure = failure instanceof Error ? failure : new Error(String(failure));
     this.stopHeartbeatTimer();
+    this.stopExternalDataVersionPoller();
+    this.externalDataVersionSubscribers.clear();
     this.externalClientCommits.close();
     this.externalAttachmentCommits.close();
     this.closed = true;
@@ -1179,15 +1387,84 @@ export class RuntimeDatabase {
    * and only one sweep ever runs at a time. Sweep probes are ordinary worker reads, so the pass
    * must finish before the worker closes (see close()).
    */
-  private scheduleConversationOwnerSweep(): void {
-    if (this.closed || this.conversationOwnerSweepsStopped || this.conversationOwnerSweepTimer) return;
+  private scheduleConversationOwnerSweep(commit?: RuntimeCommitResult): void {
+    if (this.closed || this.conversationOwnerSweepsStopped) return;
+    if (!this.conversationOwners.hasUnpinnedOwned()) return;
+    if (!this.collectSweepScope(commit)) return;
+    if (this.conversationOwnerSweepTimer) return;
     this.conversationOwnerSweepTimer = setTimeout(() => {
       this.conversationOwnerSweepTimer = undefined;
+      const sweepAll = this.conversationOwnerSweepAll;
+      const candidates = sweepAll ? undefined : new Set(this.conversationOwnerSweepIds);
+      this.conversationOwnerSweepAll = false;
+      this.conversationOwnerSweepIds.clear();
+      if (!this.conversationOwners.hasUnpinnedOwned()) return;
       this.conversationOwnerSweepTask = this.conversationOwnerSweepTask
-        .then(() => this.conversationOwners.sweepIdle())
+        .then(() => this.conversationOwners.sweepIdle(candidates))
         .catch(() => undefined);
     }, CONVERSATION_OWNER_SWEEP_DELAY_MS);
     this.conversationOwnerSweepTimer.unref();
+  }
+
+  private collectSweepScope(commit?: RuntimeCommitResult): boolean {
+    if (!commit || commit.observedExternal) {
+      this.conversationOwnerSweepAll = true;
+      return true;
+    }
+    if (commit.internalChangedDomains?.some((domain) => RUNTIME_WORK_SWEEP_DOMAINS.has(domain))) {
+      this.conversationOwnerSweepAll = true;
+      return true;
+    }
+    let relevant = false;
+    for (const change of commit.changes) {
+      if (!RUNTIME_WORK_SWEEP_DOMAINS.has(change.domain)) continue;
+      relevant = true;
+      if (this.conversationOwnerSweepAll) continue;
+      if (change.domain === 'Conversation') {
+        if (change.kind === 'remove') {
+          // Deleting a child Conversation cascades child_execution deletes without recursive
+          // triggers emitting ChildExecution changes, which can make a parent Conversation idle.
+          this.conversationOwnerSweepAll = true;
+        } else {
+          this.conversationOwnerSweepIds.add(change.id);
+        }
+        continue;
+      }
+      if (change.domain === 'ChildExecution') {
+        // child_execution carries child_conversation_id only; parent linkage lives in
+        // child_execution_parent_link -> turn.conversation_id.
+        this.conversationOwnerSweepAll = true;
+        continue;
+      }
+      const record = change.record;
+      let scoped = false;
+      if (record) {
+        const directConversationId = record.conversation_id;
+        if (typeof directConversationId === 'string' && directConversationId.length > 0) {
+          this.conversationOwnerSweepIds.add(directConversationId);
+          scoped = true;
+        }
+        const targetConversationId = record.target_conversation_id;
+        if (typeof targetConversationId === 'string' && targetConversationId.length > 0) {
+          this.conversationOwnerSweepIds.add(targetConversationId);
+          scoped = true;
+        }
+        const childConversationId = record.child_conversation_id;
+        if (typeof childConversationId === 'string' && childConversationId.length > 0) {
+          this.conversationOwnerSweepIds.add(childConversationId);
+          scoped = true;
+        }
+        const parentConversationId = record.parent_conversation_id;
+        if (typeof parentConversationId === 'string' && parentConversationId.length > 0) {
+          this.conversationOwnerSweepIds.add(parentConversationId);
+          scoped = true;
+        }
+      }
+      if (!scoped) {
+        this.conversationOwnerSweepAll = true;
+      }
+    }
+    return relevant;
   }
 
   private hostLivenessPath(hostBootId: string): string {
@@ -1243,7 +1520,7 @@ export class RuntimeDatabase {
             durationMs: performance.now() - startedAtMs
           });
         }
-        this.scheduleConversationOwnerSweep();
+        this.scheduleConversationOwnerSweep(message.result);
       }
       return;
     }

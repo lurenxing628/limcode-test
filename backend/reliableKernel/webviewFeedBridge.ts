@@ -37,6 +37,11 @@ import {
   type ReliableKernelTransientSnapshotRequestMessage
 } from '../../shared/reliableKernelClientFeed';
 import { toStructuredClonePlainData } from '../../shared/plainData';
+import {
+  getPrecomputedClientWireBytes,
+  isClientWirePlainMessage,
+  markClientWirePlainMessage
+} from './clientWireData';
 import { normalizePlainJson } from './plainJson';
 import {
   BridgeMessageType,
@@ -1124,7 +1129,16 @@ export class ReliableKernelWebviewFeedBridge {
           activeConversationId: client.meta.conversationId ?? null,
           send: (message) => {
             if (!client.closed && client.navigationGeneration === navigationGeneration) {
-              this.post(client, { ...message, navigationGeneration: String(navigationGeneration) });
+              const generationText = String(navigationGeneration);
+              const envelope = { ...message, navigationGeneration: generationText };
+              if (isClientWirePlainMessage(message)) {
+                const baseBytes = getPrecomputedClientWireBytes(message);
+                const envelopeBytes = baseBytes !== undefined
+                  ? baseBytes + 26 + generationText.length
+                  : undefined;
+                markClientWirePlainMessage(envelope, envelopeBytes);
+              }
+              this.post(client, envelope);
             }
           },
           onFailure: (error) => {
@@ -1163,7 +1177,9 @@ export class ReliableKernelWebviewFeedBridge {
       || message.type === RELIABLE_KERNEL_COLLABORATION_HISTORY_ERROR_MESSAGE;
     let plain: unknown;
     try {
-      plain = toStructuredClonePlainData(message, 'reliable kernel webview message');
+      plain = isClientWirePlainMessage(message)
+        ? message
+        : toStructuredClonePlainData(message, 'reliable kernel webview message');
     } catch (error) {
       this.onError(error, { clientId: client.clientId, operation: 'post' });
       if (requestResponseMessage && !client.closed) this.scheduleRecovery(client);
@@ -1320,7 +1336,7 @@ export class ReliableKernelWebviewFeedBridge {
         messageSeq: dataMessage.messageSeq,
         commitSeq: dataMessage.commitSeq,
         kind: dataMessage.kind,
-        bytes: wireBytes(plain),
+        bytes: getPrecomputedClientWireBytes(plain) ?? wireBytes(plain),
         changeCount: dataMessage.changeCount
       }
     });

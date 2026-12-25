@@ -337,12 +337,29 @@ export class ConversationRuntimeOwnerManager {
     return this.enqueue(id, () => this.releaseIfIdleLocked(id));
   }
 
+  /** Returns true when at least one locally owned conversation is unpinned or pending release. */
+  public hasUnpinnedOwned(): boolean {
+    if (this.pendingReleases.size > 0) return true;
+    for (const state of this.owned.values()) {
+      if (state.pins === 0) return true;
+    }
+    return false;
+  }
+
   /** Best-effort idle pass over locally owned conversations without activity pins. */
-  public async sweepIdle(): Promise<void> {
-    const candidates = [...this.owned.values()]
-      .filter((state) => state.pins === 0)
-      .map((state) => state.conversationId);
-    for (const id of new Set([...candidates, ...this.pendingReleases.keys()])) {
+  public async sweepIdle(candidateConversationIds?: ReadonlySet<string>): Promise<void> {
+    const ids = new Set<string>(this.pendingReleases.keys());
+    if (candidateConversationIds) {
+      for (const id of candidateConversationIds) {
+        const state = this.owned.get(id);
+        if (state && state.pins === 0) ids.add(id);
+      }
+    } else {
+      for (const state of this.owned.values()) {
+        if (state.pins === 0) ids.add(state.conversationId);
+      }
+    }
+    for (const id of ids) {
       if (this.closed) return;
       await this.enqueue(id, () => this.releaseIfIdleLocked(id)).catch(() => undefined);
     }

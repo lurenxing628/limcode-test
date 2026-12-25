@@ -2,6 +2,29 @@ import type { PlainData } from '../../shared/plainData';
 import { CLIENT_MODEL_REQUEST_SUMMARY_MAX_BYTES, CLIENT_WINDOW_RECORD_SUMMARY_MAX_BYTES } from './clientFeedBounds';
 import { projectModelRequestSummary } from './clientModelRequestSummary';
 
+/**
+ * In-process tag for messages already constructed exclusively from validated plain wire data
+ * (no bigint/Date/Map/Set/Buffer/cycles/class instances), optionally paired with exact UTF-8 JSON
+ * byte length so transport layers skip redundant tree cloning and JSON.stringify passes.
+ */
+const VALIDATED_PLAIN_WIRE_MESSAGES = new WeakSet<object>();
+const PRECOMPUTED_CLIENT_WIRE_BYTES = new WeakMap<object, number>();
+
+export function markClientWirePlainMessage(message: object, precomputedBytes?: number): void {
+  VALIDATED_PLAIN_WIRE_MESSAGES.add(message);
+  if (precomputedBytes !== undefined) {
+    PRECOMPUTED_CLIENT_WIRE_BYTES.set(message, precomputedBytes);
+  }
+}
+
+export function isClientWirePlainMessage(message: unknown): boolean {
+  return message !== null && typeof message === 'object' && VALIDATED_PLAIN_WIRE_MESSAGES.has(message);
+}
+
+export function getPrecomputedClientWireBytes(message: unknown): number | undefined {
+  return message !== null && typeof message === 'object' ? PRECOMPUTED_CLIENT_WIRE_BYTES.get(message) : undefined;
+}
+
 /** Converts database/runtime values to the exact plain representation sent to the Webview. */
 export function toClientWirePlain(value: unknown, ancestors = new WeakSet<object>()): PlainData {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
@@ -52,6 +75,7 @@ export function boundPlainClientRecordSummary(recordInput: Record<string, PlainD
     }
     return summary;
   }
+  if (withinClientWireByteUpperBound(record, CLIENT_WINDOW_RECORD_SUMMARY_MAX_BYTES)) return record;
   if (clientWireBytes(record) <= CLIENT_WINDOW_RECORD_SUMMARY_MAX_BYTES) return record;
   record = truncateStrings(record, 256) as Record<string, PlainData>;
   if (clientWireBytes(record) <= CLIENT_WINDOW_RECORD_SUMMARY_MAX_BYTES) return record;
@@ -61,6 +85,54 @@ export function boundPlainClientRecordSummary(recordInput: Record<string, PlainD
     if (essential.has(key) || key.endsWith('_id') || key.endsWith('_seq')) compact[key] = value;
   }
   return compact;
+}
+
+/**
+ * Sound conservative upper bound on UTF-8 JSON byte length (each UTF-16 code unit can expand to at
+ * most 6 ASCII bytes via `\uXXXX` escaping). When this bound is <= limit, the exact JSON byte length
+ * is guaranteed <= limit without allocating a serialized string.
+ */
+function withinClientWireByteUpperBound(value: PlainData, limit: number): boolean {
+  const budget = { remaining: limit };
+  return consumeUpperBound(value, budget);
+}
+
+function consumeUpperBound(value: PlainData, budget: { remaining: number }): boolean {
+  if (value === null) {
+    budget.remaining -= 4;
+    return budget.remaining >= 0;
+  }
+  if (typeof value === 'boolean') {
+    budget.remaining -= 5;
+    return budget.remaining >= 0;
+  }
+  if (typeof value === 'number') {
+    budget.remaining -= 25;
+    return budget.remaining >= 0;
+  }
+  if (typeof value === 'string') {
+    budget.remaining -= value.length * 6 + 2;
+    return budget.remaining >= 0;
+  }
+  if (Array.isArray(value)) {
+    budget.remaining -= 2 + value.length;
+    if (budget.remaining < 0) return false;
+    for (let index = 0; index < value.length; index += 1) {
+      if (!consumeUpperBound(value[index]!, budget)) return false;
+    }
+    return true;
+  }
+  budget.remaining -= 2;
+  if (budget.remaining < 0) return false;
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    const nested = value[key];
+    if (nested === undefined) continue;
+    budget.remaining -= key.length * 6 + 4;
+    if (budget.remaining < 0) return false;
+    if (!consumeUpperBound(nested, budget)) return false;
+  }
+  return true;
 }
 
 export function clientWireBytes(value: unknown): number {

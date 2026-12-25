@@ -47,6 +47,7 @@ import {
   boundClientRecordSummary as boundRecord,
   boundPlainClientRecordSummary,
   clientWireBytes as wireBytes,
+  markClientWirePlainMessage,
   settleClientWireResponseBytes,
   toClientWirePlain as toWirePlain
 } from './clientWireData';
@@ -105,6 +106,7 @@ interface PendingChangesBatch {
   commitSeq: string;
   changes: ReliableKernelClientChange[];
   bytes: number;
+  reservedMessageSeqLength: number;
 }
 
 type ClientScopedRuntimeChange = RuntimeChange & {
@@ -174,9 +176,10 @@ export class BoundedClientFeed {
   private readonly sessions = new Map<string, ClientFeedSession>();
   private readonly sharedSnapshotReads = new Map<string, Promise<Awaited<ReturnType<RuntimeDatabase['clientProjectionSnapshot']>>>>();
   private externalDataVersion: string | null = null;
-  private externalPollTimer: NodeJS.Timeout | null = null;
+  private externalPollUnsubscribe: (() => void) | null = null;
   private externalPollInitialization: Promise<void> | null = null;
   private externalPollInFlight = false;
+  private pendingExternalDataVersion: string | null = null;
 
   public constructor(private readonly database: RuntimeDatabase) {
     if (CLIENT_MAX_INFLIGHT_DATA_MESSAGES !== 1) {
@@ -443,9 +446,11 @@ export class BoundedClientFeed {
 
   private sendPendingNow(session: ClientFeedSession, pending: PendingChangesBatch): void {
     const message = this.createChangesMessage(session, pending.commitSeq, pending.changes);
+    const bytes = pending.bytes - pending.reservedMessageSeqLength + message.messageSeq.length;
+    markClientWirePlainMessage(message, bytes);
     this.sendQueuedNow(session, {
       message,
-      bytes: wireBytes(message),
+      bytes,
       commitSeq: pending.commitSeq
     });
   }
@@ -462,9 +467,11 @@ export class BoundedClientFeed {
     commitSeq: string,
     precomputedBytes?: number
   ): number {
+    const bytes = precomputedBytes ?? wireBytes(message);
+    markClientWirePlainMessage(message, bytes);
     const queued: QueuedDataMessage = {
       message,
-      bytes: precomputedBytes ?? wireBytes(message),
+      bytes,
       commitSeq
     };
     this.sendQueuedNow(session, queued);
@@ -1003,16 +1010,31 @@ export class BoundedClientFeed {
   }
 
   private async ensureExternalCommitPolling(): Promise<void> {
-    if (this.externalPollTimer) return;
+    if (this.externalPollUnsubscribe) return;
     if (!this.externalPollInitialization) {
       this.externalPollInitialization = (async () => {
         this.externalDataVersion = await this.database.externalDataVersion();
         await this.database.externalClientChanges(true);
-        if (this.sessions.size === 0 || this.externalPollTimer) return;
-        this.externalPollTimer = setInterval(() => {
-          void this.pollExternalCommits();
-        }, 1_000);
-        this.externalPollTimer.unref();
+        if (this.sessions.size === 0 || this.externalPollUnsubscribe) return;
+        if (typeof this.database.subscribeExternalDataVersion === 'function') {
+          this.externalPollUnsubscribe = this.database.subscribeExternalDataVersion(
+            (version) => {
+              void this.handleExternalDataVersion(version);
+            },
+            {
+              pollIntervalMs: 1_000,
+              onError: (error) => {
+                for (const session of [...this.sessions.values()]) this.closeFailedSession(session, error);
+              }
+            }
+          );
+        } else {
+          const timer = setInterval(() => {
+            void this.pollExternalCommits();
+          }, 1_000);
+          timer.unref();
+          this.externalPollUnsubscribe = () => clearInterval(timer);
+        }
       })().finally(() => {
         this.externalPollInitialization = null;
       });
@@ -1022,14 +1044,27 @@ export class BoundedClientFeed {
 
   private async pollExternalCommits(): Promise<void> {
     if (this.externalPollInFlight || this.sessions.size === 0) return;
-    this.externalPollInFlight = true;
     try {
       const nextVersion = await this.database.externalDataVersion();
-      if (this.externalDataVersion === null) {
-        this.externalDataVersion = nextVersion;
-        return;
-      }
-      if (nextVersion === this.externalDataVersion) return;
+      await this.handleExternalDataVersion(nextVersion);
+    } catch (error) {
+      for (const session of [...this.sessions.values()]) this.closeFailedSession(session, error);
+    }
+  }
+
+  private async handleExternalDataVersion(nextVersion: string): Promise<void> {
+    if (this.sessions.size === 0) return;
+    if (this.externalPollInFlight) {
+      this.pendingExternalDataVersion = nextVersion;
+      return;
+    }
+    if (this.externalDataVersion === null) {
+      this.externalDataVersion = nextVersion;
+      return;
+    }
+    if (nextVersion === this.externalDataVersion) return;
+    this.externalPollInFlight = true;
+    try {
       this.externalDataVersion = nextVersion;
       if (this.database.performanceMetrics) {
         this.database.recordPerformanceMetric({ kind: 'client_feed.external_change', sessionCount: this.sessions.size });
@@ -1076,14 +1111,20 @@ export class BoundedClientFeed {
       for (const session of [...this.sessions.values()]) this.closeFailedSession(session, error);
     } finally {
       this.externalPollInFlight = false;
+      const pending = this.pendingExternalDataVersion;
+      this.pendingExternalDataVersion = null;
+      if (pending !== null && pending !== this.externalDataVersion && this.sessions.size > 0) {
+        void this.handleExternalDataVersion(pending);
+      }
     }
   }
 
   private stopExternalCommitPollingIfIdle(): void {
     if (this.sessions.size > 0) return;
-    if (this.externalPollTimer) clearInterval(this.externalPollTimer);
-    this.externalPollTimer = null;
+    if (this.externalPollUnsubscribe) this.externalPollUnsubscribe();
+    this.externalPollUnsubscribe = null;
     this.externalDataVersion = null;
+    this.pendingExternalDataVersion = null;
     this.database.resetExternalClientChanges();
   }
 }
@@ -1123,17 +1164,18 @@ function pendingChangesBatch(
   changes: ReliableKernelClientChange[]
 ): PendingChangesBatch {
   const commitSeq = requireDecimal(commitSeqInput, 'commitSeq');
+  const reservedMessageSeq = (session.nextMessageSeq + BigInt(CLIENT_MAX_QUEUED_BATCHES + 1)).toString();
   const bytes = wireBytes({
     type: RELIABLE_KERNEL_CHANGES_MESSAGE,
     sessionId: session.sessionId,
     hostBootId: session.hostBootId,
     // Unsent batches have no transport sequence. Reserve every sequence digit reachable while the
     // bounded queue drains, without consuming a sequence that the Webview could observe as a gap.
-    messageSeq: (session.nextMessageSeq + BigInt(CLIENT_MAX_QUEUED_BATCHES + 1)).toString(),
+    messageSeq: reservedMessageSeq,
     commitSeq,
     changes
   });
-  return { commitSeq, changes, bytes };
+  return { commitSeq, changes, bytes, reservedMessageSeqLength: reservedMessageSeq.length };
 }
 
 /** Fixed keyset pagination facade; offset and mutable sort keys are not accepted. */
@@ -1234,6 +1276,7 @@ const FILE_DIFF_DETAIL_CACHE_ENTRIES = 16;
 const FILE_DIFF_DETAIL_CACHE_BYTES = 4 * 1024 * 1024;
 const PROCESS_DETAIL_INDEX_CACHE_ENTRIES = 8;
 const MESSAGE_CONTENT_METADATA_CACHE_ENTRIES = 1_024;
+const IMMUTABLE_DETAIL_JSON_CACHE_ENTRIES = 512;
 const TURN_INTENT_PREVIEW_TEXT_CHARACTERS = 512;
 const TURN_INTENT_SOURCE_LABEL_CHARACTERS = 240;
 const TURN_INTENT_SOURCE_ARGUMENTS_MAX_BYTES = 64 * 1024;
@@ -1256,6 +1299,9 @@ export class ClientDetailReader {
     domain: 'MessageRevision' | 'ContentObject'; id: string; waiters: MessageContentMetadataWaiter[]
   }>();
   private messageContentMetadataFlushScheduled = false;
+  /** Immutable recipe/compression presentations keyed by ContentObject ID(s); scope is still verified per read. */
+  private readonly modelRequestPurposeCache = new Map<string, Buffer>();
+  private readonly compressionPresentationCache = new Map<string, Buffer>();
   private reconcileProcessOutput: ((processId: string) => Promise<ProcessDetailReconciliation>) | undefined;
 
   public constructor(
@@ -1343,7 +1389,23 @@ export class ClientDetailReader {
     conversationId?: string | null, expectedTotalBytes?: number): Promise<ClientDetailChunk> {
     const presentation = await this.requireExisting('RuntimeDeliveryAnswerPresentation', recordId);
     if (!conversationId || presentation.conversation_id !== conversationId) throw new Error('Accepted answer is outside the requesting Conversation.');
-    const body = await this.requireExisting('ContentObject', String(presentation.body_content_object_id)) as ContentObjectMetadata;
+    const bodyObjectId = String(presentation.body_content_object_id);
+    const hasChildConversation = typeof presentation.child_conversation_id === 'string';
+    const needsEffectiveInputLinks = presentation.body_representation === 'effective-input';
+    const lookupReads = [
+      DOMAIN_REPOSITORIES.domain('ContentObject').get(bodyObjectId),
+      ...(hasChildConversation ? [DOMAIN_REPOSITORIES.domain('Conversation').get(presentation.child_conversation_id as string)] : []),
+      ...(needsEffectiveInputLinks ? [DOMAIN_REPOSITORIES.domain('RuntimeDeliveryInputLink').list({
+        where: { delivery_id: String(presentation.delivery_id) },
+        limit: 2
+      })] : [])
+    ];
+    const lookupBarrier = await this.database.snapshot(lookupReads);
+    const body = lookupBarrier.snapshot[0] as ContentObjectMetadata | null;
+    if (!body) throw new Error(`ContentObject ${bodyObjectId} does not exist.`);
+    let nextIndex = 1;
+    const childConversationRow = hasChildConversation ? lookupBarrier.snapshot[nextIndex++] as DomainRow | null : null;
+    const prefetchedInputLinks = needsEffectiveInputLinks ? lookupBarrier.snapshot[nextIndex++] as DomainRow[] : undefined;
     const expected = { submissionId: String(presentation.submission_id) };
     let range: { chunk: Buffer; totalBytes: number };
     if (presentation.body_representation === 'historical-runtime-envelope') {
@@ -1355,7 +1417,7 @@ export class ClientDetailReader {
     } else if (logicalMessageContentType(body.content_type) === 'application/vnd.limcode.message+json' && presentation.body_representation === 'effective-input') {
       // The input's exact normalized text already exists in its committed Context. Read it lazily
       // instead of reparsing or duplicating a potentially large raw MessageContent payload.
-      const links = await this.listRows('RuntimeDeliveryInputLink', { delivery_id: String(presentation.delivery_id) }, 2);
+      const links = prefetchedInputLinks ?? await this.listRows('RuntimeDeliveryInputLink', { delivery_id: String(presentation.delivery_id) }, 2);
       const sources = links.length === 1 ? await this.listRows('ContextSegmentSource', {
         source_kind: 'runtime_context', source_id: String(links[0].pending_turn_input_id), source_revision: 0n
       }, 2) : [];
@@ -1371,8 +1433,7 @@ export class ClientDetailReader {
       range = await this.contentStore.readChunk(body, offset, maximum);
     }
     if (expectedTotalBytes !== undefined && expectedTotalBytes !== range.totalBytes) throw new Error('Accepted answer immutable detail length changed.');
-    const peerState = typeof presentation.child_conversation_id !== 'string' ? 'unknown'
-      : await this.maybeGet('Conversation', presentation.child_conversation_id) ? 'known' : 'deleted';
+    const peerState = !hasChildConversation ? 'unknown' : childConversationRow ? 'known' : 'deleted';
     const result = { ...buildDetailChunk(recordId, offset, range.chunk, range.totalBytes), peerState } as ClientDetailChunk;
     settleClientWireResponseBytes(result);
     if (result.responseBytes > CLIENT_DETAIL_MAX_RESPONSE_BYTES) throw new Error('Accepted answer detail exceeds its wire bound.');
@@ -1528,6 +1589,20 @@ export class ClientDetailReader {
     if (!Number.isSafeInteger(currentTotalBytes)) {
       throw new RangeError('Process stream length exceeds the pageable detail protocol integer range.');
     }
+    if (expectedTotalBytes === undefined && offset === 0 && currentTotalBytes <= maxRawBytes) {
+      const fullBytes = currentTotalBytes === 0
+        ? Buffer.alloc(0)
+        : await this.readProcessStreamRange(
+            processId,
+            index[streamKind],
+            durableBytes,
+            liveBytes,
+            0,
+            currentTotalBytes
+          );
+      const totalBytes = currentTotalBytes - incompleteUtf8TailLength(fullBytes.subarray(Math.max(0, fullBytes.byteLength - 4)));
+      return buildDetailChunk(processId, 0, fullBytes.subarray(0, totalBytes), totalBytes);
+    }
     const renderableTotalBytes = expectedTotalBytes ?? currentTotalBytes - incompleteUtf8TailLength(
       await this.readProcessStreamRange(
         processId,
@@ -1566,23 +1641,31 @@ export class ClientDetailReader {
   ): Promise<Buffer> {
     let cursor = offset;
     let remaining = byteLength;
-    const parts: Buffer[] = [];
+    const slices: Array<{ entry: ProcessStreamChunkIndexEntry; contentObjectId: string; localOffset: number; take: number }> = [];
     let chunkIndex = firstChunkEndingAfter(entries, cursor);
     while (remaining > 0 && cursor < durableBytes && chunkIndex < entries.length) {
       const entry = entries[chunkIndex++]!;
       const localOffset = Math.max(0, cursor - entry.offset);
       const take = Math.min(entry.byteLength - localOffset, durableBytes - cursor, remaining);
-      const metadata = await this.requireExisting(
-        'ContentObject',
-        requirePhaseFId(entry.row.content_object_id, 'ProcessOutputChunk.content_object_id')
-      ) as ContentObjectMetadata;
-      const range = await this.contentStore.readChunk(metadata, localOffset, take);
-      if (range.totalBytes !== entry.byteLength || range.chunk.byteLength !== take) {
-        throw new Error(`ProcessOutputChunk ${String(entry.row.id)} CAS range is incomplete.`);
-      }
-      parts.push(range.chunk);
+      const contentObjectId = requirePhaseFId(entry.row.content_object_id, 'ProcessOutputChunk.content_object_id');
+      slices.push({ entry, contentObjectId, localOffset, take });
       cursor += take;
       remaining -= take;
+    }
+    const parts: Buffer[] = [];
+    if (slices.length > 0) {
+      const metadataById = await this.loadContentObjectsBatch(slices.map((slice) => slice.contentObjectId));
+      const ranges = await Promise.all(
+        slices.map(async (slice) => {
+          const metadata = metadataById.get(slice.contentObjectId)!;
+          const range = await this.contentStore.readChunk(metadata, slice.localOffset, slice.take);
+          if (range.totalBytes !== slice.entry.byteLength || range.chunk.byteLength !== slice.take) {
+            throw new Error(`ProcessOutputChunk ${String(slice.entry.row.id)} CAS range is incomplete.`);
+          }
+          return range.chunk;
+        })
+      );
+      parts.push(...ranges);
     }
     if (remaining > 0) {
       const liveOffset = cursor - durableBytes;
@@ -1597,6 +1680,40 @@ export class ClientDetailReader {
       throw new Error(`Process ${processId} stream snapshot is not continuous.`);
     }
     return Buffer.concat(parts, byteLength);
+  }
+
+  private async loadContentObjectsBatch(ids: readonly string[]): Promise<Map<string, ContentObjectMetadata>> {
+    const result = new Map<string, ContentObjectMetadata>();
+    const missing: string[] = [];
+    for (const id of new Set(ids)) {
+      const key = `ContentObject\0${id}`;
+      const cached = this.messageContentMetadata.get(key);
+      if (cached) {
+        this.messageContentMetadata.delete(key);
+        this.messageContentMetadata.set(key, cached);
+        result.set(id, cached);
+      } else {
+        missing.push(id);
+      }
+    }
+    if (missing.length > 0) {
+      const repo = DOMAIN_REPOSITORIES.domain('ContentObject');
+      const barrier = await this.database.snapshot(missing.map((id) => repo.get(id)));
+      for (let index = 0; index < missing.length; index += 1) {
+        const id = missing[index]!;
+        const row = barrier.snapshot[index] as ContentObjectMetadata | null;
+        if (!row) throw new Error(`ContentObject ${id} does not exist.`);
+        const key = `ContentObject\0${id}`;
+        this.messageContentMetadata.delete(key);
+        this.messageContentMetadata.set(key, row);
+        if (this.messageContentMetadata.size > MESSAGE_CONTENT_METADATA_CACHE_ENTRIES) {
+          const oldest = this.messageContentMetadata.keys().next().value;
+          if (oldest !== undefined) this.messageContentMetadata.delete(oldest);
+        }
+        result.set(id, row);
+      }
+    }
+    return result;
   }
 
   private reconcileProcessOutputForDetail(processId: string): Promise<ProcessDetailReconciliation> {
@@ -1735,22 +1852,49 @@ export class ClientDetailReader {
     conversationId?: string | null
   ): Promise<Buffer> {
     const request = await this.requireExisting('ModelRequest', recordId);
+    const recipeObjectId = requirePhaseFId(request.recipe_object_id, 'ModelRequest.recipe_object_id');
+    const cached = this.modelRequestPurposeCache.get(recipeObjectId);
     if (conversationId !== undefined) {
       const scopedConversationId = conversationId === null
         ? null
         : requirePhaseFId(conversationId, 'detail.conversationId');
-      const turn = await this.requireExisting(
-        'Turn',
-        requirePhaseFId(request.turn_id, 'ModelRequest.turn_id')
-      );
+      const turnId = requirePhaseFId(request.turn_id, 'ModelRequest.turn_id');
+      if (cached) {
+        const turn = await this.requireExisting('Turn', turnId);
+        if (!scopedConversationId || turn.conversation_id !== scopedConversationId) {
+          throw new Error(`ModelRequest ${recordId} is not visible in the active Conversation.`);
+        }
+        this.modelRequestPurposeCache.delete(recipeObjectId);
+        this.modelRequestPurposeCache.set(recipeObjectId, cached);
+        return cached;
+      }
+      const barrier = await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
+        DOMAIN_REPOSITORIES.domain('ContentObject').get(recipeObjectId)
+      ]);
+      const turn = barrier.snapshot[0] as DomainRow | null;
+      if (!turn) throw new Error(`Turn ${turnId} does not exist.`);
       if (!scopedConversationId || turn.conversation_id !== scopedConversationId) {
         throw new Error(`ModelRequest ${recordId} is not visible in the active Conversation.`);
       }
+      const recipeObject = barrier.snapshot[1] as ContentObjectMetadata | null;
+      if (!recipeObject) throw new Error(`ContentObject ${recipeObjectId} does not exist.`);
+      return await this.decodeAndCacheModelRequestPurpose(recordId, recipeObjectId, recipeObject);
     }
-    const recipeObject = await this.requireExisting(
-      'ContentObject',
-      requirePhaseFId(request.recipe_object_id, 'ModelRequest.recipe_object_id')
-    ) as ContentObjectMetadata;
+    if (cached) {
+      this.modelRequestPurposeCache.delete(recipeObjectId);
+      this.modelRequestPurposeCache.set(recipeObjectId, cached);
+      return cached;
+    }
+    const recipeObject = await this.requireExisting('ContentObject', recipeObjectId) as ContentObjectMetadata;
+    return await this.decodeAndCacheModelRequestPurpose(recordId, recipeObjectId, recipeObject);
+  }
+
+  private async decodeAndCacheModelRequestPurpose(
+    recordId: string,
+    recipeObjectId: string,
+    recipeObject: ContentObjectMetadata
+  ): Promise<Buffer> {
     const recipeBytes = await this.contentStore.read(recipeObject);
     let parsed: unknown;
     try {
@@ -1762,41 +1906,50 @@ export class ClientDetailReader {
       throw new Error(`ModelRequest ${recordId} recipe must be a JSON object.`);
     }
     const recipe = parsed as Record<string, unknown>;
+    let encoded: Buffer;
     if (recipe.kind !== 'reliable-context-compression') {
-      return Buffer.from(JSON.stringify({ kind: 'model' }), 'utf8');
+      encoded = Buffer.from(JSON.stringify({ kind: 'model' }), 'utf8');
+    } else {
+      const trigger = recipe.trigger;
+      const requestKind = recipe.requestKind;
+      if (
+        (trigger !== 'auto' && trigger !== 'manual')
+        || (requestKind !== 'context_compression_pre' && requestKind !== 'context_compression_manual')
+        || (trigger === 'auto') !== (requestKind === 'context_compression_pre')
+      ) {
+        throw new Error(`Compression ModelRequest ${recordId} has inconsistent trigger metadata.`);
+      }
+      const methodKind = requireCompressionMethodKind(recipe.compressionMethodKind);
+      const sourceSegmentCount = runtimeNonNegativeSafeInteger(
+        recipe.sourceSegmentCount as PlainData | undefined,
+        'compression recipe.sourceSegmentCount'
+      );
+      if (sourceSegmentCount === 0) {
+        throw new Error(`Compression ModelRequest ${recordId} has no source segments.`);
+      }
+      encoded = Buffer.from(JSON.stringify(toWirePlain({
+        kind: 'context_compression',
+        trigger,
+        requestKind,
+        blockId: requirePhaseFId(recipe.blockId, 'compression recipe.blockId'),
+        methodKind,
+        sourceSegmentCount,
+        ...(optionalCompressionTriggerReason(recipe.triggerReason) ? {
+          triggerReason: optionalCompressionTriggerReason(recipe.triggerReason)
+        } : {}),
+        ...(optionalCompressionTokenSource(recipe.triggerTokenSource) ? {
+          triggerTokenSource: optionalCompressionTokenSource(recipe.triggerTokenSource)
+        } : {}),
+        ...compressionPresentationTokens(recipe)
+      })), 'utf8');
     }
-    const trigger = recipe.trigger;
-    const requestKind = recipe.requestKind;
-    if (
-      (trigger !== 'auto' && trigger !== 'manual')
-      || (requestKind !== 'context_compression_pre' && requestKind !== 'context_compression_manual')
-      || (trigger === 'auto') !== (requestKind === 'context_compression_pre')
-    ) {
-      throw new Error(`Compression ModelRequest ${recordId} has inconsistent trigger metadata.`);
+    this.modelRequestPurposeCache.delete(recipeObjectId);
+    this.modelRequestPurposeCache.set(recipeObjectId, encoded);
+    if (this.modelRequestPurposeCache.size > IMMUTABLE_DETAIL_JSON_CACHE_ENTRIES) {
+      const oldest = this.modelRequestPurposeCache.keys().next().value;
+      if (oldest !== undefined) this.modelRequestPurposeCache.delete(oldest);
     }
-    const methodKind = requireCompressionMethodKind(recipe.compressionMethodKind);
-    const sourceSegmentCount = runtimeNonNegativeSafeInteger(
-      recipe.sourceSegmentCount as PlainData | undefined,
-      'compression recipe.sourceSegmentCount'
-    );
-    if (sourceSegmentCount === 0) {
-      throw new Error(`Compression ModelRequest ${recordId} has no source segments.`);
-    }
-    return Buffer.from(JSON.stringify(toWirePlain({
-      kind: 'context_compression',
-      trigger,
-      requestKind,
-      blockId: requirePhaseFId(recipe.blockId, 'compression recipe.blockId'),
-      methodKind,
-      sourceSegmentCount,
-      ...(optionalCompressionTriggerReason(recipe.triggerReason) ? {
-        triggerReason: optionalCompressionTriggerReason(recipe.triggerReason)
-      } : {}),
-      ...(optionalCompressionTokenSource(recipe.triggerTokenSource) ? {
-        triggerTokenSource: optionalCompressionTokenSource(recipe.triggerTokenSource)
-      } : {}),
-      ...compressionPresentationTokens(recipe)
-    })), 'utf8');
+    return encoded;
   }
 
   /** Small collapsed-card metadata; summary contents remain in the pageable detail authority. */
@@ -1804,14 +1957,27 @@ export class ClientDetailReader {
     recordId: string,
     conversationId?: string | null
   ): Promise<Buffer> {
-    const [titleObjectId, summaryObjectId] = await Promise.all([
-      this.compressionObjectId(recordId, 'title_object_id', conversationId),
-      this.compressionObjectId(recordId, 'summary_object_id', conversationId)
-    ]);
-    const [titleObject, summaryObject] = await Promise.all([
-      this.requireExisting('ContentObject', titleObjectId),
-      this.requireExisting('ContentObject', summaryObjectId)
-    ]) as [ContentObjectMetadata, ContentObjectMetadata];
+    const block = await this.requireExisting('CompressionBlock', recordId);
+    if (conversationId !== undefined) {
+      const scopedConversationId = conversationId === null
+        ? null
+        : requirePhaseFId(conversationId, 'detail.conversationId');
+      if (!scopedConversationId || block.conversation_id !== scopedConversationId) {
+        throw new Error(`CompressionBlock ${recordId} is not visible in the active Conversation.`);
+      }
+    }
+    const titleObjectId = requirePhaseFId(block.title_object_id, 'CompressionBlock.title_object_id');
+    const summaryObjectId = requirePhaseFId(block.summary_object_id, 'CompressionBlock.summary_object_id');
+    const cacheKey = `${titleObjectId}\0${summaryObjectId}`;
+    const cached = this.compressionPresentationCache.get(cacheKey);
+    if (cached) {
+      this.compressionPresentationCache.delete(cacheKey);
+      this.compressionPresentationCache.set(cacheKey, cached);
+      return cached;
+    }
+    const contentObjects = await this.loadContentObjectsBatch([titleObjectId, summaryObjectId]);
+    const titleObject = contentObjects.get(titleObjectId)!;
+    const summaryObject = contentObjects.get(summaryObjectId)!;
     const [titleBytes, summaryBytes] = await Promise.all([
       this.contentStore.read(titleObject),
       this.contentStore.read(summaryObject)
@@ -1834,7 +2000,7 @@ export class ClientDetailReader {
     }
     const triggerReason = optionalCompressionTriggerReason(summary.triggerReason);
     const triggerTokenSource = optionalCompressionTokenSource(summary.triggerTokenSource);
-    return Buffer.from(JSON.stringify(toWirePlain({
+    const encoded = Buffer.from(JSON.stringify(toWirePlain({
       title,
       trigger,
       methodKind: requireCompressionMethodKind(summary.methodKind),
@@ -1843,6 +2009,13 @@ export class ClientDetailReader {
       ...compressionPresentationTokens(summary),
       ...(compressionResultSizeCounted(summary) ? {} : { resultSizeUncounted: true })
     })), 'utf8');
+    this.compressionPresentationCache.delete(cacheKey);
+    this.compressionPresentationCache.set(cacheKey, encoded);
+    if (this.compressionPresentationCache.size > IMMUTABLE_DETAIL_JSON_CACHE_ENTRIES) {
+      const oldest = this.compressionPresentationCache.keys().next().value;
+      if (oldest !== undefined) this.compressionPresentationCache.delete(oldest);
+    }
+    return encoded;
   }
 
   private async materializeFileChangeDiff(recordId: string): Promise<Buffer> {
@@ -2048,9 +2221,14 @@ export class ClientDetailReader {
     if (inbox.source_kind === 'process_receipt') {
       const receipt = await this.requireExisting('ProcessReceipt', sourceId);
       const processId = requirePhaseFId(receipt.process_id, 'ProcessReceipt.process_id');
-      const process = await this.requireExisting('Process', processId);
-      const origins = await this.listRows('ProcessOriginLink', { process_id: processId }, 2);
-      if (origins.length !== 1) throw new Error(`Process ${processId} must have one ProcessOriginLink.`);
+      const processBarrier = await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('Process').get(processId),
+        DOMAIN_REPOSITORIES.domain('ProcessOriginLink').list({ where: { process_id: processId }, limit: 2 })
+      ]);
+      const process = processBarrier.snapshot[0] as DomainRow | null;
+      if (!process) throw new Error(`Process ${processId} does not exist.`);
+      const origins = processBarrier.snapshot[1] as DomainRow[];
+      if (!Array.isArray(origins) || origins.length !== 1) throw new Error(`Process ${processId} must have one ProcessOriginLink.`);
       const toolCallId = requirePhaseFId(origins[0]!.tool_call_id, 'ProcessOriginLink.tool_call_id');
       const toolCall = await this.requireExisting('ToolCall', toolCallId);
       const commandPreview = await this.runtimeProcessCommandPreview(toolCall);
@@ -2073,13 +2251,21 @@ export class ClientDetailReader {
       };
     }
     if (inbox.source_kind === 'collaboration_message') {
-      const message = await this.requireExisting('CollaborationMessage', sourceId);
-      if (message.mode !== 'message' && message.mode !== 'followup') throw new Error('Invalid CollaborationMessage mode.');
-      const [sources, payloads, targets] = await Promise.all([
-        this.listRows('CollaborationMessageSourceLink', { message_id: sourceId }, 2),
-        this.listRows('CollaborationMessagePayloadLink', { message_id: sourceId }, 2),
-        this.listRows('CollaborationMessageTargetLink', { message_id: sourceId, inbox_item_id: inboxItemId }, 2)
+      const collabBarrier = await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('CollaborationMessage').get(sourceId),
+        DOMAIN_REPOSITORIES.domain('CollaborationMessageSourceLink').list({ where: { message_id: sourceId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('CollaborationMessagePayloadLink').list({ where: { message_id: sourceId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('CollaborationMessageTargetLink').list({
+          where: { message_id: sourceId, inbox_item_id: inboxItemId },
+          limit: 2
+        })
       ]);
+      const message = collabBarrier.snapshot[0] as DomainRow | null;
+      if (!message) throw new Error(`CollaborationMessage ${sourceId} does not exist.`);
+      if (message.mode !== 'message' && message.mode !== 'followup') throw new Error('Invalid CollaborationMessage mode.');
+      const sources = collabBarrier.snapshot[1] as DomainRow[];
+      const payloads = collabBarrier.snapshot[2] as DomainRow[];
+      const targets = collabBarrier.snapshot[3] as DomainRow[];
       if (sources.length !== 1 || payloads.length !== 1 || targets.length !== 1) {
         throw new Error('Collaboration message preview requires exact source, payload and destination links.');
       }
@@ -2095,7 +2281,13 @@ export class ClientDetailReader {
     if (inbox.source_kind !== 'answer_submission') {
       throw new Error(`RuntimeInboxItem ${inboxItemId} has unsupported source kind ${String(inbox.source_kind)}.`);
     }
-    const submission = await this.requireExisting('AnswerSubmission', sourceId);
+    const submissionBarrier = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('AnswerSubmission').get(sourceId),
+      DOMAIN_REPOSITORIES.domain('AnswerPayload').list({ where: { submission_id: sourceId }, limit: 2 })
+    ]);
+    const submission = submissionBarrier.snapshot[0] as DomainRow | null;
+    if (!submission) throw new Error(`AnswerSubmission ${sourceId} does not exist.`);
+    const payloads = submissionBarrier.snapshot[1] as DomainRow[];
     const bridge = await this.requireExisting(
       'AnswerBridge',
       requirePhaseFId(submission.answer_bridge_id, 'AnswerSubmission.answer_bridge_id')
@@ -2116,7 +2308,6 @@ export class ClientDetailReader {
     if (agentLinks.length !== 1) {
       throw new Error(`Child Conversation ${childConversationId} must have one default AgentConversationLink.`);
     }
-    const payloads = await this.listRows('AnswerPayload', { submission_id: sourceId }, 2);
     if (payloads.length !== 1) throw new Error(`AnswerSubmission ${sourceId} must have one AnswerPayload.`);
     const outcome = answerSubmissionClientOutcome(submission, childExecutionId);
     const title = payloads[0]!.title === null
