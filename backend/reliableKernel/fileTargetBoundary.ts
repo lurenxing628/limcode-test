@@ -3,7 +3,18 @@ import { constants, type BigIntStats } from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { createCachedProcessClassifier, delay, isolateDeadClaimRecord, ownProcessStartIdentity, readClaimRecord, releaseClaimRecord, tryPublishClaimRecord } from './runtimeClaimPrimitives';
+import {
+  claimGenerationPath,
+  createCachedProcessClassifier,
+  delay,
+  isMissingError,
+  isolateDeadClaimRecord,
+  ownProcessStartIdentity,
+  ownProcessStartIdentityAsync,
+  readClaimRecord,
+  releaseClaimRecord,
+  tryPublishClaimRecord
+} from './runtimeClaimPrimitives';
 import { isCanonicalPathInside, isSamePath } from '../capabilities/filesystem/pathContainment';
 import { realPath } from '../capabilities/filesystem/realPath';
 
@@ -284,14 +295,52 @@ function parseFileMutationClaim(value: unknown): FileMutationClaim | undefined {
   } catch { return undefined; }
 }
 
+const ORPHAN_ACTIVE_CLAIM_STALE_MS = 5_000;
+
+async function tryIsolateOrphanActiveClaimDirectory(claimPath: string): Promise<boolean> {
+  let stat;
+  try {
+    stat = await fs.lstat(claimPath);
+  } catch (error) {
+    if (isMissingError(error)) return true;
+    throw error;
+  }
+  if (!stat.isDirectory()) return false;
+  try {
+    await fs.lstat(path.join(claimPath, 'owner.json'));
+    // owner.json is present (malformed/unreadable/non-file): fail closed rather than isolating.
+    return false;
+  } catch (error) {
+    if (!isMissingError(error)) return false;
+  }
+  let entries: string[];
+  try {
+    entries = await fs.readdir(claimPath);
+  } catch (error) {
+    if (isMissingError(error)) return true;
+    return false;
+  }
+  const ageMs = Math.max(0, Date.now() - Math.max(stat.mtimeMs, stat.ctimeMs));
+  if (entries.length > 0 && ageMs < ORPHAN_ACTIVE_CLAIM_STALE_MS) return false;
+  const isolatedPath = claimGenerationPath(claimPath, `orphan-${randomUUID().slice(0, 8)}`);
+  try {
+    await fs.rename(claimPath, isolatedPath);
+    return true;
+  } catch (error) {
+    if (isMissingError(error)) return true;
+    return false;
+  }
+}
+
 async function withWorkspaceMutationClaim<T>(roots: FilePlanningRoot[], run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   // Coordination artifacts are ephemeral and never modify an approved workspace or Runtime schema.
   const namespace = path.join(os.tmpdir(), `limcode-file-mutations-${process.getuid?.() ?? 'user'}`);
   const activeDirectory = path.join(namespace, 'active');
   await fs.mkdir(activeDirectory, { recursive: true, mode: 0o700 });
+  const ownIdentity = await ownProcessStartIdentityAsync();
   const ownerToken = randomUUID();
   const claimPath = path.join(activeDirectory, ownerToken);
-  const metadata = mutationClaim('file-mutation-active', roots, ownerToken);
+  const metadata = mutationClaim('file-mutation-active', roots, ownerToken, ownIdentity);
   const invalid = () => new FilePathConflictError('File mutation lock owner cannot be verified; refusing lock admission.');
   const classify = createCachedProcessClassifier();
   const deadline = Date.now() + 30_000;
@@ -306,7 +355,15 @@ async function withWorkspaceMutationClaim<T>(roots: FilePlanningRoot[], run: () 
         // Candidates and fenced generation tombstones are never authoritative active claims.
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(name)) continue;
         const otherPath = path.join(activeDirectory, name);
-        const other = await readClaimRecord(otherPath, 'owner.json', parseFileMutationClaim, invalid);
+        let other: FileMutationClaim | undefined;
+        try {
+          other = await readClaimRecord(otherPath, 'owner.json', parseFileMutationClaim, invalid);
+        } catch (error) {
+          if (error instanceof FilePathConflictError && await tryIsolateOrphanActiveClaimDirectory(otherPath)) {
+            continue;
+          }
+          throw error;
+        }
         if (!other) continue;
         if (other.kind !== 'file-mutation-active' || other.ownerToken !== name) throw invalid();
         const overlap = other.roots.some(left => roots.some(right => mutationPathsOverlap(left.canonicalPath, right.canonicalPath)));
@@ -341,9 +398,14 @@ async function withWorkspaceMutationClaim<T>(roots: FilePlanningRoot[], run: () 
   }
 }
 
-function mutationClaim(kind: FileMutationClaim['kind'], roots: FilePlanningRoot[], ownerToken = randomUUID()): FileMutationClaim {
+function mutationClaim(
+  kind: FileMutationClaim['kind'],
+  roots: FilePlanningRoot[],
+  ownerToken = randomUUID(),
+  ownIdentity = ownProcessStartIdentity()
+): FileMutationClaim {
   return { kind, ownerToken, processId: process.pid, roots,
-    ...(ownProcessStartIdentity() ? { processStartIdentity: ownProcessStartIdentity() } : {}) };
+    ...(ownIdentity ? { processStartIdentity: ownIdentity } : {}) };
 }
 
 /** Only registry admission/release holds this global claim; workspace reads and writes never do. */
@@ -352,21 +414,33 @@ async function withMutationAdmission<T>(namespace: string, deadline: number, sig
   // locally so they cannot flood filesystem workers or starve cleanup with competing publishes.
   return withLocalMutationTurn(pendingAdmissions, [namespace], async () => {
     const claimPath = path.join(namespace, 'admission');
-    const metadata = mutationClaim('file-mutation-admission', []);
+    const ownIdentity = await ownProcessStartIdentityAsync();
+    const metadata = mutationClaim('file-mutation-admission', [], undefined, ownIdentity);
     const invalid = () => new FilePathConflictError('File mutation admission owner cannot be verified.');
     const classify = createCachedProcessClassifier();
+    let lastDeadToken: string | undefined;
+    let consecutiveMissing = 0;
     for (;;) {
       signal?.throwIfAborted();
       if (await tryPublishClaimRecord(claimPath, 'owner.json', JSON.stringify(metadata))) break;
       const owner = await readClaimRecord(claimPath, 'owner.json', parseFileMutationClaim, invalid);
-      if (!owner) continue;
+      if (!owner) {
+        if (Date.now() >= deadline) throw new FilePathConflictError('Timed out waiting for file mutation admission.');
+        if (++consecutiveMissing > 1) await delay(25);
+        continue;
+      }
+      consecutiveMissing = 0;
       if (owner.kind !== 'file-mutation-admission') throw invalid();
       const state = await classify(owner.processId, owner.processStartIdentity);
       if (state === 'unknown') throw invalid();
       if (state === 'dead') {
         await isolateDeadClaimRecord(claimPath, 'owner.json', owner.ownerToken, parseFileMutationClaim, invalid);
+        if (Date.now() >= deadline) throw new FilePathConflictError('Timed out waiting for file mutation admission.');
+        if (lastDeadToken === owner.ownerToken) await delay(25);
+        lastDeadToken = owner.ownerToken;
         continue;
       }
+      lastDeadToken = undefined;
       if (Date.now() >= deadline) throw new FilePathConflictError('Timed out waiting for file mutation admission.');
       await delay(25);
     }

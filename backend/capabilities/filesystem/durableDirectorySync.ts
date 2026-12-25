@@ -1,19 +1,33 @@
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 
-const WINDOWS_UNSUPPORTED_DIRECTORY_SYNC_CODES = new Set(['EPERM', 'EINVAL', 'ENOTSUP']);
+const WINDOWS_UNSUPPORTED_DIRECTORY_SYNC_CODES = new Set([
+  'EPERM',
+  'EACCES',
+  'EISDIR',
+  'EINVAL',
+  'EBADF',
+  'ENOTSUP'
+]);
 
 /**
  * Flushes directory metadata after an atomic publish.
  *
- * Windows does not reliably support fsync on directory handles. Only that platform-specific,
- * directory-only limitation is tolerated; ordinary file fsync remains the caller's strict duty.
+ * Windows does not reliably support opening or fsyncing directory handles. Only that
+ * platform-specific, directory-only limitation is tolerated; ordinary file fsync remains the
+ * caller's strict duty.
  */
 export async function syncDirectoryDurably(
   directoryPath: string,
   onSynced?: () => void
 ): Promise<boolean> {
-  const handle = await fsp.open(directoryPath, 'r');
+  let handle: fsp.FileHandle;
+  try {
+    handle = await fsp.open(directoryPath, 'r');
+  } catch (error) {
+    if (isUnsupportedWindowsDirectorySyncError(error)) return false;
+    throw error;
+  }
   try {
     try {
       await handle.sync();
@@ -33,7 +47,13 @@ export function syncDirectoryDurablySync(
   directoryPath: string,
   onSynced?: () => void
 ): boolean {
-  const descriptor = fs.openSync(directoryPath, 'r');
+  let descriptor: number;
+  try {
+    descriptor = fs.openSync(directoryPath, 'r');
+  } catch (error) {
+    if (isUnsupportedWindowsDirectorySyncError(error)) return false;
+    throw error;
+  }
   try {
     try {
       fs.fsyncSync(descriptor);

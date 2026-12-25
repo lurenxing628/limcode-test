@@ -33,6 +33,7 @@ import {
 import {
   ConversationHostIneligibleError,
   isConversationRuntimeOwnerBusyError,
+  isConversationRuntimeOwnerClaimError,
   type ConversationRuntimeEligibleClaimResult,
   type ConversationRuntimeExecutionEligibility,
   type ConversationRuntimeOwnerManager
@@ -3247,9 +3248,29 @@ export class ReliableConversationRunner {
   ): Promise<ConversationRuntimeEligibleClaimResult> {
     const cached = cache.get(conversationId);
     if (cached !== undefined) return cached;
-    const claim = await this.conversationOwners.tryClaimEligible(conversationId);
-    cache.set(conversationId, claim);
-    return claim;
+    try {
+      const claim = await this.conversationOwners.tryClaimEligible(conversationId);
+      cache.set(conversationId, claim);
+      return claim;
+    } catch (error) {
+      if (isConversationRuntimeOwnerClaimError(error) && error.code === 'conversation-runtime-owner-invalid') {
+        this.diagnostics?.observe({
+          eventKind: 'recovery.conversation_owner_claim_failed',
+          scopeKind: 'conversation',
+          scopeId: conversationId,
+          metadata: {
+            conversationId,
+            hostBootId: this.application.database.hostBootId,
+            operation: 'tryOwnConversation',
+            reasonCode: error.code,
+            errorName: error.name
+          }
+        });
+        cache.set(conversationId, 'busy');
+        return 'busy';
+      }
+      throw error;
+    }
   }
 
   private requireOpen(): void {

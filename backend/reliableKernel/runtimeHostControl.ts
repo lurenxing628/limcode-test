@@ -3,17 +3,20 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { renameFileWithRetry } from '../capabilities/vscodeStorage/durableWrite';
+import { comparableFilesystemPath } from '../capabilities/vscodeStorage/lockRenameErrors';
 import type { RuntimeRootPaths } from './contracts';
 import {
   classifyRecordedProcess,
   delay,
   inspectRecordedProcess,
+  isMissingError,
   isolateDeadClaimRecord,
-  ownProcessStartIdentity,
+  ownProcessStartIdentityAsync,
   readClaimRecord,
   releaseClaimRecord,
   requireNonEmptyText,
-  tryPublishClaimRecord,
+  tryPublishClaimRecordDetailed,
   type RecordedProcessClassifier,
   type RecordedProcessInspection
 } from './runtimeClaimPrimitives';
@@ -102,6 +105,8 @@ export interface RuntimeClaimWaitOptions {
    * state cannot be verified still throws RuntimeMaintenanceBusyError; a dead one is still isolated.
    */
   refuseWhenHeld?: boolean;
+  /** Optional cancellation signal while waiting to acquire the claim. */
+  signal?: AbortSignal;
 }
 
 export interface RuntimeMaintenanceMetadata {
@@ -285,6 +290,7 @@ export async function openUnderCurrentDataRootAdmission<T>(
   wait?: RuntimeClaimWaitOptions
 ): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
+    wait?.signal?.throwIfAborted();
     const admissionRoot = path.resolve(await readConfigurationRoot());
     const opened = await withRuntimeDataRootAdmission(admissionRoot, async () => {
       if (comparablePath(await readConfigurationRoot()) !== comparablePath(admissionRoot)) return { moved: true } as const;
@@ -298,8 +304,150 @@ export async function openUnderCurrentDataRootAdmission<T>(
 }
 
 function comparablePath(value: string): string {
-  const resolved = path.resolve(value);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  return comparableFilesystemPath(value);
+}
+
+interface PendingClaimRelease {
+  readonly claimPath: string;
+  readonly pathKey: string;
+  readonly ownerToken: string;
+  attempts: number;
+  nextRetryAt: number;
+  readonly createdAt: number;
+}
+
+interface InFlightClaimRelease {
+  readonly ownerToken: string;
+  readonly promise: Promise<void>;
+}
+
+const PENDING_CLAIM_RELEASE_INITIAL_RETRY_MS = 1_000;
+const PENDING_CLAIM_RELEASE_MAX_RETRY_MS = 30_000;
+const PENDING_CLAIM_RELEASE_MAX_ATTEMPTS = 12;
+const PENDING_CLAIM_RELEASE_MAX_AGE_MS = 5 * 60_000;
+const MAX_CONSECUTIVE_MISSING_PUBLISH_ERRORS = 8;
+const MISSING_PUBLISH_RETRY_DELAY_MS = 25;
+const RETRYABLE_PENDING_CLAIM_RELEASE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'EMFILE', 'ENFILE']);
+
+const pendingClaimReleases = new Map<string, PendingClaimRelease>();
+const inFlightClaimReleases = new Map<string, InFlightClaimRelease>();
+let pendingClaimReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingClaimReleaseTimerDueAt = Number.POSITIVE_INFINITY;
+
+function isRetryablePendingClaimReleaseError(error: unknown): boolean {
+  if (error instanceof RuntimeMaintenanceClaimError) return false;
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return typeof code === 'string' && RETRYABLE_PENDING_CLAIM_RELEASE_CODES.has(code);
+}
+
+function schedulePendingClaimRelease(claimPath: string, ownerToken: string): void {
+  const pathKey = comparablePath(claimPath);
+  const key = `${pathKey}\0${ownerToken}`;
+  const now = Date.now();
+  if (!pendingClaimReleases.has(key)) {
+    pendingClaimReleases.set(key, {
+      claimPath,
+      pathKey,
+      ownerToken,
+      attempts: 0,
+      nextRetryAt: now + PENDING_CLAIM_RELEASE_INITIAL_RETRY_MS,
+      createdAt: now
+    });
+  }
+  ensurePendingClaimReleaseTimer();
+}
+
+function ensurePendingClaimReleaseTimer(): void {
+  if (pendingClaimReleases.size === 0) {
+    if (pendingClaimReleaseTimer !== undefined) {
+      clearTimeout(pendingClaimReleaseTimer);
+      pendingClaimReleaseTimer = undefined;
+      pendingClaimReleaseTimerDueAt = Number.POSITIVE_INFINITY;
+    }
+    return;
+  }
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const pending of pendingClaimReleases.values()) {
+    if (pending.nextRetryAt < earliest) earliest = pending.nextRetryAt;
+  }
+  if (pendingClaimReleaseTimer !== undefined && pendingClaimReleaseTimerDueAt <= earliest) return;
+  if (pendingClaimReleaseTimer !== undefined) clearTimeout(pendingClaimReleaseTimer);
+  const waitMs = Math.max(50, earliest - Date.now());
+  pendingClaimReleaseTimerDueAt = earliest;
+  pendingClaimReleaseTimer = setTimeout(() => {
+    pendingClaimReleaseTimer = undefined;
+    pendingClaimReleaseTimerDueAt = Number.POSITIVE_INFINITY;
+    void drainPendingClaimReleases();
+  }, waitMs);
+  pendingClaimReleaseTimer.unref?.();
+}
+
+async function attemptPendingClaimRelease(key: string, pending: PendingClaimRelease): Promise<void> {
+  while (inFlightClaimReleases.has(pending.pathKey)) {
+    const existing = inFlightClaimReleases.get(pending.pathKey)!;
+    if (existing.ownerToken === pending.ownerToken) {
+      await existing.promise.catch(() => undefined);
+      return;
+    }
+    await existing.promise.catch(() => undefined);
+    if (pendingClaimReleases.get(key) !== pending) return;
+  }
+  if (pendingClaimReleases.get(key) !== pending) return;
+  const promise = (async () => {
+    try {
+      await releaseClaimByToken(pending.claimPath, pending.ownerToken, { maxRenameAttempts: 1 });
+      if (pendingClaimReleases.get(key) === pending) pendingClaimReleases.delete(key);
+    } catch (error) {
+      if (pendingClaimReleases.get(key) === pending) {
+        const now = Date.now();
+        const retryable = isRetryablePendingClaimReleaseError(error);
+        if (!retryable) {
+          pendingClaimReleases.delete(key);
+        } else if (now >= pending.nextRetryAt) {
+          pending.attempts += 1;
+          const exhausted = pending.attempts >= PENDING_CLAIM_RELEASE_MAX_ATTEMPTS
+            || (now - pending.createdAt) >= PENDING_CLAIM_RELEASE_MAX_AGE_MS;
+          if (exhausted) {
+            pendingClaimReleases.delete(key);
+            console.warn(
+              `[LimCode] Stopped retrying runtime claim release for ${pending.claimPath} after ${pending.attempts} attempt(s).`,
+              error
+            );
+          } else {
+            const backoffMs = Math.min(
+              PENDING_CLAIM_RELEASE_MAX_RETRY_MS,
+              PENDING_CLAIM_RELEASE_INITIAL_RETRY_MS * (2 ** Math.min(pending.attempts, 5))
+            );
+            pending.nextRetryAt = now + backoffMs;
+          }
+        }
+      }
+    }
+  })();
+  const entry: InFlightClaimRelease = { ownerToken: pending.ownerToken, promise };
+  inFlightClaimReleases.set(pending.pathKey, entry);
+  try {
+    await promise;
+  } finally {
+    if (inFlightClaimReleases.get(pending.pathKey) === entry) {
+      inFlightClaimReleases.delete(pending.pathKey);
+    }
+    ensurePendingClaimReleaseTimer();
+  }
+}
+
+async function drainPendingClaimReleases(targetClaimPath?: string): Promise<void> {
+  const targetKey = targetClaimPath !== undefined ? comparablePath(targetClaimPath) : undefined;
+  const now = Date.now();
+  for (const [key, pending] of [...pendingClaimReleases.entries()]) {
+    if (targetKey !== undefined) {
+      if (pending.pathKey !== targetKey) continue;
+    } else if (now < pending.nextRetryAt) {
+      continue;
+    }
+    await attemptPendingClaimRelease(key, pending);
+  }
+  ensurePendingClaimReleaseTimer();
 }
 
 async function withRuntimeClaim<T>(
@@ -308,8 +456,9 @@ async function withRuntimeClaim<T>(
   operation: () => Promise<T>,
   wait?: RuntimeClaimWaitOptions
 ): Promise<T> {
+  const scopeKey = comparablePath(claimPath);
   const scope = RUNTIME_MAINTENANCE_SCOPE.getStore();
-  const inherited = scope?.get(claimPath);
+  const inherited = scope?.get(scopeKey);
   // Only a live claim joins reentrantly. An async callback that escaped its originating scope
   // inherits the context map but finds the claim inactive, so it reacquires the mutex instead
   // of running unprotected after the outer scope already released it.
@@ -320,7 +469,7 @@ async function withRuntimeClaim<T>(
     catch (error) { console.warn('[LimCode] Runtime claim wait observer failed.', error); }
   }
   const nextScope = new Map(scope);
-  nextScope.set(claimPath, acquired);
+  nextScope.set(scopeKey, acquired);
   let operationFailed = false;
   try {
     return await RUNTIME_MAINTENANCE_SCOPE.run(nextScope, operation);
@@ -331,8 +480,16 @@ async function withRuntimeClaim<T>(
     acquired.active = false;
     // A failed release after a failed operation must not mask the original error; a failed
     // release after success is reported because it leaves the root locked for every peer.
-    if (operationFailed) await releaseMaintenanceClaim(acquired).catch(() => undefined);
-    else await releaseMaintenanceClaim(acquired);
+    // For transient OS release failures, register single-flight exact-token background retries
+    // so a live process does not leak a lock without spinning on permanent errors.
+    try {
+      await releaseMaintenanceClaim(acquired);
+    } catch (releaseError) {
+      if (isRetryablePendingClaimReleaseError(releaseError)) {
+        schedulePendingClaimRelease(acquired.claimPath, acquired.metadata.claimToken);
+      }
+      if (!operationFailed) throw releaseError;
+    }
   }
 }
 
@@ -410,7 +567,7 @@ export async function listActiveRuntimeHosts(
 
 /** True only inside a live {@link withRuntimeMaintenance} scope for exactly this root. */
 export function isRuntimeMaintenanceHeld(paths: RuntimeRootPaths): boolean {
-  return RUNTIME_MAINTENANCE_SCOPE.getStore()?.get(runtimeMaintenanceClaimPath(paths))?.active === true;
+  return RUNTIME_MAINTENANCE_SCOPE.getStore()?.get(comparablePath(runtimeMaintenanceClaimPath(paths)))?.active === true;
 }
 
 /** True only inside a live {@link withRuntimeDataRootAdmission} scope for this configuration root. */
@@ -418,16 +575,20 @@ export function isRuntimeDataRootAdmissionHeld(configurationRootPath: string): b
   const claimPath = runtimeDataRootAdmissionClaimPath(path.resolve(
     requireNonEmptyText(configurationRootPath, 'configurationRootPath')
   ));
-  return RUNTIME_MAINTENANCE_SCOPE.getStore()?.get(claimPath)?.active === true;
+  return RUNTIME_MAINTENANCE_SCOPE.getStore()?.get(comparablePath(claimPath))?.active === true;
+}
+
+function maintenanceActivityFilePath(claimPath: string): string {
+  return `${claimPath}.${RUNTIME_MAINTENANCE_ACTIVITY_FILE}`;
 }
 
 /**
- * Publishes what this holder does inside every claim it holds in this async scope (the configuration
+ * Publishes what this holder does beside every claim it holds in this async scope (the configuration
  * admission and/or maintenance claims), refreshed every activityHeartbeatMs while `body` runs and
- * gone with the claim. Windows waiting on one of these claims show it (RuntimeClaimWaitOptions).
- * Advisory only: it is bound to the holder's claim token and lives inside the claim directory, so a
- * crashed holder's leftover never describes a later holder, and a stale heartbeat never lets a waiter
- * take the claim over.
+ * cleaned up on exit. Windows waiting on one of these claims show it (RuntimeClaimWaitOptions).
+ * Advisory only: it lives as a sibling file (`<claimPath>.activity.json`) outside the claim
+ * directory so heartbeats never interfere with Windows directory-rename release, and is bound to
+ * the holder's claimToken so a crashed holder's leftover never describes a later holder.
  */
 export async function withRuntimeMaintenanceActivity<T>(
   activity: RuntimeMaintenanceActivity,
@@ -445,7 +606,8 @@ export async function withRuntimeMaintenanceActivity<T>(
   let stopped = false;
   const writeAll = async (): Promise<void> => {
     for (const claim of claims) {
-      if (!claim.active || stopped) return;
+      if (stopped) return;
+      if (!claim.active) continue;
       await writeMaintenanceActivity(claim, {
         kind: RUNTIME_MAINTENANCE_ACTIVITY_KIND,
         claimToken: claim.metadata.claimToken,
@@ -494,7 +656,7 @@ export async function withRuntimeMaintenanceActivity<T>(
     clearInterval(timer);
     await writing;
     for (const claim of claims) {
-      if (claim.active) await fs.rm(path.join(claim.claimPath, RUNTIME_MAINTENANCE_ACTIVITY_FILE), { force: true }).catch(() => undefined);
+      if (claim.active) await fs.rm(maintenanceActivityFilePath(claim.claimPath), { force: true }).catch(() => undefined);
     }
   }
 }
@@ -508,13 +670,26 @@ interface RuntimeMaintenanceActivityRecord extends RuntimeMaintenanceActivity {
 }
 
 async function writeMaintenanceActivity(claim: AcquiredRuntimeMaintenance, record: RuntimeMaintenanceActivityRecord): Promise<void> {
-  const file = path.join(claim.claimPath, RUNTIME_MAINTENANCE_ACTIVITY_FILE);
+  const file = maintenanceActivityFilePath(claim.claimPath);
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     await fs.writeFile(temporary, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
-    await fs.rename(temporary, file);
+    await renameFileWithRetry(temporary, file);
   } finally {
     await fs.rm(temporary, { force: true }).catch(() => undefined);
+  }
+}
+
+async function removeMaintenanceActivityIfOwned(claimPath: string, claimToken: string): Promise<void> {
+  const file = maintenanceActivityFilePath(claimPath);
+  let record: Partial<RuntimeMaintenanceActivityRecord>;
+  try {
+    record = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<RuntimeMaintenanceActivityRecord>;
+  } catch {
+    return;
+  }
+  if (record.kind === RUNTIME_MAINTENANCE_ACTIVITY_KIND && record.claimToken === claimToken) {
+    await fs.rm(file, { force: true }).catch(() => undefined);
   }
 }
 
@@ -523,10 +698,10 @@ function validTime(value: string | undefined): string | undefined {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : undefined;
 }
 
-/** The activity published inside a claim, only when it belongs to the holder with this token. */
+/** The activity published beside a claim, only when it belongs to the holder with this token. */
 async function readMaintenanceActivity(claimPath: string, holderToken: string): Promise<RuntimeClaimWaitActivity | undefined> {
   let record: Partial<RuntimeMaintenanceActivityRecord>;
-  try { record = JSON.parse(await fs.readFile(path.join(claimPath, RUNTIME_MAINTENANCE_ACTIVITY_FILE), 'utf8')) as Partial<RuntimeMaintenanceActivityRecord>; }
+  try { record = JSON.parse(await fs.readFile(maintenanceActivityFilePath(claimPath), 'utf8')) as Partial<RuntimeMaintenanceActivityRecord>; }
   catch { return undefined; }
   if (record.kind !== RUNTIME_MAINTENANCE_ACTIVITY_KIND || record.claimToken !== holderToken
     || typeof record.operation !== 'string' || typeof record.description !== 'string'
@@ -555,6 +730,26 @@ function claimRetryDelayMs(waitedMs: number): number {
   return waitedMs < RUNTIME_CLAIM_WAIT.laterPhaseMs ? RUNTIME_CLAIM_WAIT.laterPollMs : RUNTIME_CLAIM_WAIT.slowPollMs;
 }
 
+async function delayWithAbort(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (!signal) {
+    await delay(milliseconds);
+    return;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal.reason ?? Object.assign(new Error('Runtime claim wait aborted.'), { name: 'AbortError' }));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, milliseconds);
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+}
+
 interface RuntimeHostLivenessRecord {
   dataSetId: string;
   rootInstanceId: string;
@@ -572,7 +767,9 @@ async function acquireMaintenanceClaim(
   rootPointerPath: string,
   wait?: RuntimeClaimWaitOptions
 ): Promise<AcquiredRuntimeMaintenance> {
-  const ownIdentity = ownProcessStartIdentity();
+  wait?.signal?.throwIfAborted();
+  if (pendingClaimReleases.size > 0) await drainPendingClaimReleases(claimPath);
+  const ownIdentity = await ownProcessStartIdentityAsync();
   const metadata: RuntimeMaintenanceMetadata = {
     claimToken: randomUUID(),
     processId: process.pid,
@@ -583,6 +780,8 @@ async function acquireMaintenanceClaim(
   await fs.mkdir(path.dirname(claimPath), { recursive: true, mode: 0o700 });
   let observedToken: string | undefined;
   let observed: RecordedProcessInspection | undefined;
+  let lastInspectedAt = 0;
+  let lastKillWasEperm = false;
   const waitStarted = performance.now();
   let holder: { token: string; since: number } | undefined;
   // A live holder: tell the observer (after a while) what it does, then poll again, backing off
@@ -597,74 +796,176 @@ async function acquireMaintenanceClaim(
       try { wait.onWait({ waitedMs, holderWaitedMs, ...(activity ? { activity } : {}) }); }
       catch (error) { console.warn('[LimCode] Runtime claim wait observer failed.', error); }
     }
-    await delay(claimRetryDelayMs(holderWaitedMs));
+    await delayWithAbort(claimRetryDelayMs(holderWaitedMs), wait?.signal);
   };
+  let consecutiveMissingPublishErrors = 0;
+  let consecutiveVanished = 0;
+  let lastMissingPublishError: unknown;
   for (;;) {
-    if (await tryPublishClaimRecord(claimPath, RUNTIME_MAINTENANCE_RECORD_FILE, `${JSON.stringify(metadata)}\n`)) {
+    wait?.signal?.throwIfAborted();
+    const publish = await tryPublishClaimRecordDetailed(
+      claimPath,
+      RUNTIME_MAINTENANCE_RECORD_FILE,
+      `${JSON.stringify(metadata)}\n`
+    );
+    if (publish.published) {
       return { claimPath, metadata, active: true, released: false };
     }
     const record = await readMaintenanceRecord(claimPath);
-    if (!record) continue;
+    if (!record) {
+      if (publish.error !== undefined) {
+        lastMissingPublishError = publish.error;
+        consecutiveMissingPublishErrors += 1;
+        if (consecutiveMissingPublishErrors >= MAX_CONSECUTIVE_MISSING_PUBLISH_ERRORS) {
+          let missing = false;
+          try {
+            await fs.lstat(claimPath);
+          } catch (statError) {
+            if (isMissingError(statError)) missing = true;
+            else throw statError;
+          }
+          if (missing) throw lastMissingPublishError;
+          consecutiveMissingPublishErrors = 0;
+          lastMissingPublishError = undefined;
+          continue;
+        }
+        await delayWithAbort(
+          Math.min(MISSING_PUBLISH_RETRY_DELAY_MS * consecutiveMissingPublishErrors, 250),
+          wait?.signal
+        );
+      } else if (++consecutiveVanished > 1) {
+        await delayWithAbort(MISSING_PUBLISH_RETRY_DELAY_MS, wait?.signal);
+      }
+      continue;
+    }
+    consecutiveMissingPublishErrors = 0;
+    consecutiveVanished = 0;
+    lastMissingPublishError = undefined;
     if (record.processId === process.pid && record.processStartIdentity === ownIdentity) {
       // Another async scope in this same process holds the claim; wait for its release.
       if (wait?.refuseWhenHeld) throw new RuntimeClaimHeldError(claimPath, record);
       await pause(record.claimToken);
       continue;
     }
-    if (record.claimToken !== observedToken) {
-      // One platform identity probe per observed claim token; liveness re-checks below are cheap.
+    const now = performance.now();
+    let needsInspect = record.claimToken !== observedToken;
+    if (needsInspect) {
+      lastKillWasEperm = false;
+    } else if (observed?.state === 'alive') {
+      try {
+        process.kill(record.processId, 0);
+        if (lastKillWasEperm || now - lastInspectedAt >= RUNTIME_CLAIM_WAIT.laterPhaseMs) needsInspect = true;
+        lastKillWasEperm = false;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'ESRCH') {
+          await isolateMaintenanceRecord(claimPath, record.claimToken);
+          observedToken = undefined;
+          observed = undefined;
+          continue;
+        }
+        if (code === 'EPERM') {
+          // Re-verify immediately on a transition to EPERM (possible crash + PID reuse by an
+          // elevated/system process), and periodically thereafter while an elevated sibling holds it.
+          needsInspect = !lastKillWasEperm || (now - lastInspectedAt >= RUNTIME_CLAIM_WAIT.laterPhaseMs);
+          lastKillWasEperm = true;
+        } else {
+          throw new RuntimeMaintenanceBusyError(
+            claimPath,
+            record,
+            `liveness re-check failed with ${code ?? String(error)}`
+          );
+        }
+      }
+    }
+    if (needsInspect) {
+      // One platform identity probe per observed claim token, re-verified on EPERM transitions
+      // or periodically during long waits to catch crash + rapid PID reuse.
       observedToken = record.claimToken;
       observed = await inspectRecordedProcess(record.processId, record.processStartIdentity);
+      lastInspectedAt = performance.now();
+      if (observed.state === 'alive') {
+        lastKillWasEperm = isProcessKillEperm(record.processId);
+      }
     }
     if (observed!.state === 'dead') {
       await isolateMaintenanceRecord(claimPath, record.claimToken);
       observedToken = undefined;
+      observed = undefined;
       continue;
     }
     if (observed!.state === 'unknown') {
-      throw new RuntimeMaintenanceBusyError(claimPath, record, observed!.reason ?? 'holder state unknown');
-    }
-    try {
-      process.kill(record.processId, 0);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (code === 'ESRCH') {
-        await isolateMaintenanceRecord(claimPath, record.claimToken);
+      // Re-read once before failing closed so a release or handoff during the probe never causes
+      // a spurious busy error.
+      const currentRecord = await readMaintenanceRecord(claimPath);
+      if (!currentRecord || currentRecord.claimToken !== record.claimToken) {
         observedToken = undefined;
+        observed = undefined;
         continue;
       }
-      // EPERM on a holder whose start identity was verified alive is still that live holder.
-      if (code !== 'EPERM') {
-        throw new RuntimeMaintenanceBusyError(
-          claimPath,
-          record,
-          `liveness re-check failed with ${code ?? String(error)}`
-        );
-      }
+      throw new RuntimeMaintenanceBusyError(claimPath, record, observed!.reason ?? 'holder state unknown');
     }
     if (wait?.refuseWhenHeld) throw new RuntimeClaimHeldError(claimPath, record);
     await pause(record.claimToken);
   }
 }
 
-async function releaseMaintenanceClaim(acquired: AcquiredRuntimeMaintenance): Promise<void> {
-  if (acquired.released) return;
+function isProcessKillEperm(processId: number): boolean {
+  try {
+    process.kill(processId, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+async function releaseClaimByToken(
+  claimPath: string,
+  claimToken: string,
+  options?: { maxRenameAttempts?: number }
+): Promise<void> {
   await releaseClaimRecord(
-    acquired.claimPath,
+    claimPath,
     RUNTIME_MAINTENANCE_RECORD_FILE,
-    acquired.metadata.claimToken,
+    claimToken,
     parseMaintenanceToken,
     (cause) => new RuntimeMaintenanceClaimError(
       'runtime-maintenance-invalid',
-      `Runtime maintenance claim record is invalid: ${acquired.claimPath}`,
+      `Runtime maintenance claim record is invalid: ${claimPath}`,
       cause
     ),
     () => new RuntimeMaintenanceClaimError(
       'runtime-maintenance-mismatch',
-      `Runtime maintenance claim is no longer held by token ${acquired.metadata.claimToken}: ${acquired.claimPath}`
-    )
+      `Runtime maintenance claim is no longer held by token ${claimToken}: ${claimPath}`
+    ),
+    options
   );
-  acquired.released = true;
+  await removeMaintenanceActivityIfOwned(claimPath, claimToken).catch(() => undefined);
+}
+
+async function releaseMaintenanceClaim(acquired: AcquiredRuntimeMaintenance): Promise<void> {
+  if (acquired.released) return;
+  const pathKey = comparablePath(acquired.claimPath);
+  while (inFlightClaimReleases.has(pathKey)) {
+    const existing = inFlightClaimReleases.get(pathKey)!;
+    if (existing.ownerToken === acquired.metadata.claimToken) {
+      await existing.promise;
+      acquired.released = true;
+      return;
+    }
+    await existing.promise.catch(() => undefined);
+  }
+  const promise = releaseClaimByToken(acquired.claimPath, acquired.metadata.claimToken);
+  const entry: InFlightClaimRelease = { ownerToken: acquired.metadata.claimToken, promise };
+  inFlightClaimReleases.set(pathKey, entry);
+  try {
+    await promise;
+    acquired.released = true;
+  } finally {
+    if (inFlightClaimReleases.get(pathKey) === entry) {
+      inFlightClaimReleases.delete(pathKey);
+    }
+  }
 }
 
 function readMaintenanceRecord(claimPath: string): Promise<RuntimeMaintenanceMetadata | undefined> {

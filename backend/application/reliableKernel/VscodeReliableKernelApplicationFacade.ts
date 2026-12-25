@@ -67,7 +67,10 @@ import type {
 } from '../../../vscode/ApplicationFacade';
 import { VscodeReliableKernelCommandRouter, watchConversationRefresh } from './VscodeReliableKernelCommandRouter';
 import { isRuntimeWritesFrozenError, RuntimeWriteGate } from './runtimeWriteGate';
-import { registerExclusiveMaintenanceParticipant } from '../../reliableKernel/runtimeExclusiveMaintenance';
+import {
+  registerExclusiveMaintenanceParticipant,
+  type ExclusiveMaintenanceRegistration
+} from '../../reliableKernel/runtimeExclusiveMaintenance';
 import {
   VscodeReliableKernelCutoverCoordinator,
   archiveCurrentRuntimeRootForReset
@@ -151,13 +154,27 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   private productClosed = false;
   private productCloseAttempt: Promise<void> | undefined;
   private dataRootMovedWarned = false;
+  private openingMaintenanceRegistration: ExclusiveMaintenanceRegistration | undefined;
+  private readonly runtimeFailureHooks: {
+    beforeClose?(error: Error): Promise<void> | void;
+    afterClose?(error: Error): Promise<void> | void;
+  } | undefined;
 
   private constructor(
     private readonly context: vscode.ExtensionContext,
     public readonly product: VscodeReliableKernelProductRuntime,
     private readonly getPaths: () => StoragePaths,
-    private readonly runtimePlacement: VscodeWorkspaceRuntimePlacement
+    private readonly runtimePlacement: VscodeWorkspaceRuntimePlacement,
+    lifecycle?: {
+      openingMaintenanceRegistration?: ExclusiveMaintenanceRegistration;
+      onRuntimeFailure?: {
+        beforeClose?(error: Error): Promise<void> | void;
+        afterClose?(error: Error): Promise<void> | void;
+      };
+    }
   ) {
+    this.openingMaintenanceRegistration = lifecycle?.openingMaintenanceRegistration;
+    this.runtimeFailureHooks = lifecycle?.onRuntimeFailure;
     this.interactionAttentionNotifier = new InteractionAttentionNotifier({
       showInformationMessage: (message, action) => vscode.window.showInformationMessage(message, action),
       openConversation: ({ conversationId, conversationTitle }) => vscode.commands.executeCommand(
@@ -224,102 +241,142 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
    */
   public static async open(
     context: vscode.ExtensionContext,
-    options: { onRuntimeWait?(wait: RuntimeClaimWait): void; onRuntimeWaitOver?(): void } = {}
+    options: {
+      onRuntimeWait?(wait: RuntimeClaimWait): void;
+      onRuntimeWaitOver?(): void;
+      signal?: AbortSignal;
+      onRuntimeFailure?: {
+        beforeClose?(error: Error): Promise<void> | void;
+        afterClose?(error: Error): Promise<void> | void;
+      };
+    } = {}
   ): Promise<VscodeReliableKernelApplicationFacade> {
-    const wait = options.onRuntimeWait || options.onRuntimeWaitOver
+    const wait = options.onRuntimeWait || options.onRuntimeWaitOver || options.signal
       ? {
         ...(options.onRuntimeWait ? { onWait: options.onRuntimeWait } : {}),
-        ...(options.onRuntimeWaitOver ? { onAcquired: options.onRuntimeWaitOver } : {})
+        ...(options.onRuntimeWaitOver ? { onAcquired: options.onRuntimeWaitOver } : {}),
+        ...(options.signal ? { signal: options.signal } : {})
       }
       : undefined;
     const getPaths = (): StoragePaths => createVscodeStoragePaths(resolveDataRootUri(context));
+    let openedProduct: VscodeReliableKernelProductRuntime | undefined;
+    let openingMaintenanceRegistration: ExclusiveMaintenanceRegistration | undefined;
     let facade: VscodeReliableKernelApplicationFacade | undefined;
     // The data-root admission serializes placement/cutover across every workspace scope sharing
     // this configuration root. It is acquired before placement resolution and the scope
     // maintenance claim nests inside it; both lock orders (open and reset) agree.
-    return openUnderCurrentDataRootAdmission(async () => {
-      const status = await loadCommittedGlobalStatus(context);
-      const root = getPaths().globalStoragePath;
-      // A configured directory (VS Code's own storage excepted) must exist and hold LimCode data:
-      // placement would otherwise create an empty history on an unmounted drive or lost share.
-      if (normalizeStatusDataRootPath(context, status.dataRootPath)) await assertDataRootAvailable(root, status.dataRootId);
-      return root;
-    }, async () => {
-      // A relocation into this directory that never finished is undone first (never over content
-      // written since) or, while its process may still run, the open is refused.
-      // The installation that relocated its data here confirms its own relocation (see settleDataRootRelocationBeforeOpen).
-      const opened = await loadCommittedGlobalStatus(context);
-      const root = getPaths().globalStoragePath;
-      const publishedRelocationId = opened.lastMigration && sameFsPath(opened.lastMigration.toPath, root) ? opened.lastMigration.relocationId : undefined;
-      const settled = await settleDataRootRelocationBeforeOpen(root, {
-        installation: context.globalStorageUri.fsPath, ...(publishedRelocationId ? { publishedRelocationId } : {})
-      });
-      if (settled.held) console.warn(`[LimCode] ${settled.held}`);
-      if (settled.undone) {
-        // What the undo left may no longer be LimCode data (e.g. a directory the relocation created).
+    try {
+      return await openUnderCurrentDataRootAdmission(async () => {
+        options.signal?.throwIfAborted();
         const status = await loadCommittedGlobalStatus(context);
-        if (normalizeStatusDataRootPath(context, status.dataRootPath)) await assertDataRootAvailable(getPaths().globalStoragePath, status.dataRootId);
-      }
-      await recordDataRootIdentity(context);
-      const runtimePlacement = await resolveVscodeWorkspaceRuntimePlacement(
-        getPaths(),
-        resolveVscodeWorkspaceRuntimeScope({
-          workspaceFileUri: vscode.workspace.workspaceFile?.toString(),
-          workspaceFolderUris: (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.toString())
-        })
-      );
-      const authority = createVscodeRootAuthority(runtimePlacement);
-      // This installation's own relocation away from here that never switched its pointer moved nothing for it.
-      const pending = opened.pendingRelocation;
-      const unswitched = pending && sameFsPath(pending.sourceRootPath, root) ? { unswitchedRelocationId: pending.relocationId } : {};
-      // Work a relocation carried away from this old directory: the user decides before the Runtime
-      // opens, and it is all settled before anything could run it (convergence and recovery are
-      // held until then); otherwise the Runtime closes again and the open fails.
-      const product = await openSettlingRelocatedWork(runtimePlacement, context.globalStorageUri.fsPath, (holdForRelocatedWork) =>
-        // Root preparation and Runtime open share one short maintenance claim with the database
-        // worker-ready + Host liveness registration, so a peer open or reset cannot interleave.
-        withRuntimeMaintenance(authority.expectedPaths(), async () => {
-          const rootPreparation = await new VscodeReliableKernelCutoverCoordinator(
-            authority,
-            runtimePlacement.runtimeScopeRootPath
-          ).ensureCurrentRoot();
-          if (rootPreparation.epochMigrationBackupPath) {
-            console.info(
-              `[LimCode] 已将第 ${rootPreparation.epochMigratedFrom} 代运行数据无损升级到第 ${RUNTIME_KERNEL_EPOCH} 代；`
-              + `升级前 SQLite 备份：${rootPreparation.epochMigrationBackupPath}。`
-            );
-          }
-          await completeVscodeRuntimeDataSetSelection(getPaths());
-          const opened = await VscodeReliableKernelProductRuntime.open(context, {
-            authority, runtimePlacement, holdForRelocatedWork,
-            onConfigurationChanged: async () => {
-              await facade?.commandRouter.refreshConfiguration();
-              if (facade && !facade.disposed) {
-                facade.invalidateHistoryPageDedup();
-                facade.historyEmitter?.fire();
-              }
+        const root = getPaths().globalStoragePath;
+        // A configured directory (VS Code's own storage excepted) must exist and hold LimCode data:
+        // placement would otherwise create an empty history on an unmounted drive or lost share.
+        if (normalizeStatusDataRootPath(context, status.dataRootPath)) await assertDataRootAvailable(root, status.dataRootId);
+        return root;
+      }, async () => {
+        options.signal?.throwIfAborted();
+        // A relocation into this directory that never finished is undone first (never over content
+        // written since) or, while its process may still run, the open is refused.
+        // The installation that relocated its data here confirms its own relocation (see settleDataRootRelocationBeforeOpen).
+        const opened = await loadCommittedGlobalStatus(context);
+        const root = getPaths().globalStoragePath;
+        const publishedRelocationId = opened.lastMigration && sameFsPath(opened.lastMigration.toPath, root) ? opened.lastMigration.relocationId : undefined;
+        const settled = await settleDataRootRelocationBeforeOpen(root, {
+          installation: context.globalStorageUri.fsPath, ...(publishedRelocationId ? { publishedRelocationId } : {})
+        });
+        if (settled.held) console.warn(`[LimCode] ${settled.held}`);
+        if (settled.undone) {
+          // What the undo left may no longer be LimCode data (e.g. a directory the relocation created).
+          const status = await loadCommittedGlobalStatus(context);
+          if (normalizeStatusDataRootPath(context, status.dataRootPath)) await assertDataRootAvailable(getPaths().globalStoragePath, status.dataRootId);
+        }
+        await recordDataRootIdentity(context);
+        const runtimePlacement = await resolveVscodeWorkspaceRuntimePlacement(
+          getPaths(),
+          resolveVscodeWorkspaceRuntimeScope({
+            workspaceFileUri: vscode.workspace.workspaceFile?.toString(),
+            workspaceFolderUris: (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.toString())
+          })
+        );
+        const authority = createVscodeRootAuthority(runtimePlacement);
+        // This installation's own relocation away from here that never switched its pointer moved nothing for it.
+        const pending = opened.pendingRelocation;
+        const unswitched = pending && sameFsPath(pending.sourceRootPath, root) ? { unswitchedRelocationId: pending.relocationId } : {};
+        // Work a relocation carried away from this old directory: the user decides before the Runtime
+        // opens, and it is all settled before anything could run it (convergence and recovery are
+        // held until then); otherwise the Runtime closes again and the open fails.
+        const product = await openSettlingRelocatedWork(runtimePlacement, context.globalStorageUri.fsPath, (holdForRelocatedWork) =>
+          // Root preparation and Runtime open share one short maintenance claim with the database
+          // worker-ready + Host liveness registration, so a peer open or reset cannot interleave.
+          withRuntimeMaintenance(authority.expectedPaths(), async () => {
+            options.signal?.throwIfAborted();
+            const rootPreparation = await new VscodeReliableKernelCutoverCoordinator(
+              authority,
+              runtimePlacement.runtimeScopeRootPath
+            ).ensureCurrentRoot();
+            if (rootPreparation.epochMigrationBackupPath) {
+              console.info(
+                `[LimCode] 已将第 ${rootPreparation.epochMigratedFrom} 代运行数据无损升级到第 ${RUNTIME_KERNEL_EPOCH} 代；`
+                + `升级前 SQLite 备份：${rootPreparation.epochMigrationBackupPath}。`
+              );
             }
-          });
-          // From its Host liveness on, other windows' maintenance sees this window as opening (busy)
-          // until its participant starts answering (extension.ts), never as an older version.
-          await registerExclusiveMaintenanceParticipant(
-            createRuntimeRootPaths(runtimePlacement.runtimeDataRootPath), opened.application.database.hostBootId, { opening: true }
-          ).catch((error: unknown) => console.warn('[LimCode] 无法登记本窗口正在打开。', error));
-          return opened;
-        }, wait), unswitched);
-      facade = new VscodeReliableKernelApplicationFacade(
-        context, product, pinnedDataRootPaths(context, runtimePlacement.configurationRootPath), runtimePlacement
-      );
-      facade.trackActiveProjectFolder();
-      return facade;
-    }, undefined, wait);
+            await completeVscodeRuntimeDataSetSelection(getPaths());
+            const opened = await VscodeReliableKernelProductRuntime.open(context, {
+              authority, runtimePlacement, holdForRelocatedWork,
+              onConfigurationChanged: async () => {
+                await facade?.commandRouter.refreshConfiguration();
+                if (facade && !facade.disposed) {
+                  facade.invalidateHistoryPageDedup();
+                  facade.historyEmitter?.fire();
+                }
+              }
+            });
+            openedProduct = opened;
+            // From its Host liveness on, other windows' maintenance sees this window as opening (busy)
+            // until its participant starts answering (extension.ts), never as an older version.
+            openingMaintenanceRegistration = await registerExclusiveMaintenanceParticipant(
+              createRuntimeRootPaths(runtimePlacement.runtimeDataRootPath), opened.application.database.hostBootId, { opening: true }
+            ).catch((error: unknown) => {
+              console.warn('[LimCode] 无法登记本窗口正在打开。', error);
+              return undefined;
+            });
+            return opened;
+          }, wait), unswitched);
+        facade = new VscodeReliableKernelApplicationFacade(
+          context, product, pinnedDataRootPaths(context, runtimePlacement.configurationRootPath), runtimePlacement,
+          { openingMaintenanceRegistration, onRuntimeFailure: options.onRuntimeFailure }
+        );
+        facade.trackActiveProjectFolder();
+        return facade;
+      }, undefined, wait);
+    } catch (error) {
+      if (facade) {
+        await facade.dispose().catch(() => undefined);
+      } else if (openedProduct) {
+        await openingMaintenanceRegistration?.markLeaving().catch(() => undefined);
+        let closed = false;
+        try {
+          await openedProduct.close();
+          closed = true;
+        } catch {
+          // Keep the opening participant marked leaving if closing the Runtime failed; never
+          // unregister while the Host may still be live.
+        }
+        if (closed) await openingMaintenanceRegistration?.unregister().catch(() => undefined);
+      } else if (openingMaintenanceRegistration) {
+        await openingMaintenanceRegistration.markLeaving().catch(() => undefined);
+        await openingMaintenanceRegistration.unregister().catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
   /** Starts the history/watcher hydration after VS Code surfaces have been registered. */
   public startHydration(): Promise<void> {
     this.requireOpen();
     if (this.hydration) return this.hydration;
-    this.hydration = (async () => {
+    const task = (async () => {
       // Baseline external writer state before the initial history snapshot. A racing commit is then
       // discovered by the watcher instead of being lost between initialization and polling.
       await this.externalHistoryWatcher.start();
@@ -331,13 +388,15 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       // A window frozen for a data-directory operation creates nothing; it reloads afterwards.
       if (this.historyEntries.length === 0 && !this.writeGate.frozen) await this.createConversation();
     })();
+    this.hydration = task;
     // Lazy callers may only need a scoped page and intentionally do not await the global cache
     // hydration. Keep a failure observed while preserving the rejecting Promise for commands that
-    // require the complete history cache.
-    void this.hydration.catch((error) => {
+    // require the complete history cache; clearing this.hydration lets later callers retry.
+    void task.catch((error) => {
+      if (this.hydration === task) this.hydration = undefined;
       if (!this.disposed) console.error('[LimCode] Conversation history hydration failed.', error);
     });
-    return this.hydration;
+    return task;
   }
 
   public startRuntimeRecovery(): ReturnType<VscodeReliableKernelProductRuntime['startRecovery']> {
@@ -749,7 +808,9 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
         this.unsubscribeCommit = undefined;
         this.unsubscribeSteering?.();
         this.unsubscribeSteering = undefined;
+        const opening = await this.markOpeningRegistrationLeaving();
         await this.closeProduct();
+        if (opening) await opening.unregister().catch(() => undefined);
         // The gated archive/reinitialize rechecks (without exemption) that every Host, including
         // this one, has deregistered before mutating the control root.
         const archive = await archiveCurrentRuntimeRootForReset(authority, storageRoot);
@@ -813,12 +874,27 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   public handleWebviewMessage(clientId: BridgeClientId, message: WebviewToExtensionMessage): void {
     const webview = this.webviews.get(clientId);
     if (!webview) return;
-    if ((this.disposed || this.productClosing || this.productClosed)
+    if ((this.runtimeFailure || this.disposed || this.productClosing || this.productClosed)
       && message.type !== BridgeMessageType.Ping
       && message.type !== BridgeMessageType.GlobalSettingsActivity
       && message.type !== BridgeMessageType.GlobalSettingsFlushResult) {
       // Existing save-barrier acknowledgements may finish while the Runtime closes. Ready/resync
       // and business requests must not start new work, including configuration-only writers.
+      if (this.runtimeFailure) {
+        this.commandRouter.beginClose();
+        this.broadcast({
+          id: randomUUID(),
+          type: BridgeMessageType.Error,
+          channel: 'control',
+          correlationId: message.id,
+          payload: {
+            code: 'runtime_unavailable',
+            requestType: message.type,
+            message: this.runtimeFailureMessage(this.runtimeFailure)
+          }
+        }, clientId);
+        return;
+      }
       this.commandRouter.rejectClosed(clientId, webview, message);
       return;
     }
@@ -826,6 +902,20 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   }
 
   public handleReliableKernelControl(clientId: BridgeClientId, message: unknown): Promise<boolean> {
+    if (this.runtimeFailure) {
+      if (this.webviews.has(clientId)) {
+        this.broadcast({
+          id: randomUUID(),
+          type: BridgeMessageType.Error,
+          channel: 'control',
+          payload: {
+            code: 'runtime_unavailable',
+            message: this.runtimeFailureMessage(this.runtimeFailure)
+          }
+        }, clientId);
+      }
+      return Promise.resolve(false);
+    }
     return this.product.application.webviewFeed.handleControl(clientId, message);
   }
 
@@ -909,6 +999,22 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     });
   }
 
+  /** Releases the temporary `{ opening: true }` registration handle once extension.ts starts the full participant. */
+  public handoffOpeningMaintenanceRegistration(): void {
+    this.openingMaintenanceRegistration = undefined;
+  }
+
+  public isClosedOrFailed(): boolean {
+    return Boolean(this.runtimeFailure || this.disposed || this.productClosing || this.productClosed);
+  }
+
+  private async markOpeningRegistrationLeaving(): Promise<ExclusiveMaintenanceRegistration | undefined> {
+    const opening = this.openingMaintenanceRegistration;
+    this.openingMaintenanceRegistration = undefined;
+    if (opening) await opening.markLeaving().catch(() => undefined);
+    return opening;
+  }
+
   /** Closes this window's Runtime before an offline data-directory change; the window reloads afterwards. */
   public async closeRuntime(): Promise<void> {
     await this.dispose();
@@ -955,7 +1061,9 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       this.historyEmitter?.dispose();
       this.historyRevealEmitter?.dispose();
     }
+    const opening = await this.markOpeningRegistrationLeaving();
     await this.closeProduct();
+    if (opening) await opening.unregister().catch(() => undefined);
   }
 
   private closeProduct(): Promise<void> {
@@ -1556,19 +1664,39 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     }
   }
 
+  private runtimeFailureMessage(error: Error): string {
+    return `运行连接已停止：${error.message}。请重载窗口，未发送的输入会保留。`;
+  }
+
   private onRuntimeFailure(error: Error): void {
     if (this.disposed || this.productClosing || this.runtimeFailure) return;
     this.runtimeFailure = error;
+    this.commandRouter.beginClose();
     console.error('[LimCode] Runtime 已停止，首次故障：', error);
     this.externalHistoryWatcher.cancel();
     if (this.historyRefreshTimer) clearTimeout(this.historyRefreshTimer);
     if (this.interactionAttentionRefreshTimer) clearTimeout(this.interactionAttentionRefreshTimer);
-    const message = `运行连接已停止：${error.message}。请重载窗口，未发送的输入会保留。`;
+    const message = this.runtimeFailureMessage(error);
     this.broadcast({ id: randomUUID(), type: BridgeMessageType.Error, channel: 'control',
       payload: { code: 'runtime_unavailable', message } });
-    // Quiesce through the existing handoff. Failed cleanup retains ownership until reload;
-    // it must never grant a peer execution while native work is still in flight.
-    void this.closeProduct().catch(closeError => console.error('[LimCode] Runtime 故障收尾未完成。', closeError));
+    // Quiesce through the existing handoff. Mark maintenance participation leaving first and
+    // unregister only after closeProduct() succeeds; failed cleanup stays leaving until reload.
+    void (async () => {
+      const opening = await this.markOpeningRegistrationLeaving();
+      await Promise.resolve(this.runtimeFailureHooks?.beforeClose?.(error)).catch((hookError) => {
+        console.warn('[LimCode] Runtime 故障前维护参与者退场失败。', hookError);
+      });
+      try {
+        await this.closeProduct();
+      } catch (closeError) {
+        console.error('[LimCode] Runtime 故障收尾未完成。', closeError);
+        return;
+      }
+      if (opening) await opening.unregister().catch(() => undefined);
+      await Promise.resolve(this.runtimeFailureHooks?.afterClose?.(error)).catch((hookError) => {
+        console.warn('[LimCode] Runtime 故障后维护参与者注销失败。', hookError);
+      });
+    })();
     void vscode.window.showErrorMessage(`${EXTENSION_BRAND}：${message}`, '重载窗口').then(async choice => {
       if (!choice) return;
       this.broadcast({ id: randomUUID(), type: BridgeMessageType.ComposerDraftSave, channel: 'control' });

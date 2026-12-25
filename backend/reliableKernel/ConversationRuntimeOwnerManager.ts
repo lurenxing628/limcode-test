@@ -6,16 +6,21 @@ import { ExecutionHandoffError } from './executionLeaseFence';
 import { parseRootBinding } from './rootAuthority';
 import {
   classifyRecordedProcess,
+  delay,
+  isMissingError,
   isolateDeadClaimRecord,
-  ownProcessStartIdentity,
+  ownProcessStartIdentityAsync,
   readClaimRecord,
   releaseClaimRecord,
   requireNonEmptyText,
-  tryPublishClaimRecord
+  tryPublishClaimRecordDetailed
 } from './runtimeClaimPrimitives';
 
 export const CONVERSATION_RUNTIME_OWNERS_DIRECTORY = 'conversation-owners';
 export const CONVERSATION_RUNTIME_OWNER_RECORD_FILE = 'owner.json';
+
+const MAX_CONSECUTIVE_MISSING_PUBLISH_ERRORS = 8;
+const MISSING_PUBLISH_RETRY_DELAY_MS = 25;
 
 /**
  * Durable per-conversation Runtime owner record. The identity tuple (dataSetId, rootInstanceId,
@@ -182,7 +187,7 @@ export class ConversationRuntimeOwnerManager {
   private readonly rootInstanceId: string;
   private readonly rootGeneration: number;
   private readonly processId = process.pid;
-  private readonly processStartIdentity = ownProcessStartIdentity();
+  private processStartIdentity: string | undefined;
   private readonly owned = new Map<string, OwnedConversation>();
   /** Released locally; retained only to retry exact-token durable cleanup after an I/O failure. */
   private readonly pendingReleases = new Map<string, OwnedConversation>();
@@ -467,6 +472,9 @@ export class ConversationRuntimeOwnerManager {
     busy: 'throw' | 'return'
   ): Promise<OwnedConversation | undefined> {
     if (this.processStartIdentity === undefined) {
+      this.processStartIdentity = await ownProcessStartIdentityAsync();
+    }
+    if (this.processStartIdentity === undefined) {
       throw new ConversationRuntimeOwnerClaimError(
         'conversation-runtime-owner-unavailable',
         'This platform cannot verify the Runtime Host process start identity; conversation ownership is disabled.'
@@ -485,18 +493,47 @@ export class ConversationRuntimeOwnerManager {
       startedAt: new Date().toISOString()
     };
     await fs.mkdir(path.dirname(claimPath), { recursive: true, mode: 0o700 });
+    let consecutiveMissingPublishErrors = 0;
+    let consecutiveVanished = 0;
+    let lastMissingPublishError: unknown;
     for (;;) {
       if (this.closed) throw closedManagerError();
       await this.assertBindingCurrent();
-      if (await tryPublishClaimRecord(
+      const publish = await tryPublishClaimRecordDetailed(
         claimPath,
         CONVERSATION_RUNTIME_OWNER_RECORD_FILE,
         `${JSON.stringify(metadata)}\n`
-      )) {
+      );
+      if (publish.published) {
         return { conversationId, claimPath, ownerToken: metadata.ownerToken, pins: 0, commandClaim: false };
       }
       const record = await this.readRecord(claimPath);
-      if (!record) continue;
+      if (!record) {
+        if (publish.error !== undefined) {
+          lastMissingPublishError = publish.error;
+          consecutiveMissingPublishErrors += 1;
+          if (consecutiveMissingPublishErrors >= MAX_CONSECUTIVE_MISSING_PUBLISH_ERRORS) {
+            let missing = false;
+            try {
+              await fs.lstat(claimPath);
+            } catch (statError) {
+              if (isMissingError(statError)) missing = true;
+              else throw statError;
+            }
+            if (missing) throw lastMissingPublishError;
+            consecutiveMissingPublishErrors = 0;
+            lastMissingPublishError = undefined;
+            continue;
+          }
+          await delay(Math.min(MISSING_PUBLISH_RETRY_DELAY_MS * consecutiveMissingPublishErrors, 250));
+        } else if (++consecutiveVanished > 1) {
+          await delay(MISSING_PUBLISH_RETRY_DELAY_MS);
+        }
+        continue;
+      }
+      consecutiveMissingPublishErrors = 0;
+      consecutiveVanished = 0;
+      lastMissingPublishError = undefined;
       if (record.conversationId !== conversationId) {
         throw new ConversationRuntimeOwnerClaimError(
           'conversation-runtime-owner-invalid',

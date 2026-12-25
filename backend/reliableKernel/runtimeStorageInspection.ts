@@ -1,9 +1,10 @@
 import Database from 'better-sqlite3';
-import { constants } from 'node:fs';
+import { constants, type BigIntStats } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { isPathBelow,isSamePath } from '../capabilities/filesystem/pathContainment';
+import { inProcessSqliteDatabasePaths } from '../capabilities/filesystem/sqliteDatabaseFileGuard';
 import { createRuntimeRootPaths,type RootBinding } from './contracts';
 import { assertDatabaseBinding,configureReaderConnection } from './databaseSchema';
 import { RootAuthority,type HistoricalRootBinding } from './rootAuthority';
@@ -110,9 +111,15 @@ export async function createRuntimeDataSetDatabaseSnapshot(
      * copy is then closed by every other connection of this process; see runtimeSnapshotAudit.
      */
     beforeOpen?(snapshotPath: string): Promise<void>;
+    /** Optional pre-copied private SQLite files (e.g. taken together with packed CAS under maintenance). */
+    copy?(): Promise<{ databasePath: string; remove(): Promise<void> }>;
   } = {}
 ): Promise<RuntimeDataSetDatabaseSnapshot> {
-  return openRuntimeDatabaseSnapshotCopy(await copyRuntimeDataSetDatabase(candidate, binding), binding, options);
+  return openRuntimeDatabaseSnapshotCopy(
+    options.copy ? await options.copy() : await copyRuntimeDataSetDatabase(candidate, binding),
+    binding,
+    options
+  );
 }
 
 /**
@@ -218,15 +225,42 @@ export async function copyRuntimeDataSetDatabase(
  * its WAL, never its -shm, in a fresh temporary directory; the source is only copied, never opened
  * by SQLite. Same caller contract: never a database this process has open.
  */
+async function inProcessSqliteFileStats(): Promise<BigIntStats[]> {
+  const openPaths = inProcessSqliteDatabasePaths();
+  if (openPaths.length === 0) return [];
+  const stats: BigIntStats[] = [];
+  for (const open of openPaths) {
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      try {
+        stats.push(await fs.stat(`${open}${suffix}`, { bigint: true }));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
+  }
+  return stats;
+}
+
+function assertNotInProcessSqliteStat(filePath: string, stat: BigIntStats, held: readonly BigIntStats[]): void {
+  for (const open of held) {
+    if (open.dev === stat.dev && open.ino === stat.ino) {
+      throw new Error(`Refusing to copy an in-process open SQLite file (POSIX lock guard): ${filePath}`);
+    }
+  }
+}
+
 export async function copyRuntimeSqliteFiles(
   configurationRootPath: string,
   sourceDatabasePath: string
 ): Promise<{ databasePath: string; remove(): Promise<void> }> {
   await assertNoSymbolicPath(configurationRootPath, sourceDatabasePath);
-  if (!(await fs.lstat(sourceDatabasePath)).isFile()) throw new Error('Historical SQLite database is not a regular file.');
+  const sourceStat = await fs.lstat(sourceDatabasePath, { bigint: true });
+  if (!sourceStat.isFile()) throw new Error('Historical SQLite database is not a regular file.');
+  const held = await inProcessSqliteFileStats();
+  assertNotInProcessSqliteStat(sourceDatabasePath, sourceStat, held);
   // Named with this process id: a crashed process's copies are found and removed (sweepDataRootRelocationLeftovers).
   const temporaryRoot = await fs.mkdtemp(path.join(os.tmpdir(), `limcode-runtime-history-${process.pid}-`));
-  const remove = () => fs.rm(temporaryRoot, { recursive: true, force: true });
+  const remove = () => fs.rm(temporaryRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
   try {
     const databasePath = path.join(temporaryRoot, 'limcode.sqlite');
     await fs.copyFile(sourceDatabasePath, databasePath, constants.COPYFILE_FICLONE);
@@ -234,9 +268,10 @@ export async function copyRuntimeSqliteFiles(
       const source = `${sourceDatabasePath}${suffix}`;
       if (!await exists(source)) continue;
       await assertNoSymbolicPath(configurationRootPath, source);
-      const stat = await fs.lstat(source);
+      const stat = await fs.lstat(source, { bigint: true });
       if (!stat.isFile()) throw new Error(`Historical SQLite sidecar is not a regular file: ${suffix}`);
-      if (suffix === '-journal' && stat.size > 0) {
+      assertNotInProcessSqliteStat(source, stat, held);
+      if (suffix === '-journal' && stat.size > 0n) {
         throw new Error('Historical SQLite has a rollback journal; finish its existing offline recovery first.');
       }
       if (suffix === '-wal') await fs.copyFile(source, `${databasePath}${suffix}`, constants.COPYFILE_FICLONE);

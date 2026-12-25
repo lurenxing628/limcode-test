@@ -566,7 +566,7 @@ class ExclusiveMaintenanceRequester<T> {
           const ready = await this.prepare(false);
           if (ready !== 'ready') return ready as AbandonOutcome;
         }
-        const locked = await withLocks(async () => {
+        const locked = await this.acquireLocksWithHeartbeat(withLocks, async () => {
           assertLocksHeld(this.paths, this.input);
           return this.lockedRound();
         });
@@ -583,6 +583,53 @@ class ExclusiveMaintenanceRequester<T> {
   }
 
   /**
+   * Keeps the published request's heartbeatAt fresh while waiting on `withLocks` (e.g. if another
+   * window holds admission/maintenance for > 15 s). Stops and drains any in-flight heartbeat write
+   * before entering `body` or exiting, so it never races with `lockedRound` or `withdraw`.
+   */
+  private async acquireLocksWithHeartbeat<R>(
+    withLocks: RuntimeExclusiveMaintenanceRunInput['withLocks'],
+    body: () => Promise<R>
+  ): Promise<R> {
+    if (!this.request) return withLocks(body);
+    let waitingForLocks = true;
+    let inFlight: Promise<void> | undefined;
+    const intervalMs = Math.max(50, Math.min(EXCLUSIVE_MAINTENANCE_DEFAULTS.heartbeatMs, this.prepareTimeoutMs / 2));
+    const tick = (): void => {
+      if (!waitingForLocks || inFlight || !this.request) return;
+      if (this.input.isCancelled?.()) {
+        clearInterval(timer);
+        return;
+      }
+      inFlight = (async () => {
+        if (!waitingForLocks || !this.request || this.input.isCancelled?.()) return;
+        const current = this.request;
+        const refreshed = { ...current, heartbeatAt: new Date().toISOString() };
+        this.request = refreshed;
+        this.local.request = refreshed;
+        await writeDurableJson(requestPath(this.paths, refreshed.requestId), refreshed);
+        this.lastWrite = this.now();
+      })().catch(() => undefined).finally(() => { inFlight = undefined; });
+    };
+    const timer = setInterval(tick, intervalMs);
+    timer.unref?.();
+    const stopHeartbeat = async (): Promise<void> => {
+      if (!waitingForLocks) return;
+      waitingForLocks = false;
+      clearInterval(timer);
+      await inFlight;
+    };
+    try {
+      return await withLocks(async () => {
+        await stopHeartbeat();
+        return body();
+      });
+    } finally {
+      await stopHeartbeat();
+    }
+  }
+
+  /**
    * The short part under the locks: prepare, confirm, beforeGo, go, operation. Every step has a
    * limit. Windows waiting to open meanwhile see what it does (the maintenance activity marker).
    */
@@ -590,7 +637,9 @@ class ExclusiveMaintenanceRequester<T> {
     return withRuntimeMaintenanceActivity({
       operation: this.operationName, description: this.activity, stage: '正在请其它窗口让出'
     }, async (activity): Promise<Outcome<T> | typeof RETRY> => {
+      if (this.input.isCancelled?.()) return this.abandon('cancelled', this.hosts, '已取消。');
       await this.refreshHosts();
+      if (this.input.isCancelled?.()) return this.abandon('cancelled', this.hosts, '已取消。');
       if (this.hosts.length > 0 || this.leaving.length > 0 || await this.requesterBusy()) {
         const refused = await this.gate();
         if (refused) return refused;
@@ -602,6 +651,7 @@ class ExclusiveMaintenanceRequester<T> {
           if (confirmed !== 'ready') return confirmed;
         }
       }
+      if (this.input.isCancelled?.()) return this.abandon('cancelled', this.hosts, '已取消。');
       const frozen = await this.freeze();
       if (frozen !== 'ready') return frozen;
       try {
@@ -612,6 +662,8 @@ class ExclusiveMaintenanceRequester<T> {
           const released = await this.release(goPublished);
           if (released !== 'ready') return released;
         }
+        // Once go is published windows reload anyway; only cancel when no go was published.
+        if (!goPublished && this.input.isCancelled?.()) return this.abandon('cancelled', this.hosts, '已取消。');
         // Last check: the requester's own window started nothing since beforeGo.
         const own = await this.requesterBusy();
         if (own) {
@@ -1753,17 +1805,38 @@ function describeError(error: unknown): string {
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
+const WINDOWS_RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 150, 250];
+
+async function renameWithWindowsRetry(source: string, destination: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.rename(source, destination);
+      return;
+    } catch (error) {
+      if (process.platform !== 'win32'
+        || attempt >= WINDOWS_RENAME_RETRY_DELAYS_MS.length
+        || !RETRYABLE_REMOVE_CODES.has(String((error as NodeJS.ErrnoException)?.code))) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, WINDOWS_RENAME_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 async function writeDurableJson(file: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  const handle = await fs.open(temporary, 'wx', 0o600);
   try {
-    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    await handle.sync();
+    const handle = await fs.open(temporary, 'wx', 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await renameWithWindowsRetry(temporary, file);
   } finally {
-    await handle.close();
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
   }
-  try { await fs.rename(temporary, file); }
-  finally { await fs.rm(temporary, { force: true }); }
   await syncDirectoryDurably(path.dirname(file));
 }

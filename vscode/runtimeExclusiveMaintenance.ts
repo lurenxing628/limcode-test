@@ -1,7 +1,10 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { RuntimeRootPaths } from '../backend/reliableKernel/contracts';
 import {
   holdExclusiveMaintenanceWork, readExclusiveMaintenanceRefusal, requestExclusiveRuntimeMaintenance, runExclusiveRuntimeMaintenance,
+  runtimeExclusiveMaintenanceDirectory,
   startExclusiveMaintenanceParticipant as startProtocolParticipant, type ExclusiveMaintenanceRefusal,
   type ExclusiveMaintenanceBusy, type ExclusiveMaintenanceOperation, type ExclusiveMaintenanceParticipant, type ExclusiveMaintenanceProgress,
   type ExclusiveMaintenanceConfirmContext, type RuntimeExclusiveMaintenanceInput, type RuntimeExclusiveMaintenanceOutcome,
@@ -32,9 +35,14 @@ export interface ExclusiveMaintenanceParticipantOptions {
   /**
    * Asks this window's Webviews to write unsent input into their state at once (their own saves
    * are debounced); returns how many were asked. Called when a countdown or notice starts and right
-   * before this window reloads, which then waits DRAFT_SAVE_SETTLE_MS for those writes.
+   * before this window reloads, which then waits DRAFT_SAVE_SETTLE_MS for those writes to land.
    */
   saveDrafts?(): number;
+  /**
+   * Invoked only after the formal participant registration succeeds, so callers can safely hand
+   * off any temporary `{ opening: true }` registration without losing fallback cleanup on failure.
+   */
+  onRegistered?(): void;
 }
 
 /** After asking the Webviews to save, the reload waits this long for their writes to land. */
@@ -83,6 +91,7 @@ export function startExclusiveMaintenanceParticipant(
   };
   // A promise to reload is followed only while this participant answers (see promiseReload).
   let stopped = false;
+  let initialError = false;
   const answering = (): boolean => !stopped && options.isCurrent?.() !== false;
   const participant = startProtocolParticipant(paths, hostBootId, {
     busyReason: async () => {
@@ -119,13 +128,38 @@ export function startExclusiveMaintenanceParticipant(
     ...(options.pollMs !== undefined ? { pollMs: options.pollMs } : {}),
     ...(options.isCurrent ? { isCurrent: options.isCurrent } : {}),
     ...(options.processId !== undefined ? { processId: options.processId } : {}),
-    onError: (error) => console.warn('[LimCode] 多窗口维护协作检查失败。', error)
+    onError: (error) => {
+      initialError = true;
+      console.warn('[LimCode] 多窗口维护协作检查失败。', error);
+    }
   });
+  if (options.onRegistered) {
+    void participant.checkNow().then(async () => {
+      if (stopped || options.isCurrent?.() === false) return;
+      if (!initialError || await isFormalParticipantRegistered(paths, hostBootId)) {
+        options.onRegistered?.();
+      }
+    }, () => undefined);
+  }
   return {
     checkNow: () => participant.checkNow(),
     dispose: () => { stopped = true; return participant.dispose(); },
     unregister: () => { stopped = true; return participant.unregister(); }
   };
+}
+
+async function isFormalParticipantRegistered(paths: RuntimeRootPaths, hostBootId: string): Promise<boolean> {
+  const file = path.join(
+    runtimeExclusiveMaintenanceDirectory(paths),
+    'hosts',
+    `${hostBootId.replace(/[^a-zA-Z0-9._-]/g, '_')}.json`
+  );
+  try {
+    const record = JSON.parse(await fs.readFile(file, 'utf8')) as { hostBootId?: unknown; openingAt?: unknown };
+    return record?.hostBootId === hostBootId && record.openingAt === undefined;
+  } catch {
+    return false;
+  }
 }
 
 /**

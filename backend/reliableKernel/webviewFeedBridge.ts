@@ -121,6 +121,7 @@ interface FeedClient {
 const FEED_ACK_TIMEOUT_MS = 30_000;
 const FEED_MAX_FRAME_RESENDS = 1;
 const FEED_RECOVERY_MAX_DELAY_MS = 30_000;
+const FEED_MAX_RECOVERY_ATTEMPTS = 5;
 const TRANSIENT_BATCH_INTERVAL_MS = 32;
 const TRANSIENT_BATCH_MAX_EVENTS = 128;
 const TRANSIENT_ACK_TIMEOUT_MS = 2_000;
@@ -269,6 +270,7 @@ export type ReliableKernelFeedBridgeErrorHandler = (
 export interface ReliableKernelWebviewFeedBridgeOptions {
   ackTimeoutMs?: number;
   maxFrameResends?: number;
+  maxRecoveryAttempts?: number;
   transientAckTimeoutMs?: number;
   maxTransientSnapshotResends?: number;
 }
@@ -279,6 +281,7 @@ export class ReliableKernelWebviewFeedBridge {
   private readonly clients = new Map<BridgeClientId, FeedClient>();
   private readonly ackTimeoutMs: number;
   private readonly maxFrameResends: number;
+  private readonly maxRecoveryAttempts: number;
   private readonly transientAckTimeoutMs: number;
   private readonly maxTransientSnapshotResends: number;
   private readonly transientReplay = new ReliableTransientReplayStore();
@@ -298,6 +301,11 @@ export class ReliableKernelWebviewFeedBridge {
       options.maxFrameResends,
       FEED_MAX_FRAME_RESENDS,
       'maxFrameResends'
+    );
+    this.maxRecoveryAttempts = nonNegativeInteger(
+      options.maxRecoveryAttempts,
+      FEED_MAX_RECOVERY_ATTEMPTS,
+      'maxRecoveryAttempts'
     );
     this.transientAckTimeoutMs = positiveInteger(
       options.transientAckTimeoutMs,
@@ -349,6 +357,7 @@ export class ReliableKernelWebviewFeedBridge {
     const client = this.clients.get(clientId);
     if (!client || client.closed) return;
     client.ready = true;
+    client.recoveryAttempt = 0;
     if (activeConversationId !== undefined) {
       client.meta = plainMeta({ ...client.meta, conversationId: activeConversationId ?? undefined });
     }
@@ -1317,14 +1326,20 @@ export class ReliableKernelWebviewFeedBridge {
 
   /**
    * A missing ACK is evidence about this Webview renderer, not the durable Feed. Re-send the exact
-   * same frame at most once, then suspend until a new Ready generation instead of manufacturing an
-   * unbounded sequence of snapshots and sessions for a zombie renderer.
+   * same frame up to `maxFrameResends`, then disconnect and schedule bounded exponential backoff
+   * recovery up to `maxRecoveryAttempts` so a transiently stalled renderer self-heals while a
+   * zombie renderer suspends (`ready = false`) until a new Ready generation instead of looping.
    */
   private retryOrSuspendDataPost(client: FeedClient, pending: FeedDataPost): void {
     if (client.lastDataPost !== pending || client.closed || !client.ready || !client.visible) return;
     if (pending.resendCount >= this.maxFrameResends) {
-      client.ready = false;
+      if (client.recoveryAttempt >= this.maxRecoveryAttempts) {
+        client.ready = false;
+        this.disconnectClient(client);
+        return;
+      }
       this.disconnectClient(client);
+      if (!client.closed) this.scheduleRecovery(client);
       return;
     }
     if (pending.ackTimer) clearTimeout(pending.ackTimer);
@@ -1501,6 +1516,11 @@ export class ReliableKernelWebviewFeedBridge {
 
   private scheduleRecovery(client: FeedClient): void {
     if (client.closed || !client.ready || !client.visible || client.recoveryTimer) return;
+    if (client.recoveryAttempt >= this.maxRecoveryAttempts) {
+      client.ready = false;
+      this.disconnectClient(client);
+      return;
+    }
     const delay = this.nextRecoveryDelay(client);
     client.recoveryTimer = setTimeout(() => {
       client.recoveryTimer = undefined;
@@ -1523,6 +1543,11 @@ export class ReliableKernelWebviewFeedBridge {
       || !client.visible
       || client.navigationGeneration !== navigationGeneration
     ) return Promise.resolve(false);
+    if (client.recoveryAttempt >= this.maxRecoveryAttempts) {
+      client.ready = false;
+      this.disconnectClient(client);
+      return Promise.resolve(false);
+    }
     // A synchronous post failure can schedule recovery while feed.connect() is still unwinding.
     // Keep the active connection promise as the sole owner of recovery instead of letting that
     // timer replace it after this attempt rejects.

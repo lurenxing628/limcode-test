@@ -133,7 +133,7 @@ export async function readRuntimeDataSetFacts(
     });
     return { binding, ...facts };
   } finally {
-    await copy.remove();
+    await removeCopyBestEffort(copy);
   }
 }
 
@@ -162,7 +162,7 @@ export async function readRuntimeBackupFacts(
     }
     return { files, facts };
   } finally {
-    await copy.remove();
+    await removeCopyBestEffort(copy);
   }
 }
 
@@ -201,24 +201,42 @@ export function runtimeDataSetFileStateBytes(files: string): number | undefined 
   return match ? Number(match[1]) + Number(match[2] ?? 0) : undefined;
 }
 
+const COPY_REMOVE_RETRY_DELAYS_MS = [25, 50, 100, 200, 400];
+const COPY_REMOVE_TRANSIENT_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
+async function removeCopyBestEffort(copy: { remove(): Promise<void> }): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await copy.remove();
+      return;
+    } catch (error) {
+      const code = String((error as NodeJS.ErrnoException | null)?.code ?? '');
+      if (!COPY_REMOVE_TRANSIENT_CODES.has(code) || attempt >= COPY_REMOVE_RETRY_DELAYS_MS.length) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, COPY_REMOVE_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 function runWorker(data: RuntimeDataSetFactsWorkerData): Promise<Omit<RuntimeDataSetFacts, 'binding'>> {
   return new Promise((resolve, reject) => {
-    let settled = false;
+    let response: RuntimeDataSetFactsWorkerResponse | undefined;
+    let workerError: Error | undefined;
     const worker = new Worker(path.join(__dirname, 'runtimeDataSetFactsWorker.js'), { workerData: data });
     worker.once('message', (message: RuntimeDataSetFactsWorkerResponse) => {
-      settled = true;
-      if (message.ok) resolve(message.facts);
-      else reject(new RuntimeDataSetFactsError(message.error.message, message.error.code));
+      response = message;
     });
     worker.once('error', (error) => {
-      if (settled) return;
-      settled = true;
-      reject(error);
+      workerError = error;
     });
     worker.once('exit', (code) => {
-      if (settled) return;
-      settled = true;
-      reject(new Error(`历史库读取线程异常退出（退出码 ${code}）。`));
+      // Resolve only after the worker exited so SQLite handles on the private copy are closed
+      // before callers remove the temporary files.
+      if (workerError) reject(workerError);
+      else if (code !== 0 || !response) reject(new Error(`历史库读取线程异常退出（退出码 ${code}）。`));
+      else if (response.ok) resolve(response.facts);
+      else reject(new RuntimeDataSetFactsError(response.error.message, response.error.code));
     });
   });
 }

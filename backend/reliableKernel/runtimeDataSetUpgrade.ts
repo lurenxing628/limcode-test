@@ -13,9 +13,12 @@ import {
 import {
   assertNoSymbolicPath, createRuntimeDataSetDatabaseSnapshot, requireCompleteRuntimeDataSet
 } from './runtimeStorageInspection';
+import { runtimeDataSetFileState } from './runtimeDataSetFacts';
 import { auditRuntimeSnapshot } from './runtimeSnapshotAudit';
-import { readRuntimeDataSetMergeLedgerRecord, runtimeDataSetMergeSourceUnchanged,
-  rememberMergedSourceFormatUpgrade } from './runtimeDataSetMergeLedger';
+import {
+  readRuntimeDataSetMergeLedgerRecord, rememberMergedSourceFormatUpgrade,
+  runtimeDataSetMergeSourceUnchanged, sameRuntimeDataSetFingerprint, sameRuntimeDataSetIdentity
+} from './runtimeDataSetMergeLedger';
 import {
   createVscodeRootAuthority, inspectVscodeRuntimeDataSets, resolveVscodeRuntimeDataSet,
   type VscodeRuntimeDataSetCandidate, type VscodeRuntimeDataSetInspection
@@ -43,12 +46,17 @@ export interface RuntimeDataSetUpgradeFailure {
   message: string;
 }
 
+export interface RuntimeDataSetUpgradeOptions extends RuntimeEpochMigrationOptions {
+  signal?: AbortSignal;
+}
+
 export interface RuntimeDataSetUpgradeBatchOptions {
   /** Startup already prepares the selected Runtime before registering its Host. Defaults to true. */
   excludeSelected?: boolean;
   excludeCandidateIds?: readonly string[];
   /** Stop before the next root when activation ends or its configuration root changes. */
   shouldContinue?(): boolean;
+  signal?: AbortSignal;
 }
 
 export interface RuntimeDataSetUpgradeBatchResult {
@@ -59,8 +67,9 @@ export interface RuntimeDataSetUpgradeBatchResult {
 
 /**
  * Automatically handles recognized predecessors one at a time. Inventory is read-only; each
- * target reacquires admission and rechecks identity, releasing it before the next target so
- * normal Host registration and configuration maintenance are not blocked for the entire batch.
+ * target checks identity under a short configuration admission, runs the backup/upgrade/audit
+ * under its own maintenance claim alone, and updates the ledger afterwards so normal Host
+ * registration and configuration maintenance are not blocked for the entire batch.
  */
 export async function upgradeDiscoveredRuntimeDataSets(
   paths: { globalStoragePath: string },
@@ -70,7 +79,7 @@ export async function upgradeDiscoveredRuntimeDataSets(
   const excluded = new Set(options.excludeCandidateIds ?? []);
   const report: RuntimeDataSetUpgradeBatchResult = { results: [], failures: [], stopped: false };
   const keepGoing = (): boolean => {
-    if (options.shouldContinue?.() !== false) return true;
+    if (!options.signal?.aborted && options.shouldContinue?.() !== false) return true;
     report.stopped = true;
     return false;
   };
@@ -118,8 +127,12 @@ export async function upgradeDiscoveredRuntimeDataSets(
         candidateId: candidate.id,
         expectedDataSetId: candidate.dataSetId,
         expectedRootInstanceId: candidate.rootInstanceId ?? ''
-      }));
+      }, options.signal ? { signal: options.signal } : {}));
     } catch (error) {
+      if (options.signal?.aborted) {
+        report.stopped = true;
+        break;
+      }
       report.failures.push(upgradeFailure('upgrade', error, candidate.id));
     }
   }
@@ -127,78 +140,134 @@ export async function upgradeDiscoveredRuntimeDataSets(
 }
 
 /**
- * Backs up and upgrades one exact published Runtime in place. Selection and shared
- * configuration remain untouched; only this target must be offline. This command never creates
- * a Runtime, runs physical cutover, registers a Host, or resumes historical work.
+ * Backs up and upgrades one exact published non-selected Runtime in place. Selection and shared
+ * configuration remain untouched; only this target must be offline. Runs in three lock-ordered
+ * stages so heavy backup, migration and snapshot audit I/O never hold global admission:
+ *   1. Short configuration admission to verify identity, non-selected status and cached merge state.
+ *   2. Target maintenance claim alone for offline check, migration and snapshot audit.
+ *   3. Short configuration admission (after releasing maintenance) to record format upgrade if needed.
+ * This command never creates a Runtime, runs physical cutover, registers a Host, or resumes historical work.
  */
 export async function upgradeRuntimeDataSet(
   paths: { globalStoragePath: string },
   input: RuntimeDataSetUpgradeInput,
-  options: RuntimeEpochMigrationOptions = {}
+  options: RuntimeDataSetUpgradeOptions = {}
 ): Promise<RuntimeDataSetUpgradeResult> {
   const storagePaths = { globalStoragePath: path.resolve(paths.globalStoragePath) };
   const request = Object.freeze({ ...input });
-  return withRuntimeDataRootAdmission(storagePaths.globalStoragePath, async () => {
+  const signal = options.signal;
+  const wait = signal ? { signal } : undefined;
+  signal?.throwIfAborted();
+
+  // Stage 1: short admission to validate selection, identity and cached merge record.
+  const stage1 = await withRuntimeDataRootAdmission(storagePaths.globalStoragePath, async () => {
+    signal?.throwIfAborted();
     const candidate = await resolveVscodeRuntimeDataSet(storagePaths, request.candidateId);
     assertExpectedIdentity(candidate, request);
+    assertNotSelected(candidate);
     const authority = createVscodeRootAuthority(candidate);
-    // Windows opening meanwhile wait on the admission and say why (the backup can take a while).
-    return withRuntimeMaintenance(authority.expectedPaths(), () => withRuntimeMaintenanceActivity({
-      operation: 'data-set-upgrade', description: '备份并升级旧版本的聊天记录'
-    }, async () => {
-      const current = await resolveVscodeRuntimeDataSet(storagePaths, request.candidateId);
-      assertExpectedIdentity(current, request);
-      try {
-        await assertNoSymbolicPath(current.configurationRootPath, runtimeHostLivenessDirectory(authority.expectedPaths()));
-      } catch (error) {
-        // A never-opened or fully cleaned offline Runtime may have no liveness directory.
-        // Existing links (including dangling ones) are rejected by lstat before this branch.
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-      await assertRuntimeHostsOffline(authority.expectedPaths());
-      if (current.requiresRecovery
-        || await physicalCutoverRecoveryRequired(current.runtimeScopeRootPath)
-        || await readPhysicalCutoverRequest(current.runtimeScopeRootPath)) {
-        throw new RootAuthorityError(
-          'runtime-data-set-upgrade-cutover-required',
-          '此历史库存在独立的归档或重置恢复流程，不能通过格式升级执行；原数据保持不变。'
-        );
-      }
+    const record = await readRuntimeDataSetMergeLedgerRecord(storagePaths, request.candidateId);
+    // Consult only already cached evidence before migration; do not hash the historical database again.
+    const mergedBeforeUpgrade = record?.state === 'merged'
+      && await runtimeDataSetMergeSourceUnchanged(candidate, record).catch(() => false);
+    return { authority, record, mergedBeforeUpgrade };
+  }, wait);
 
-      // Do not require a complete root before migration: the exact predecessor journal owns
-      // recovery of valid 3→4, 3/4→5 and 3/4/5→6 pending boundaries, including a committed SQLite file.
-      const record = await readRuntimeDataSetMergeLedgerRecord(storagePaths, request.candidateId);
-      // Consult only already cached evidence before migration; do not hash the historical database again.
-      const mergedBeforeUpgrade = record?.state === 'merged'
-        && await runtimeDataSetMergeSourceUnchanged(current, record).catch(() => false);
-      const migration = await migratePreviousRuntimeEpochIfRequired(authority, options);
-      const upgraded = await resolveVscodeRuntimeDataSet(storagePaths, request.candidateId);
-      assertExpectedIdentity(upgraded, request);
-      const historical = await requireCompleteRuntimeDataSet(upgraded);
-      if (historical.runtimeKernelEpoch !== RUNTIME_KERNEL_EPOCH) {
-        throw new RootAuthorityError(
-          'runtime-epoch-migration-unsupported',
-          `第 ${historical.runtimeKernelEpoch} 代运行数据没有已验证的无损升级路径；原数据保持不变。`
-        );
+  signal?.throwIfAborted();
+
+  // Stage 2: hold only this root's maintenance claim for backup, epoch migration and snapshot audit.
+  const stage2 = await withRuntimeMaintenance(stage1.authority.expectedPaths(), () => withRuntimeMaintenanceActivity({
+    operation: 'data-set-upgrade', description: '备份并升级旧版本的聊天记录'
+  }, async () => {
+    signal?.throwIfAborted();
+    const current = await resolveVscodeRuntimeDataSet(storagePaths, request.candidateId);
+    assertExpectedIdentity(current, request);
+    assertNotSelected(current);
+    try {
+      await assertNoSymbolicPath(current.configurationRootPath, runtimeHostLivenessDirectory(stage1.authority.expectedPaths()));
+    } catch (error) {
+      // A never-opened or fully cleaned offline Runtime may have no liveness directory.
+      // Existing links (including dangling ones) are rejected by lstat before this branch.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    await assertRuntimeHostsOffline(stage1.authority.expectedPaths());
+    if (current.requiresRecovery
+      || await physicalCutoverRecoveryRequired(current.runtimeScopeRootPath)
+      || await readPhysicalCutoverRequest(current.runtimeScopeRootPath)) {
+      throw new RootAuthorityError(
+        'runtime-data-set-upgrade-cutover-required',
+        '此历史库存在独立的归档或重置恢复流程，不能通过格式升级执行；原数据保持不变。'
+      );
+    }
+
+    // Do not require a complete root before migration: the exact predecessor journal owns
+    // recovery of valid 3→4, 3/4→5 and 3/4/5→6 pending boundaries, including a committed SQLite file.
+    const mergedBeforeUpgrade = stage1.mergedBeforeUpgrade && stage1.record !== undefined
+      && await runtimeDataSetMergeSourceUnchanged(current, stage1.record).catch(() => false);
+    signal?.throwIfAborted();
+    const migration = await migratePreviousRuntimeEpochIfRequired(stage1.authority, options);
+    const upgraded = await resolveVscodeRuntimeDataSet(storagePaths, request.candidateId);
+    assertExpectedIdentity(upgraded, request);
+    const historical = await requireCompleteRuntimeDataSet(upgraded);
+    if (historical.runtimeKernelEpoch !== RUNTIME_KERNEL_EPOCH) {
+      throw new RootAuthorityError(
+        'runtime-epoch-migration-unsupported',
+        `第 ${historical.runtimeKernelEpoch} 代运行数据没有已验证的无损升级路径；原数据保持不变。`
+      );
+    }
+    const binding = freezeRootBinding(historical as RootBinding);
+    // Validate idempotent current-epoch calls as strictly as a newly upgraded target, opening
+    // only an offline copy so a validation-only command cannot create source WAL/SHM files. The
+    // full-file checks run in a worker on that copy (runtimeSnapshotAudit).
+    const snapshot = await createRuntimeDataSetDatabaseSnapshot(upgraded, historical, {
+      beforeOpen: async (snapshotPath) => {
+        await auditRuntimeSnapshot(snapshotPath, { binding }, signal ? { signal } : {});
       }
-      const binding = freezeRootBinding(historical as RootBinding);
-      // Validate idempotent current-epoch calls as strictly as a newly upgraded target, opening
-      // only an offline copy so a validation-only command cannot create source WAL/SHM files. The
-      // full-file checks run in a worker on that copy (runtimeSnapshotAudit).
-      const snapshot = await createRuntimeDataSetDatabaseSnapshot(upgraded, historical, {
-        beforeOpen: async (snapshotPath) => { await auditRuntimeSnapshot(snapshotPath, { binding }); }
-      });
-      await snapshot.close();
-      if (migration?.migrated && mergedBeforeUpgrade && record) await rememberMergedSourceFormatUpgrade(upgraded, record);
-      return {
-        candidateId: request.candidateId,
-        binding,
-        migrated: migration?.migrated ?? false,
-        ...(migration?.previousEpoch !== undefined ? { previousEpoch: migration.previousEpoch } : {}),
-        ...(migration?.backupPath !== undefined ? { backupPath: migration.backupPath } : {})
-      };
-    }));
-  });
+    });
+    await snapshot.close();
+    // Capture the exact post-upgrade file state before releasing this root's maintenance claim;
+    // Stage 3 must never re-read disk files without maintenance protection.
+    const formatUpgrade = {
+      rootGeneration: historical.rootGeneration,
+      pointerRevision: historical.pointerRevision,
+      files: await runtimeDataSetFileState(historical.paths.databasePath)
+    };
+    return { binding, migration, mergedBeforeUpgrade, formatUpgrade };
+  }), wait);
+
+  // Stage 3: after releasing maintenance, briefly reacquire admission only to persist the ledger record.
+  if (stage2.migration?.migrated && stage2.mergedBeforeUpgrade && stage1.record?.state === 'merged') {
+    const previousRecord = stage1.record;
+    signal?.throwIfAborted();
+    await withRuntimeDataRootAdmission(storagePaths.globalStoragePath, async () => {
+      const latestRecord = await readRuntimeDataSetMergeLedgerRecord(storagePaths, request.candidateId);
+      if (latestRecord?.state === 'merged' && latestRecord.mergedAt === previousRecord.mergedAt
+        && sameRuntimeDataSetIdentity(latestRecord.target, previousRecord.target)
+        && sameRuntimeDataSetFingerprint(latestRecord.source, previousRecord.source)) {
+        const latestCandidate = await resolveVscodeRuntimeDataSet(storagePaths, request.candidateId);
+        assertExpectedIdentity(latestCandidate, request);
+        assertNotSelected(latestCandidate);
+        await rememberMergedSourceFormatUpgrade(latestCandidate, latestRecord, stage2.formatUpgrade);
+      }
+    }, wait);
+  }
+
+  return {
+    candidateId: request.candidateId,
+    binding: stage2.binding,
+    migrated: stage2.migration?.migrated ?? false,
+    ...(stage2.migration?.previousEpoch !== undefined ? { previousEpoch: stage2.migration.previousEpoch } : {}),
+    ...(stage2.migration?.backupPath !== undefined ? { backupPath: stage2.migration.backupPath } : {})
+  };
+}
+
+function assertNotSelected(candidate: VscodeRuntimeDataSetCandidate): void {
+  if (candidate.selected) {
+    throw new RootAuthorityError(
+      'runtime-data-set-upgrade-selected',
+      '当前选中的历史库由启动流程负责升级，不能通过非当前库离线升级路径处理；原数据保持不变。'
+    );
+  }
 }
 
 function assertExpectedIdentity(candidate: VscodeRuntimeDataSetCandidate, input: RuntimeDataSetUpgradeInput): void {

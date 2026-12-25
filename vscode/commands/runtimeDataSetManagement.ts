@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { settleHistoricalMergeSourceOffline } from '../../backend/application/reliableKernel/historicalMergeSettlement';
 import type { RuntimeWriteGate } from '../../backend/application/reliableKernel/runtimeWriteGate';
 import { loadCommittedGlobalStatus,resolveDataRootUri } from '../../backend/capabilities/vscodeStorage/globalStatus';
 import { createVscodeStoragePaths } from '../../backend/capabilities/vscodeStorage/paths';
+import { DOMAIN_REPOSITORIES } from '../../backend/reliableKernel/repositories';
 import { describeCurrentRuntimeContentUsage } from '../../backend/reliableKernel/runtimeContentUsage';
 import {
 type RuntimeDataSetHistory
@@ -15,19 +19,34 @@ type RuntimeDataSetExclusiveOutcome,type RuntimeDataSetMergeBatchResult,
 type RuntimeDataSetMergeIssue,type RuntimeDataSetMergeResult,
 type RuntimeDataSetOversizedMerge
 } from '../../backend/reliableKernel/runtimeDataSetMerge';
+import {
+  readRuntimeDataSetMergeLedger,
+  readRuntimeDataSetMergeRecordDamage,
+  sameRuntimeDataSetIdentity
+} from '../../backend/reliableKernel/runtimeDataSetMergeLedger';
 import { upgradeDiscoveredRuntimeDataSets } from '../../backend/reliableKernel/runtimeDataSetUpgrade';
 import type { RuntimeDatabase } from '../../backend/reliableKernel/runtimeDatabase';
+import { sameOpenedFile } from '../../backend/reliableKernel/runtimeForeignHistory';
 import { registerRuntimeHistoryConvergence } from '../../backend/reliableKernel/runtimeHistoryConvergence';
 import { readRuntimeHistoryPending } from '../../backend/reliableKernel/runtimeHistoryRegistry';
-import { inspectRuntimeHistoryRepair,repairRuntimeHistory } from '../../backend/reliableKernel/runtimeHistoryRepair';
+import {
+  HISTORY_REPAIR_BACKUPS,
+  inspectRuntimeHistoryRepair,
+  repairRuntimeHistory,
+  type RuntimeHistoryRepairOutcome,
+  type RuntimeHistoryRepairPlan
+} from '../../backend/reliableKernel/runtimeHistoryRepair';
 import { historyRepairCount } from '../../backend/reliableKernel/runtimeHistoryRepairInspection';
-import { inspectRuntimeDataSetStorage } from '../../backend/reliableKernel/runtimeStorageInspection';
+import { historyRepairMarker, type RuntimeHistoryRepairInput } from '../../backend/reliableKernel/runtimeHistoryRepairTransaction';
+import { auditRuntimeSnapshot } from '../../backend/reliableKernel/runtimeSnapshotAudit';
+import { assertNoSymbolicPath, inspectRuntimeDataSetStorage } from '../../backend/reliableKernel/runtimeStorageInspection';
 import {
 inspectVscodeRuntimeDataSets,
 type VscodeRuntimeDataSetCandidate
 } from '../../backend/reliableKernel/vscodeRootAuthority';
 import { EXTENSION_COMMAND_IDS } from '../../shared/extensionIdentity';
 import type { ApplicationStartup } from '../ApplicationStartup';
+import { MainPanel } from '../panels/MainPanel';
 import { canStartRuntimeDataSetUpgrade,runRuntimeDataSetUpgrade } from '../runtimeDataSetUpgradeLifetime';
 import { requesterWorkBusy,runWithExclusiveMaintenance } from '../runtimeExclusiveMaintenance';
 import { convergeRuntimeHistory,isHistoryConvergenceHost } from './runtimeHistoryConvergence';
@@ -105,101 +124,372 @@ export async function manageRuntimeDataSets(context: vscode.ExtensionContext, st
   await repairHistory(context, startup, current);
 }
 
-/** The fixed current library is repaired under the same window coordination used for migration. */
+type HistoryRepairPreview = Pick<RuntimeHistoryRepairPlan, 'expected' | 'previous'>;
+
+let repairingHistory = false;
+
+/**
+ * The fixed current library is inspected online via a private SQLite Backup API snapshot while
+ * keeping this window's Runtime healthy and without disturbing other windows. If nothing is
+ * repairable, if non-repairable problems are found, or if the user cancels confirmation, no
+ * Runtime is closed and no window reloads (read-only reports stay on screen). Only after the user
+ * confirms "备份并修复" does a single exclusive maintenance round save drafts, close this Runtime
+ * (keeping writeGate frozen until reload), re-verify the offline database, execute the backup and
+ * repair transaction, release locks, present a modal summary, and reload the window.
+ */
 async function repairHistory(
   context: vscode.ExtensionContext, startup: ApplicationStartup, candidate: VscodeRuntimeDataSetCandidate
 ): Promise<void> {
-  if (!candidate.selected) return repairHistoryNow(context, startup, candidate);
-  const host = startup.current();
-  if (!host) return repairHistoryNow(context, startup, candidate);
-  if (!isHistoryConvergenceHost(host)) throw new Error('当前运行时无法进入独占维护，请重载窗口后重试。');
-  const confirmed = await vscode.window.showWarningMessage('让当前历史离线并检查历史残留？', {
-    modal: true, detail: '会等待各窗口任务结束、暂停当前库并重载相关窗口。检查结果显示后，仍需确认才会备份并修复；当前历史不会切换。'
-  }, '离线检查');
-  if (confirmed !== '离线检查' || await refusedWhileFrozen(startup, '检查历史残留')) return;
-  const { paths, hostBootId } = host.exclusiveMaintenanceTarget();
-  const configurationRootPath = host.dataRootPath();
-  const busy = requesterWorkBusy(host);
+  if (repairingHistory) {
+    void vscode.window.showInformationMessage('本窗口已在检查或修复历史残留。');
+    return;
+  }
+  if (!candidate.dataSetId || !candidate.rootInstanceId) throw new Error('历史库身份不完整，不能修复。');
+  repairingHistory = true;
   let closed = false;
   try {
-    const outcome = await runWithExclusiveMaintenance(paths, {
-      operation: 'historical-repair', operationKey: `history-repair:${candidate.dataSetId}:${candidate.rootInstanceId}`,
-      message: '为检查并修复当前历史残留', waitingTitle: '正在等待其它窗口空闲后检查历史残留',
+    if (!candidate.selected) {
+      await repairHistoryOffline(context, startup, candidate);
+      return;
+    }
+    const host = startup.current();
+    if (!host) {
+      await repairHistoryOffline(context, startup, candidate);
+      return;
+    }
+    if (!isHistoryConvergenceHost(host)) throw new Error('当前运行时无法进入独占维护，请重载窗口后重试。');
+    const storagePaths = pathsFor(context);
+    const stillCurrent = () => canStartRuntimeDataSetUpgrade(context)
+      && pathsFor(context).globalStoragePath === storagePaths.globalStoragePath;
+    let previewCancelled = false;
+    let preview: HistoryRepairPreview;
+    try {
+      preview = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: '正在只读检查历史残留…', cancellable: true },
+        async (_progress, token) => {
+          const abort = new AbortController();
+          if (token.isCancellationRequested) {
+            previewCancelled = true;
+            abort.abort();
+          }
+          const cancellation = token.onCancellationRequested(() => {
+            previewCancelled = true;
+            abort.abort();
+          });
+          try {
+            return await runRuntimeDataSetUpgrade(context, (lifetimeSignal) => {
+              const combined = combineAbortSignals(lifetimeSignal, abort.signal);
+              return inspectCurrentHistoryRepairOnline(
+                storagePaths,
+                candidate,
+                host.product.application.database,
+                combined.signal
+              ).finally(() => combined.dispose());
+            });
+          } finally {
+            cancellation.dispose();
+          }
+        }
+      );
+    } catch (error) {
+      if (previewCancelled) return;
+      throw error;
+    }
+    if (!stillCurrent()) return;
+
+    // Inspection review and confirmation run completely online with no exclusive locks held.
+    const shouldRepair = await reviewAndConfirmHistoryRepair(context, candidate, preview);
+    if (!shouldRepair || !stillCurrent() || await refusedWhileFrozen(startup, '修复历史残留')) return;
+
+    const { paths: rootPaths, hostBootId } = host.exclusiveMaintenanceTarget();
+    const configurationRootPath = host.dataRootPath();
+    const busy = requesterWorkBusy(host);
+    const operationKey = `history-repair:${candidate.dataSetId}:${candidate.rootInstanceId}`;
+    type ExclusiveRepairResult =
+      | { status: 'repaired'; outcome: RuntimeHistoryRepairOutcome }
+      | { status: 'refused'; plan: RuntimeHistoryRepairPlan }
+      | { status: 'nothing'; plan: RuntimeHistoryRepairPlan };
+
+    // Single exclusive round: save drafts, close Runtime (staying frozen until reload), re-inspect
+    // authoritatively offline, and execute the backup-and-repair transaction back-to-back.
+    const repairOutcome = await runWithExclusiveMaintenance<ExclusiveRepairResult>(rootPaths, {
+      operation: 'historical-repair', operationKey,
+      message: '为备份并修复当前历史残留', waitingTitle: '正在等待其它窗口空闲后备份并修复历史残留',
       configurationRootPath, requesterHostBootId: hostBootId, requesterBusy: busy,
       participantConfirmation: 'notice', whenBusy: 'wait', ignoreBackoff: true,
+      windowState: context.workspaceState,
       isCurrent: () => canStartRuntimeDataSetUpgrade(context) && host.dataRootPath() === configurationRootPath,
       beforeGo: async () => {
         const active = await busy();
         if (active) return { busy: active };
         const thaw = host.freezeNewWork('检查并修复历史残留');
-        try { const late = await busy(); return late ? { busy: late, thaw } : { thaw }; }
-        catch (error) { thaw(); throw error; }
+        // Never thaw a closed Runtime: keep writeGate frozen until reloadWindow() completes.
+        const thawIfNotClosed = () => { if (!closed) thaw(); };
+        try {
+          const late = await busy();
+          return late ? { busy: late, thaw: thawIfNotClosed } : { thaw: thawIfNotClosed };
+        } catch (error) {
+          thawIfNotClosed();
+          throw error;
+        }
       },
       withLocks: body => host.withDataRootLocks(body)
-    }, async () => {
+    }, async ({ reportStage }) => {
+      const saved = MainPanel.saveComposerDrafts((id, message) => host.postToWebview?.(id, message) ?? false);
+      if (saved > 0) await new Promise((resolve) => setTimeout(resolve, 250));
+      reportStage('正在关闭运行时并复核历史残留');
       closed = true;
       await host.closeRuntime();
-      await repairHistoryNow(context, startup, candidate, true);
+      return vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: '正在备份并修复历史残留…' },
+        () => runRuntimeDataSetUpgrade(context, async (signal) => {
+          const latestPlan = await inspectRuntimeHistoryRepair(storagePaths, {
+            candidateId: candidate.id,
+            expectedDataSetId: candidate.dataSetId!,
+            expectedRootInstanceId: candidate.rootInstanceId!
+          });
+          if (latestPlan.expected.refused > 0) return { status: 'refused', plan: latestPlan };
+          if (historyRepairCount(latestPlan.expected) === 0) return { status: 'nothing', plan: latestPlan };
+          reportStage('正在备份并修复历史残留');
+          const result = await repairRuntimeHistory(storagePaths, latestPlan, { signal });
+          return { status: 'repaired', outcome: result };
+        })
+      );
     });
-    if (outcome.state !== 'completed') await vscode.window.showInformationMessage(`历史残留检查未开始：${outcome.reason}`);
+    if (!stillCurrent()) return;
+    if (repairOutcome.state !== 'completed') {
+      if (closed) {
+        await vscode.window.showWarningMessage(
+          `历史残留修复未完成：${repairOutcome.reason}`,
+          { modal: true, detail: '当前运行时已暂停，关闭此提示后将重载窗口。' },
+          '重载窗口'
+        );
+      } else {
+        await vscode.window.showInformationMessage(`历史残留修复未开始：${repairOutcome.reason}`);
+      }
+      return;
+    }
+    if (repairOutcome.result.status === 'refused') {
+      const detail = `${formatHistoryRepairDetail(candidate, repairOutcome.result.plan)}\n\n`
+        + '离线复核发现不能自动清理的依赖或非终态记录，没有修改历史库。关闭此提示后将重载窗口。';
+      await vscode.window.showWarningMessage(
+        '离线复核发现不能自动修复的问题，未修改历史库。',
+        { modal: true, detail },
+        '重载窗口'
+      );
+      return;
+    }
+    if (repairOutcome.result.status === 'nothing') {
+      const detail = `${formatHistoryRepairDetail(candidate, repairOutcome.result.plan)}\n\n`
+        + '离线复核后已无属于此修复规则的历史残留，没有修改历史库。关闭此提示后将重载窗口。';
+      await vscode.window.showInformationMessage(
+        '离线复核后没有需要修复的历史残留。',
+        { modal: true, detail },
+        '重载窗口'
+      );
+      return;
+    }
+    await showHistoryRepairOutcome(candidate, repairOutcome.result.outcome, closed);
+  } catch (error) {
+    if (canStartRuntimeDataSetUpgrade(context)) {
+      if (closed) {
+        await vscode.window.showErrorMessage(
+          `历史残留检查或修复没有完成：${describeError(error)}`,
+          { modal: true, detail: '当前运行时已暂停，关闭此提示后将重载窗口。' },
+          '重载窗口'
+        );
+      } else {
+        await vscode.window.showErrorMessage(`历史残留检查或修复没有完成：${describeError(error)}`);
+      }
+    }
   } finally {
+    repairingHistory = false;
     if (closed) await vscode.commands.executeCommand('workbench.action.reloadWindow');
   }
 }
 
-/** Explicit, independently backed-up repair, never a hidden fallback of a failed merge. */
-async function repairHistoryNow(
-  context: vscode.ExtensionContext, startup: ApplicationStartup, candidate: VscodeRuntimeDataSetCandidate, exclusive = false
+async function inspectCurrentHistoryRepairOnline(
+  storagePaths: { globalStoragePath: string },
+  candidate: VscodeRuntimeDataSetCandidate,
+  database: RuntimeDatabase,
+  signal?: AbortSignal
+): Promise<HistoryRepairPreview> {
+  const binding = database.binding;
+  if (binding.dataSetId !== candidate.dataSetId || binding.rootInstanceId !== candidate.rootInstanceId) {
+    throw new Error('历史库身份已经变化，请重新选择。');
+  }
+  if ((await readRuntimeDataSetMergeRecordDamage(storagePaths)).size > 0) {
+    throw new Error('合库账本存在不可读记录，无法排除未完成的提交，暂不修复。');
+  }
+  for (const record of (await readRuntimeDataSetMergeLedger(storagePaths)).values()) {
+    if (record.state === 'committing' && (sameRuntimeDataSetIdentity(record.source, binding)
+      || sameRuntimeDataSetIdentity(record.target, binding))) {
+      throw new Error('这份库涉及一次结果尚未确认的合并，请先完成合并恢复，不能改动它的证据。');
+    }
+  }
+  signal?.throwIfAborted();
+  const controlRoot = path.dirname(path.resolve(binding.paths.dataRootPath));
+  const staged = path.join(controlRoot, `history-repair-inspect-${process.pid}-${randomUUID()}.sqlite`);
+  try {
+    await database.backupTo(staged);
+    signal?.throwIfAborted();
+    const audit = await auditRuntimeSnapshot(staged, { binding, historyRepair: true }, { signal });
+    const previous = await readOnlinePreviousRepairJournals(database);
+    return { expected: audit.historyRepair!, previous };
+  } finally {
+    await Promise.all(
+      ['', '-wal', '-shm', '-journal'].map((suffix) => fs.rm(`${staged}${suffix}`, { force: true }).catch(() => undefined))
+    );
+  }
+}
+
+async function readOnlinePreviousRepairJournals(database: RuntimeDatabase): Promise<RuntimeHistoryRepairPlan['previous']> {
+  const binding = database.binding;
+  const controlRoot = path.dirname(path.resolve(binding.paths.dataRootPath));
+  const root = path.join(controlRoot, HISTORY_REPAIR_BACKUPS);
+  try { await assertNoSymbolicPath(controlRoot, root); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  let entries;
+  try { entries = await fs.readdir(root, { withFileTypes: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+  const previous: RuntimeHistoryRepairPlan['previous'] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^\d{4}-\d{2}-\d{2}T[0-9TZ-]+-[0-9a-f-]{36}$/.test(entry.name)) {
+      throw new Error('历史修复备份目录有不认识的条目，请先检查，未改动它。');
+    }
+    const backupPath = path.join(root, entry.name);
+    const file = path.join(backupPath, 'repair.json');
+    let stat;
+    try { stat = await fs.lstat(file, { bigint: true }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+    if (!stat.isFile() || stat.nlink !== 1n || stat.size > 1048576n) {
+      throw new Error('历史修复日志不是普通小文件。');
+    }
+    const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let journal: { kind?: unknown; state?: unknown; binding?: unknown; input?: RuntimeHistoryRepairInput };
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile() || !sameOpenedFile(stat, opened) || opened.size !== stat.size) {
+        throw new Error('历史修复日志在读取时被替换。');
+      }
+      journal = JSON.parse(await handle.readFile('utf8')) as typeof journal;
+    } finally {
+      await handle.close();
+    }
+    if (
+      journal.kind !== 'limcode-terminal-history-repair'
+      || !['prepared', 'completed'].includes(String(journal.state))
+      || JSON.stringify(journal.binding) !== JSON.stringify(binding)
+      || !journal.input
+      || !entry.name.endsWith(journal.input.repairId)
+    ) {
+      throw new Error('历史修复日志身份或格式不一致，不能自动忽略。');
+    }
+    const marker = historyRepairMarker(journal.input);
+    const backup = path.join(backupPath, 'limcode.sqlite');
+    await assertNoSymbolicPath(root, backup);
+    if (!(await fs.lstat(backup)).isFile()) throw new Error('历史修复备份缺失。');
+    const receipt = (await database.snapshot([DOMAIN_REPOSITORIES.domain('CommandReceipt').get(marker.id)])).snapshot[0];
+    if (receipt && !Array.isArray(receipt) && (receipt.source_kind !== 'internal' || receipt.source_key !== marker.key)) {
+      throw new Error('History repair commit identity conflicts.');
+    }
+    previous.push({ backupPath, input: journal.input, committed: receipt !== null && receipt !== undefined && !Array.isArray(receipt) });
+  }
+  return previous;
+}
+
+/** Explicit, independently backed-up repair for an offline library, never holding locks across UI. */
+async function repairHistoryOffline(
+  context: vscode.ExtensionContext, startup: ApplicationStartup, candidate: VscodeRuntimeDataSetCandidate
 ): Promise<void> {
   if (!candidate.dataSetId || !candidate.rootInstanceId) throw new Error('历史库身份不完整，不能修复。');
   const paths = pathsFor(context);
   const stillCurrent = () => canStartRuntimeDataSetUpgrade(context)
     && pathsFor(context).globalStoragePath === paths.globalStoragePath;
-  const gate = exclusive ? undefined : (startup.current() as { writeGate?: Pick<RuntimeWriteGate, 'run'> } | undefined)?.writeGate;
-  const run = <T>(body: () => Promise<T>): Promise<T> => runRuntimeDataSetUpgrade(context, () => gate ? gate.run(body) : body());
+  const gate = (startup.current() as { writeGate?: Pick<RuntimeWriteGate, 'run'> } | undefined)?.writeGate;
+  const run = <T>(body: (signal: AbortSignal) => Promise<T>): Promise<T> =>
+    runRuntimeDataSetUpgrade(context, (signal) => gate ? gate.run(() => body(signal)) : body(signal));
   try {
     const plan = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '正在只读检查历史残留…' },
       () => run(() => inspectRuntimeHistoryRepair(paths, {
         candidateId: candidate.id, expectedDataSetId: candidate.dataSetId!, expectedRootInstanceId: candidate.rootInstanceId!
       })));
     if (!stillCurrent()) return;
-    const facts = plan.expected;
-    const previous = plan.previous.map((entry) => `之前的修复：${entry.committed ? '已提交（已按库内标记核实）' : '未提交'}；备份：${entry.backupPath}`).join('\n');
-    const detail = `${'当前历史'}\n${candidate.runtimeDataRootPath}\n\n`
-      + `父模型请求已缺失的终态操作：${facts.orphanOperations} 条；关联尝试：${facts.orphanAttempts} 条。\n`
-      + `与未知结果回执矛盾、可恢复状态的进程：${facts.restoredUnknownProcesses} 条。\n`
-      + `不能自动处理的问题：${facts.refused} 处。\n`
-      + facts.samples.map((entry) => `${entry.domain} ${entry.id}：${entry.reason}`).join('\n')
-      + (previous ? `\n\n${previous}` : '');
-    if (facts.refused > 0) {
-      await showReadOnly(context, '历史残留检查：需要人工处理，未修复', detail);
-      await vscode.window.showWarningMessage('有非终态记录或保留依赖，不能安全自动修复。已显示检查结果；没有修改历史库。');
-      return;
-    }
-    if (historyRepairCount(facts) === 0) {
-      await vscode.window.showInformationMessage('没有属于此修复规则的历史残留。已经收尾的未知结果进程无需改成 exited；可以重新检查合并，其它错误仍需按合库详情处理。');
-      if (previous) await showReadOnly(context, '历史修复记录', previous);
-      return;
-    }
-    const confirmed = await vscode.window.showWarningMessage('先备份，再修复这些历史残留？', {
-      modal: true, detail: detail + '\n\n先通过 SQLite 备份接口保存完整数据库，再在单个事务里修复。'
-        + '只清理父记录缺失且无保留依赖的终态执行元数据；只按已有回执将误改为 exited 的状态恢复为 outcome_unknown。'
-        + '不删除或重建对话，不虚构退出结果，不启动模型或进程，不清除合库账本；正文和附件不变。'
-        + '修复备份保留在该库的 history-repair-backups 中，不自动清理。' + (candidate.selected ? '完成后重载当前库。' : '修复后可选择“立即合并全部”。')
-    }, '备份并修复');
-    if (confirmed !== '备份并修复' || !stillCurrent() || (!exclusive && await refusedWhileFrozen(startup, '修复历史残留'))) return;
+    const shouldRepair = await reviewAndConfirmHistoryRepair(context, candidate, plan);
+    if (!shouldRepair || !stillCurrent() || await refusedWhileFrozen(startup, '修复历史残留')) return;
     const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '正在备份并修复历史残留…' },
-      () => run(() => repairRuntimeHistory(paths, plan)));
+      () => run((signal) => repairRuntimeHistory(paths, plan, { signal })));
     if (!stillCurrent()) return;
-    const text = result.result
-      ? `历史残留已修复：清理 ${result.result.removedOperations} 条终态操作和 ${result.result.removedAttempts} 条尝试，恢复 ${result.result.restoredUnknownProcesses} 个进程的未知结果状态。备份：${result.backupPath}。${candidate.selected ? '完成后重载当前库。' : '可以选择“立即合并全部”。'}`
-      : '没有需要修复的历史残留。';
-    if (result.warnings.length) await vscode.window.showWarningMessage(`${text}\n${result.warnings.join('\n')}`);
-    else await vscode.window.showInformationMessage(text);
+    await showHistoryRepairOutcome(candidate, result, false);
   } catch (error) {
     if (!stillCurrent()) return;
     await vscode.window.showErrorMessage(`历史残留检查或修复没有完成：${describeError(error)}`);
   }
+}
+
+function formatHistoryRepairDetail(
+  candidate: VscodeRuntimeDataSetCandidate,
+  plan: HistoryRepairPreview
+): string {
+  const facts = plan.expected;
+  const previous = plan.previous.map((entry) => `之前的修复：${entry.committed ? '已提交（已按库内标记核实）' : '未提交'}；备份：${entry.backupPath}`).join('\n');
+  return `${'当前历史'}\n${candidate.runtimeDataRootPath}\n\n`
+    + `父模型请求已缺失的终态操作：${facts.orphanOperations} 条；关联尝试：${facts.orphanAttempts} 条。\n`
+    + `与未知结果回执矛盾、可恢复状态的进程：${facts.restoredUnknownProcesses} 条。\n`
+    + `不能自动处理的问题：${facts.refused} 处。\n`
+    + facts.samples.map((entry) => `${entry.domain} ${entry.id}：${entry.reason}`).join('\n')
+    + (previous ? `\n\n${previous}` : '');
+}
+
+/** Displays inspection findings and asks for modal confirmation; must only be called with no locks held. */
+async function reviewAndConfirmHistoryRepair(
+  context: vscode.ExtensionContext,
+  candidate: VscodeRuntimeDataSetCandidate,
+  plan: HistoryRepairPreview
+): Promise<boolean> {
+  const facts = plan.expected;
+  const previous = plan.previous.map((entry) => `之前的修复：${entry.committed ? '已提交（已按库内标记核实）' : '未提交'}；备份：${entry.backupPath}`).join('\n');
+  const detail = formatHistoryRepairDetail(candidate, plan);
+  if (facts.refused > 0) {
+    await showReadOnly(context, '历史残留检查：需要人工处理，未修复', detail);
+    await vscode.window.showWarningMessage('有非终态记录或保留依赖，不能安全自动修复。已显示检查结果；没有修改历史库。');
+    return false;
+  }
+  if (historyRepairCount(facts) === 0) {
+    await vscode.window.showInformationMessage('没有属于此修复规则的历史残留。已经收尾的未知结果进程无需改成 exited；可以重新检查合并，其它错误仍需按合库详情处理。');
+    if (previous) await showReadOnly(context, '历史修复记录', previous);
+    return false;
+  }
+  const confirmed = await vscode.window.showWarningMessage('先备份，再修复这些历史残留？', {
+    modal: true, detail: detail + '\n\n'
+      + (candidate.selected ? '确认后会等待各窗口任务结束、暂停当前库并重载相关窗口，随后' : '')
+      + '先通过 SQLite 备份接口保存完整数据库，再在单个事务里修复。'
+      + '只清理父记录缺失且无保留依赖的终态执行元数据；只按已有回执将误改为 exited 的状态恢复为 outcome_unknown。'
+      + '不删除或重建对话，不虚构退出结果，不启动模型或进程，不清除合库账本；正文和附件不变。'
+      + '修复备份保留在该库的 history-repair-backups 中，不自动清理。' + (candidate.selected ? '完成后重载当前库。' : '修复后可选择“立即合并全部”。')
+  }, '备份并修复');
+  return confirmed === '备份并修复';
+}
+
+async function showHistoryRepairOutcome(
+  candidate: VscodeRuntimeDataSetCandidate,
+  result: RuntimeHistoryRepairOutcome,
+  beforeReload = false
+): Promise<void> {
+  const text = result.result
+    ? `历史残留已修复：清理 ${result.result.removedOperations} 条终态操作和 ${result.result.removedAttempts} 条尝试，恢复 ${result.result.restoredUnknownProcesses} 个进程的未知结果状态。备份：${result.backupPath}。${candidate.selected ? '完成后重载当前库。' : '可以选择“立即合并全部”。'}`
+    : '没有需要修复的历史残留。';
+  if (beforeReload) {
+    const detail = [text, ...result.warnings, '关闭此提示后将重载窗口。'].join('\n\n');
+    if (result.warnings.length) {
+      await vscode.window.showWarningMessage('历史残留修复已完成（有提示信息）', { modal: true, detail }, '重载窗口');
+    } else {
+      await vscode.window.showInformationMessage('历史残留修复已完成', { modal: true, detail }, '重载窗口');
+    }
+    return;
+  }
+  if (result.warnings.length) await vscode.window.showWarningMessage(`${text}\n${result.warnings.join('\n')}`);
+  else await vscode.window.showInformationMessage(text);
 }
 
 /** The open Runtime of this window that receives historical merges. */
@@ -236,29 +526,36 @@ export async function mergeHistoricalDataSetsInBackground(
     const previous = [...(status?.previousDataRoots ?? []), ...(status?.lastMigration?.fromPath ? [status.lastMigration.fromPath] : [])];
     const fresh = await registerRuntimeHistoryConvergence(paths, previous);
     if (fresh && stillCurrent()) void vscode.window.showInformationMessage(`发现 ${fresh} 份旧数据，正在后台并入当前历史。你在本版本里删掉的对话不会回来；更早版本里删掉、而旧数据里还有的对话会被加回来，合并后可以再删。原库保留作为备份，可以在“清理备份”里删除。`);
-    const merge = (signal?: AbortSignal) => runRuntimeDataSetUpgrade(context, () => oneMergeBatchAtATime(() => mergeHistoricalDataSetsOnline(paths, {
-      configurationRootPath: paths.globalStoragePath,
-      database: host.product.application.database
-    }, {
-      shouldContinue: shouldMerge,
-      ...(signal ? { signal } : {}),
-      isRuntimeIdle: async () => manualAll || !await host.hasOwnedExecution?.(),
-      settleSourceWork: settleHistoricalMergeSourceOffline,
-      confirmSettlement: input => confirmRuntimeHistorySettlement(input, shouldMerge),
-      // Only the call made for the user's click is an explicit request (the engine never infers it).
-      requested,
-      ...(candidateIds ? { candidateIds } : {}),
-      onWorkStart: () => {
-        if (requested) return;
-        const done = new Promise<void>(resolve => { finishProgress = resolve; });
-        void vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '正在合并旧聊天记录' },
-          reporter => { progress = reporter; return done; });
-      },
-      onSourceStart: (_candidate, index, total) => progress?.report({ message: `${index + 1}/${total}` }),
-      // A request for one source may use its existing coordination; merge-all prepares the waiting
-      // sources together after this online batch.
-      ...(candidateIds && !manualAll ? { coordinateOversized: (input: RuntimeDataSetOversizedMerge, merge: () => Promise<void>) => requestOtherWindowsToYield(paths, input, merge, shouldMerge) } : {})
-    })));
+    const merge = (userSignal?: AbortSignal) => runRuntimeDataSetUpgrade(context, (lifetimeSignal) => oneMergeBatchAtATime(async () => {
+      const combined = combineAbortSignals(lifetimeSignal, userSignal);
+      try {
+        return await mergeHistoricalDataSetsOnline(paths, {
+          configurationRootPath: paths.globalStoragePath,
+          database: host.product.application.database
+        }, {
+          shouldContinue: shouldMerge,
+          signal: combined.signal,
+          isRuntimeIdle: async () => manualAll || !await host.hasOwnedExecution?.(),
+          settleSourceWork: settleHistoricalMergeSourceOffline,
+          confirmSettlement: input => confirmRuntimeHistorySettlement(input, shouldMerge),
+          // Only the call made for the user's click is an explicit request (the engine never infers it).
+          requested,
+          ...(candidateIds ? { candidateIds } : {}),
+          onWorkStart: () => {
+            if (requested) return;
+            const done = new Promise<void>(resolve => { finishProgress = resolve; });
+            void vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: '正在合并旧聊天记录' },
+              reporter => { progress = reporter; return done; });
+          },
+          onSourceStart: (_candidate, index, total) => progress?.report({ message: `${index + 1}/${total}` }),
+          // A request for one source may use its existing coordination; merge-all prepares the waiting
+          // sources together after this online batch.
+          ...(candidateIds && !manualAll ? { coordinateOversized: (input: RuntimeDataSetOversizedMerge, merge: () => Promise<void>) => requestOtherWindowsToYield(paths, input, merge, shouldMerge) } : {})
+        });
+      } finally {
+        combined.dispose();
+      }
+    }));
     report = requested ? await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification,
       title: '正在合并旧聊天记录', cancellable: true }, async (reporter, token) => {
       progress = reporter;
@@ -482,7 +779,7 @@ export async function upgradeHistoricalDataSetsOnStartup(
     && shouldContinue() && pathsFor(context).globalStoragePath === paths.globalStoragePath;
   try {
     const report = await runRuntimeDataSetUpgrade(context,
-      () => upgradeDiscoveredRuntimeDataSets(paths, { excludeSelected: true, shouldContinue: stillCurrent }));
+      (signal) => upgradeDiscoveredRuntimeDataSets(paths, { excludeSelected: true, shouldContinue: stillCurrent, signal }));
     for (const result of report.results) {
       if (result.backupPath) console.info(`[LimCode] 旧聊天记录已自动升级；升级前备份：${result.backupPath}`);
     }
@@ -506,6 +803,33 @@ export async function upgradeHistoricalDataSetsOnStartup(
       [{ code: 'batch', message: describeError(error) }], new Set(['']));
     if (fresh.size > 0 && stillCurrent()) void vscode.window.showErrorMessage(`无法自动检查旧聊天记录：${describeError(error)}。原数据未被重置。`);
   }
+}
+
+function combineAbortSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal
+): { signal: AbortSignal; dispose(): void } {
+  if (!secondary) return { signal: primary, dispose: () => undefined };
+  const controller = new AbortController();
+  const onPrimaryAbort = () => controller.abort(primary.reason);
+  const onSecondaryAbort = () => controller.abort(secondary.reason);
+  if (primary.aborted) {
+    controller.abort(primary.reason);
+    return { signal: controller.signal, dispose: () => undefined };
+  }
+  if (secondary.aborted) {
+    controller.abort(secondary.reason);
+    return { signal: controller.signal, dispose: () => undefined };
+  }
+  primary.addEventListener('abort', onPrimaryAbort, { once: true });
+  secondary.addEventListener('abort', onSecondaryAbort, { once: true });
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      primary.removeEventListener('abort', onPrimaryAbort);
+      secondary.removeEventListener('abort', onSecondaryAbort);
+    }
+  };
 }
 
 /** For text the caller follows with its own punctuation (no “。。”). */

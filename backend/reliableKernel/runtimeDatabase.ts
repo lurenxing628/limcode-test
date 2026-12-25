@@ -103,7 +103,7 @@ import {
   type RuntimePerformanceMetricEvent,
   type RuntimePerformanceMetricsSink
 } from './runtimePerformanceMetrics';
-import { readProcessStartFingerprint, readProcessStartFingerprintAsync } from './processProtocol';
+import { inspectRecordedProcess, ownProcessStartIdentity } from './runtimeClaimPrimitives';
 import type { MergeModelAggregate } from './runtimeMergeAggregatePreflight';
 import type { RuntimeHistoryRepairInput, RuntimeHistoryRepairResult } from './runtimeHistoryRepairTransaction';
 import { HistoryPreparationAdmission, type HistoryPreparationOptions, type HistoryPreparationPermit } from './historyPreparationAdmission';
@@ -181,6 +181,7 @@ const RUNTIME_WORK_SWEEP_DOMAINS = new Set<string>([
 
 const OPEN_ROOT_POINTERS = new Map<string, string>();
 const HOST_HEARTBEAT_INTERVAL_MS = 5_000;
+const HOST_HEARTBEAT_MAX_CONSECUTIVE_FAILURES = 3;
 const CONVERSATION_OWNER_SWEEP_DELAY_MS = 50;
 /** How long a matching process-identity comparison is reused by isHostAliveCached. */
 const HOST_IDENTITY_RECHECK_MS = 60_000;
@@ -242,9 +243,10 @@ export class RuntimeDatabase {
   private closePromise: Promise<void> | undefined;
   private readonly livenessId = randomUUID();
   private readonly startedAt = new Date().toISOString();
-  private readonly processStartIdentity = readProcessStartIdentity(process.pid);
+  private readonly processStartIdentity = ownProcessStartIdentity();
   private heartbeatTimer: NodeJS.Timeout | undefined;
   private heartbeatTask: Promise<void> = Promise.resolve();
+  private consecutiveHeartbeatFailures = 0;
   public readonly conversationOwners: ConversationRuntimeOwnerManager;
   private conversationOwnerSweepTimer: NodeJS.Timeout | undefined;
   private conversationOwnerSweepTask: Promise<void> = Promise.resolve();
@@ -362,57 +364,87 @@ export class RuntimeDatabase {
       throw new Error('A maintenance Runtime database is opened only while its caller holds the root maintenance claim.');
     }
     // Selection, pointer recovery and registration all join admission before scope maintenance.
-    return authority.withRuntimeHostAdmission(() => withRuntimeMaintenance(authority.expectedPaths(), async () => {
-      const binding = await authority.current();
-      if (options.maintenance) await assertRuntimeHostsOffline(binding.paths);
-      const registryKey = binding.paths.rootPointerPath;
-      if (OPEN_ROOT_POINTERS.has(registryKey)) {
-        throw new Error(`A Runtime database worker is already open for ${registryKey}.`);
-      }
-      OPEN_ROOT_POINTERS.set(registryKey, hostBootId);
-      let worker: Worker | undefined;
-      let casAccess: RuntimeCasAccess | undefined;
-      let database: RuntimeDatabase | undefined;
-      try {
-        // CAS owns its own startup/failure listeners. Start it first so Runtime's readiness
-        // handoff to its permanent listeners never contains an asynchronous second-worker gap.
-        casAccess = await RuntimeCasAccess.open(binding);
-        worker = createWorker(
-          { mode: 'runtime', binding, hostBootId, ...(options.maintenance ? { maintenance: true as const } : {}) },
-          options.resourceLimits
-        );
-        const ready = await waitForReady(worker, 'runtime');
-        database = new RuntimeDatabase(
-          authority,
-          binding,
-          hostBootId,
-          worker,
-          ready.workerThreadId,
-          registryKey,
-          casAccess,
-          options.performanceMetrics,
-          options.maintenance === true,
-          options.historyPreparationConcurrency
-        );
-        if (!database.maintenance) {
-          await database.externalClientCommits.start(database.livenessId, () => database!.snapshot([]), {
-            hostBootId: database.hostBootId,
-            onWakeup: () => database!.notifyExternalCommitWakeup()
-          });
+    let openedDatabase: RuntimeDatabase | undefined;
+    try {
+      return await authority.withRuntimeHostAdmission(() => withRuntimeMaintenance(authority.expectedPaths(), async () => {
+        const binding = await authority.current();
+        if (options.maintenance) await assertRuntimeHostsOffline(binding.paths);
+        const registryKey = binding.paths.rootPointerPath;
+        if (OPEN_ROOT_POINTERS.has(registryKey)) {
+          throw new Error(`A Runtime database worker is already open for ${registryKey}.`);
         }
-        await database.registerHostLiveness();
-        database.assertUsable();
-        return database;
-      } catch (error) {
-        if (database) await database.close();
-        else {
-          await worker?.terminate();
-          await casAccess?.close();
-          if (OPEN_ROOT_POINTERS.get(registryKey) === hostBootId) OPEN_ROOT_POINTERS.delete(registryKey);
+        OPEN_ROOT_POINTERS.set(registryKey, hostBootId);
+        let worker: Worker | undefined;
+        let casAccess: RuntimeCasAccess | undefined;
+        let database: RuntimeDatabase | undefined;
+        try {
+          // CAS owns its own startup/failure listeners. Start it first so Runtime's readiness
+          // handoff to its permanent listeners never contains an asynchronous second-worker gap.
+          casAccess = await RuntimeCasAccess.open(binding);
+          worker = createWorker(
+            { mode: 'runtime', binding, hostBootId, ...(options.maintenance ? { maintenance: true as const } : {}) },
+            options.resourceLimits
+          );
+          const ready = await waitForReady(worker, 'runtime');
+          database = new RuntimeDatabase(
+            authority,
+            binding,
+            hostBootId,
+            worker,
+            ready.workerThreadId,
+            registryKey,
+            casAccess,
+            options.performanceMetrics,
+            options.maintenance === true,
+            options.historyPreparationConcurrency
+          );
+          if (!database.maintenance) {
+            await database.externalClientCommits.start(database.livenessId, () => database!.snapshot([]), {
+              hostBootId: database.hostBootId,
+              onWakeup: () => database!.notifyExternalCommitWakeup()
+            });
+          }
+          await database.registerHostLiveness();
+          database.assertUsable();
+          openedDatabase = database;
+          return database;
+        } catch (error) {
+          let canReleaseOpenRoot = false;
+          if (database) {
+            try {
+              await database.close();
+              canReleaseOpenRoot = true;
+            } catch {
+              // Best-effort cleanup after failed open; keep OPEN_ROOT_POINTERS fenced if worker/CAS may still be live.
+            }
+          } else {
+            let workerClosed = true;
+            let casClosed = true;
+            if (worker) {
+              try { await worker.terminate(); } catch { workerClosed = false; }
+            }
+            if (casAccess) {
+              try { await casAccess.close(); } catch { casClosed = false; }
+            }
+            canReleaseOpenRoot = workerClosed && casClosed;
+          }
+          if (canReleaseOpenRoot) {
+            try {
+              if (OPEN_ROOT_POINTERS.get(registryKey) === hostBootId) OPEN_ROOT_POINTERS.delete(registryKey);
+            } catch { /* Best-effort registry cleanup. */ }
+          }
+          throw error;
         }
-        throw error;
+      }));
+    } catch (error) {
+      if (openedDatabase) {
+        // An outer claim release failed after open completed: close it so OPEN_ROOT_POINTERS and
+        // host liveness do not leak, while letting close() keep OPEN_ROOT_POINTERS fenced if
+        // worker or CAS shutdown itself fails.
+        await openedDatabase.close().catch(() => undefined);
       }
-    }));
+      throw error;
+    }
   }
 
   /** Bound heavy history reads and copy plans for this database, including its direct callers. */
@@ -1177,7 +1209,7 @@ export class RuntimeDatabase {
     await this.validateBinding('host_liveness');
     const record = await readHostLiveness(this.hostLivenessPath(hostBootId));
     if (!record || !sameLivenessRoot(record, this.binding) || record.hostBootId !== hostBootId) return false;
-    return (await inspectRecordedProcess(record)) !== 'dead';
+    return (await inspectRecordedProcess(record.processId, record.processStartIdentity)).state !== 'dead';
   }
 
   /**
@@ -1207,7 +1239,7 @@ export class RuntimeDatabase {
       this.rememberHostIdentity(key, 'dead', now);
       return false;
     }
-    const inspected = await inspectRecordedProcess(record);
+    const inspected = (await inspectRecordedProcess(record.processId, record.processStartIdentity)).state;
     if (inspected !== 'unknown') this.rememberHostIdentity(key, inspected, now);
     return inspected !== 'dead';
   }
@@ -1235,6 +1267,11 @@ export class RuntimeDatabase {
     this.refuseCommitListenerOnMaintenance();
     this.commitListeners.add(listener);
     return () => this.commitListeners.delete(listener);
+  }
+
+  /** Whether this RuntimeDatabase is closing, closed, or faulted. */
+  public get isClosed(): boolean {
+    return this.closed || this.closing;
   }
 
   /** Release process-local derived evidence on graceful close, worker failure or root fencing. */
@@ -1567,12 +1604,19 @@ export class RuntimeDatabase {
       clearTimeout(this.conversationOwnerSweepTimer);
       this.conversationOwnerSweepTimer = undefined;
     }
+    let hasPrimaryError = false;
     try {
       await this.historyPreparation.whenIdle();
       await this.heartbeatTask.catch(() => undefined);
       await this.conversationOwnerSweepTask.catch(() => undefined);
       if (!this.closed) await this.sendRequest<null>({ kind: 'close' });
+    } catch (error) {
+      hasPrimaryError = true;
+      throw error;
     } finally {
+      let cleanupError: unknown;
+      let workerClosed = false;
+      let casClosed = false;
       this.markClosed();
       this.commitListeners.clear();
       // Drain every admitted short-lived backup worker before terminating the primary worker and
@@ -1580,22 +1624,49 @@ export class RuntimeDatabase {
       while (this.inFlightBackups.size > 0) {
         await Promise.allSettled([...this.inFlightBackups]);
       }
-      await this.worker.terminate();
-      // Keep root/Host/conversation admission fenced until both workers and every sidecar handle
-      // have closed. A failed resource close can be retried; it cannot release ownership early.
-      await this.casAccess.close();
-      if (OPEN_ROOT_POINTERS.get(this.registryKey) === this.hostBootId) {
-        OPEN_ROOT_POINTERS.delete(this.registryKey);
-      }
-      // The worker ignores every request that reached it after 'close', and a graceful exit fails
-      // none of them. Reject them here, or an owner operation awaiting one would hold close forever.
-      this.failPending(new Error('RuntimeDatabase is closed.'));
       try {
-        await this.conversationOwners.close();
-      } finally {
-        await this.unregisterHostLiveness().catch(() => undefined);
-        this.performanceMetricSinks.clear();
+        await this.worker.terminate();
+        workerClosed = true;
+      } catch (error) {
+        cleanupError ??= error;
       }
+      try {
+        await this.casAccess.close();
+        casClosed = true;
+      } catch (error) {
+        cleanupError ??= error;
+      }
+      try {
+        // The worker ignores every request that reached it after 'close', and a graceful exit fails
+        // none of them. Reject them here, or an owner operation awaiting one would hold close forever.
+        this.failPending(new Error('RuntimeDatabase is closed.'));
+      } catch (error) {
+        cleanupError ??= error;
+      }
+      // Keep process-wide SQLite open registration, conversation owners, and host liveness fenced
+      // until both SQLite and Packed CAS workers are confirmed closed; releasing them while an fd
+      // may still be alive risks POSIX fcntl lock drops on reopen or peer offline-migration races.
+      if (workerClosed && casClosed) {
+        try {
+          if (OPEN_ROOT_POINTERS.get(this.registryKey) === this.hostBootId) {
+            OPEN_ROOT_POINTERS.delete(this.registryKey);
+          }
+        } catch (error) {
+          cleanupError ??= error;
+        }
+        try {
+          await this.conversationOwners.close();
+        } catch (error) {
+          cleanupError ??= error;
+        }
+        try {
+          await this.unregisterHostLiveness();
+        } catch {
+          // Best-effort host-liveness removal during close.
+        }
+      }
+      this.performanceMetricSinks.clear();
+      if (!hasPrimaryError && cleanupError !== undefined) throw cleanupError;
     }
   }
 
@@ -1650,11 +1721,18 @@ export class RuntimeDatabase {
 
   private async registerHostLiveness(): Promise<void> {
     await this.writeHostHeartbeat();
+    this.consecutiveHeartbeatFailures = 0;
     await this.publishClientWriterMembership();
     this.heartbeatTimer = setInterval(() => {
       this.heartbeatTask = this.heartbeatTask
-        .then(() => this.writeHostHeartbeat())
+        .then(async () => {
+          await this.writeHostHeartbeat();
+          this.consecutiveHeartbeatFailures = 0;
+        })
         .catch((error) => {
+          if (this.closed || this.closing) return;
+          this.consecutiveHeartbeatFailures += 1;
+          if (this.consecutiveHeartbeatFailures < HOST_HEARTBEAT_MAX_CONSECUTIVE_FAILURES) return;
           this.stopHeartbeatTimer();
           this.failPending(error);
           this.markClosed(error);
@@ -1686,25 +1764,51 @@ export class RuntimeDatabase {
     const directory = path.dirname(target);
     await fs.mkdir(directory, { recursive: true, mode: 0o700 });
     const temporary = `${target}.${this.livenessId}.tmp`;
-    await fs.writeFile(temporary, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
-    await replaceHostRecord(temporary, target);
+    let replaced = false;
+    try {
+      const handle = await fs.open(temporary, 'w', 0o600);
+      try {
+        await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await replaceHostRecord(temporary, target);
+      replaced = true;
+    } finally {
+      if (!replaced) {
+        await fs.rm(temporary, { force: true }).catch(() => undefined);
+      }
+    }
   }
 
   private async unregisterHostLiveness(): Promise<void> {
     const target = this.hostLivenessPath(this.hostBootId);
-    const record = await readHostLiveness(target);
-    if (record?.livenessId !== this.livenessId) return;
-    // One small lifecycle marker covers a writer that opens, commits and exits between polls.
-    // It is never updated per commit and stores no domain rows or history.
-    await this.publishClientWriterMembership();
-    await fs.rm(target, { force: true });
+    const inspected = await readHostLivenessForUnregister(target);
+    if (inspected.kind === 'missing') return;
+    if (inspected.kind === 'unreadable') throw inspected.error;
+    // Only skip deletion when a valid record conclusively belongs to a different livenessId.
+    // Torn/corrupt bytes still delete our target after bounded retries ruled out transient locks.
+    if (inspected.kind === 'record' && inspected.record.livenessId !== this.livenessId) return;
+    // Update the membership marker while target is still on disk blocking assertRuntimeHostsOffline(),
+    // and never let a .client-membership failure prevent deleting target.
+    await this.publishClientWriterMembership().catch(() => undefined);
+    await removeHostRecord(target);
   }
 
   private async publishClientWriterMembership(): Promise<void> {
     const target = path.join(runtimeHostLivenessDirectory(this.binding.paths), '.client-membership');
     const temporary = target + '.' + this.livenessId + '.tmp';
-    await fs.writeFile(temporary, randomUUID(), { encoding: 'utf8', mode: 0o600 });
-    await replaceHostRecord(temporary, target);
+    let replaced = false;
+    try {
+      await fs.writeFile(temporary, randomUUID(), { encoding: 'utf8', mode: 0o600 });
+      await replaceHostRecord(temporary, target);
+      replaced = true;
+    } finally {
+      if (!replaced) {
+        await fs.rm(temporary, { force: true }).catch(() => undefined);
+      }
+    }
   }
 
   private stopHeartbeatTimer(): void {
@@ -2048,7 +2152,6 @@ function waitForReady(
       reject(error);
     };
     const onExit = (code: number) => {
-      if (code === 0) return;
       cleanup();
       reject(new Error(`SQLite database worker exited before ready with code ${code}.`));
     };
@@ -2100,15 +2203,21 @@ export async function replaceHostRecord(temporary: string, target: string): Prom
   }
 }
 
-async function readHostLiveness(filePath: string): Promise<RuntimeHostLivenessRecord | undefined> {
-  let value: unknown;
-  try {
-    value = JSON.parse(await fs.readFile(filePath, 'utf8')) as unknown;
-  } catch (error) {
-    if (isNotFoundError(error)) return undefined;
-    // A torn/corrupt liveness record must never be interpreted as proof that another Host is alive.
-    return undefined;
+async function removeHostRecord(target: string): Promise<void> {
+  const retryDelaysMs = [20, 40, 60, 80, 100, 100, 100, 100];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.rm(target, { force: true });
+      return;
+    } catch (error) {
+      const code = String((error as NodeJS.ErrnoException | null)?.code ?? '');
+      if (attempt >= retryDelaysMs.length || !['EPERM', 'EACCES', 'EBUSY'].includes(code)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+    }
   }
+}
+
+function parseHostLivenessRecord(value: unknown): RuntimeHostLivenessRecord | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
   if (
@@ -2126,6 +2235,52 @@ async function readHostLiveness(filePath: string): Promise<RuntimeHostLivenessRe
   return record as unknown as RuntimeHostLivenessRecord;
 }
 
+async function readHostLiveness(filePath: string): Promise<RuntimeHostLivenessRecord | undefined> {
+  let value: unknown;
+  try {
+    value = JSON.parse(await fs.readFile(filePath, 'utf8')) as unknown;
+  } catch (error) {
+    if (isNotFoundError(error)) return undefined;
+    // A torn/corrupt liveness record must never be interpreted as proof that another Host is alive.
+    return undefined;
+  }
+  return parseHostLivenessRecord(value);
+}
+
+async function readHostLivenessForUnregister(
+  filePath: string
+): Promise<
+  | { kind: 'record'; record: RuntimeHostLivenessRecord }
+  | { kind: 'missing' }
+  | { kind: 'corrupt' }
+  | { kind: 'unreadable'; error: unknown }
+> {
+  const retryDelaysMs = [20, 40, 60, 80, 100, 100, 100];
+  let raw: string;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      raw = await fs.readFile(filePath, 'utf8');
+      break;
+    } catch (error) {
+      if (isNotFoundError(error)) return { kind: 'missing' };
+      const code = String((error as NodeJS.ErrnoException | null)?.code ?? '');
+      if (attempt < retryDelaysMs.length && ['EPERM', 'EACCES', 'EBUSY'].includes(code)) {
+        await new Promise((resolve) => setTimeout(resolve, retryDelaysMs[attempt]));
+        continue;
+      }
+      return { kind: 'unreadable', error };
+    }
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(raw) as unknown;
+  } catch {
+    return { kind: 'corrupt' };
+  }
+  const record = parseHostLivenessRecord(value);
+  return record ? { kind: 'record', record } : { kind: 'corrupt' };
+}
+
 function sameLivenessRoot(record: RuntimeHostLivenessRecord, binding: RootBinding): boolean {
   return record.dataSetId === binding.dataSetId
     && record.rootInstanceId === binding.rootInstanceId
@@ -2140,31 +2295,6 @@ function recordedProcessVanished(processId: number): boolean {
     return false;
   } catch (error) {
     return (error as NodeJS.ErrnoException)?.code === 'ESRCH';
-  }
-}
-
-async function inspectRecordedProcess(record: RuntimeHostLivenessRecord): Promise<'alive' | 'dead' | 'unknown'> {
-  if (!Number.isSafeInteger(record.processId) || record.processId <= 0) return 'unknown';
-  try {
-    process.kill(record.processId, 0);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code;
-    if (code === 'ESRCH') return 'dead';
-    if (code === 'EPERM') return 'alive';
-    return 'unknown';
-  }
-  if (!record.processStartIdentity) return 'alive';
-  const currentIdentity = await readProcessStartFingerprintAsync(record.processId).catch(() => undefined);
-  if (currentIdentity === undefined) return 'unknown';
-  return currentIdentity === record.processStartIdentity ? 'alive' : 'dead';
-}
-
-/** Supported hosts fence PID reuse with the same platform-specific identity as process wrappers. */
-function readProcessStartIdentity(processId: number): string | undefined {
-  try {
-    return readProcessStartFingerprint(processId);
-  } catch {
-    return undefined;
   }
 }
 

@@ -7,7 +7,8 @@ import { assertCurrentSchema } from './databaseSchema';
 import { LogicalMessageContentReader, logicalMessageContentType } from './logicalMessageContent';
 import { DOMAIN_REPOSITORIES, type DomainRow } from './repositories';
 import {
-  copyLocatedRuntimeDatabase, heldDatabaseFiles, openLocatedCasAccess, relocateRuntimeRoot, withLocatedRuntimeRootFence,
+  copyLocatedRuntimeDatabase, heldDatabaseFiles, openLocatedCasAccess, relocateRuntimeRoot,
+  tryWithForeignRuntimeRootClaim, withLocatedRuntimeRootFence,
   type HeldDatabaseFiles, type LocatedCasAccess
 } from './runtimeForeignHistory';
 import { registerRuntimeHistoryView, type RuntimeHistoryViewRegistration } from './runtimeForeignHistoryViews';
@@ -51,13 +52,14 @@ const MAX_MESSAGE_CONTENT_BYTES = 64n * 1024n * 1024n;
  * located root: an unselected local data set (locateLocalRuntimeDataSet) or a verified foreign
  * history root (runtimeForeignHistory). SQLite's readonly WAL connection can create source
  * -wal/-shm files. Copy SQLite and its WAL from the located paths under the root's fence (local:
- * admission + maintenance; foreign: its claim under this configuration root, verified again inside
- * it) with its Hosts offline, then open only that temporary copy, fenced by the recorded binding.
- * The copy counts only when the files kept their state while it was taken, and no file copied or
- * read is a file of a database this process may hold (copyLocatedRuntimeDatabase). Packed CAS uses
- * a later private copy, and loose bodies stay on-demand descriptor reads. A recorded path is never read. A
- * source stays registered as viewed (runtimeForeignHistoryViews, written under its claim in the
- * current configuration root) until the reader is closed, so 清理备份 keeps it meanwhile.
+ * admission + maintenance; foreign: its non-waiting claim under this configuration root, verified
+ * again inside it) with its Hosts offline, then open only that temporary copy, fenced by the
+ * recorded binding. The copy counts only when the files kept their state while it was taken, and no
+ * file copied or read is a file of a database this process may hold (copyLocatedRuntimeDatabase).
+ * Packed CAS uses a later private copy, and loose bodies stay on-demand descriptor reads. A recorded
+ * path is never read. A source stays registered as viewed (runtimeForeignHistoryViews, written under
+ * its claim in the current configuration root) until the reader is closed, so 清理备份 keeps it
+ * meanwhile.
  */
 export async function openRuntimeDataSetHistory(
   paths: { globalStoragePath: string },
@@ -76,7 +78,7 @@ export async function openRuntimeDataSetHistory(
         code: 'runtime-history-offline-upgrade-required'
       });
     }
-    return withLocatedRuntimeRootFence(paths, current, async () => {
+    const openUnderFence = async (): Promise<RuntimeDataSetHistory> => {
       // A foreign root's Host records are read only as regular files (runtimeForeignHistory), never
       // through the local liveness reader: verified again here, under its claim.
       if (current.origin.kind === 'local') await assertRuntimeHostsOffline(current.located);
@@ -106,7 +108,22 @@ export async function openRuntimeDataSetHistory(
         }
         throw error;
       }
-    });
+    };
+    if (current.origin.kind === 'foreign') {
+      const claimed = await tryWithForeignRuntimeRootClaim(
+        paths.globalStoragePath,
+        current.id,
+        current.located.rootPointerPath,
+        openUnderFence
+      );
+      if (!claimed.acquired) {
+        throw Object.assign(new Error('该历史数据正在合并中，请稍后再查看'), {
+          code: 'runtime-history-foreign-busy'
+        });
+      }
+      return claimed.value;
+    }
+    return withLocatedRuntimeRootFence(paths, current, openUnderFence);
   };
   // A foreign root is no data set of this configuration root: nothing registers Hosts on it here.
   try {

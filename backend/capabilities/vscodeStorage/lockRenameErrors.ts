@@ -40,6 +40,31 @@ export function isRetryableWindowsLockGenerationRenameError(
     && sameWindowsPath(candidate.path, sourcePath);
 }
 
+function stripWindowsExtendedPrefix(value: string): string {
+  if (value.length >= 8 && value.slice(0, 8).toLowerCase() === '\\\\?\\unc\\') {
+    return `\\\\${value.slice(8)}`;
+  }
+  if (value.startsWith('\\\\?\\')) return value.slice(4);
+  return value;
+}
+
+export function comparableFilesystemPath(
+  value: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const normalized = platform === 'win32' ? stripWindowsExtendedPrefix(value) : value;
+  const resolved = path.resolve(normalized);
+  return platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function sameComparablePath(
+  left: string,
+  right: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return comparableFilesystemPath(left, platform) === comparableFilesystemPath(right, platform);
+}
+
 function sameWindowsPath(left: string, right: string): boolean {
-  return path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase();
+  return sameComparablePath(left, right, 'win32');
 }

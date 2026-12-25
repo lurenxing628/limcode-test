@@ -25,7 +25,27 @@ const EXPECTED_SCHEMA = [
   ['table', 'cas_body', 'cas_body', BODY_SQL],
   ['table', 'cas_metadata', 'cas_metadata', METADATA_SQL]
 ];
-const BUSY_DELAYS_MS = [10, 25, 50];
+const SQLITE_BUSY_OR_LOCKED_RE = /^(SQLITE_BUSY|SQLITE_LOCKED)(?:_|$)/;
+interface BusyRetryBudget {
+  readonly busyTimeoutMs: number;
+  readonly delaysMs: readonly number[];
+  readonly maxElapsedMs: number;
+}
+const READONLY_BUSY_TIMEOUT_MS = 500;
+const READONLY_BUSY_BUDGET: BusyRetryBudget = {
+  busyTimeoutMs: READONLY_BUSY_TIMEOUT_MS,
+  delaysMs: [25, 75, 150],
+  maxElapsedMs: 2000
+};
+const WRITER_BUSY_TIMEOUT_MS = 800;
+const WRITER_BUSY_BUDGET: BusyRetryBudget = {
+  busyTimeoutMs: WRITER_BUSY_TIMEOUT_MS,
+  delaysMs: [50, 100, 250, 500],
+  maxElapsedMs: 5000
+};
+const SNAPSHOT_BUSY_DELAYS_MS = [25, 50, 100, 200, 350, 500, 500, 500];
+const TRANSIENT_FS_ERROR_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const TRANSIENT_FS_DELAYS_MS = [10, 25, 50, 100];
 const WAL_PUBLICATION_PAUSE_BYTES = 32 * 1024 * 1024;
 const busyWait = new Int32Array(new SharedArrayBuffer(4));
 
@@ -38,6 +58,8 @@ export class PackedCasStore {
   public readonly databasePath: string;
   private readonly binding: HistoricalRootBinding;
   private readonly readOnly: boolean;
+  private readonly busyTimeoutMs: number;
+  private readonly busyBudget: BusyRetryBudget;
   private database?: Database.Database;
   private readBodyStatement?: Database.Statement;
   private inspectByteLengthStatement?: Database.Statement;
@@ -57,8 +79,10 @@ export class PackedCasStore {
     }
     this.binding = binding;
     this.readOnly = options.readOnly === true;
+    this.busyTimeoutMs = this.readOnly ? READONLY_BUSY_TIMEOUT_MS : WRITER_BUSY_TIMEOUT_MS;
+    this.busyBudget = this.readOnly ? READONLY_BUSY_BUDGET : WRITER_BUSY_BUDGET;
     this.databasePath = path.join(binding.paths.casRootPath, PACKED_CAS_FILE);
-    withBusyRetry(() => this.openExisting(true));
+    withBusyRetry(() => this.openExisting(true), this.busyBudget);
   }
 
   public readBytes(object: CasObjectIdentity): Buffer | undefined {
@@ -75,7 +99,7 @@ export class PackedCasStore {
       if (!Buffer.isBuffer(row.body) || row.body.length > PACKED_CAS_MAX_BODY_BYTES) throw corrupt('Invalid packed CAS body.');
       // Per-key proof only. This never hashes another body or the mutable SQLite file.
       return Buffer.from(verifyCasObjectBytes(identity, row.body));
-    });
+    }, this.busyBudget);
   }
 
   /** Batched read with one pre/post file-identity fence and one read transaction for the whole batch. */
@@ -114,7 +138,7 @@ export class PackedCasStore {
         verifiedByDigest.set(identity.sha256, verified);
         return Buffer.from(verified);
       });
-    });
+    }, this.busyBudget);
   }
 
   /** Presence/length only, preserving Runtime admission and backup coverage proof strength. */
@@ -133,7 +157,7 @@ export class PackedCasStore {
       if (row.body_type !== 'blob' || typeof row.byte_length !== 'number' || !Number.isSafeInteger(row.byte_length)
         || row.byte_length < 0 || row.byte_length > PACKED_CAS_MAX_BODY_BYTES) throw corrupt('Invalid packed CAS body length.');
       return BigInt(row.byte_length);
-    });
+    }, this.busyBudget);
   }
 
   /** Batched presence/length proof with one pre/post file-identity fence and one read transaction. */
@@ -166,7 +190,7 @@ export class PackedCasStore {
           || row.byte_length < 0 || row.byte_length > PACKED_CAS_MAX_BODY_BYTES) throw corrupt('Invalid packed CAS body length.');
         return BigInt(row.byte_length);
       });
-    });
+    }, this.busyBudget);
   }
 
   public publishBatch(entries: readonly PackedCasPublication[]): PackedCasPlacement[] {
@@ -231,12 +255,12 @@ export class PackedCasStore {
         inputs.filter((_entry, index) => result[index] === 'loose').map(entry => entry.object));
       // FULL commits precede this acknowledgement and every Runtime ContentObject transaction.
       return result;
-    });
+    }, this.busyBudget);
   }
 
   /** The caller snapshots Runtime metadata first; later immutable/orphan body rows are harmless. */
   public async snapshot(destination: string): Promise<boolean> {
-    const database = withBusyRetry(() => this.openExisting(true));
+    const database = withBusyRetry(() => this.openExisting(true), this.busyBudget);
     if (!database) return false;
     const target = path.resolve(destination);
     if (target === path.resolve(this.databasePath)) throw new Error('Packed CAS snapshot must have an independent destination.');
@@ -251,18 +275,19 @@ export class PackedCasStore {
         if (remaining !== undefined && progress.remainingPages >= remaining) {
           if (progress.remainingPages > remaining) restarts += 1;
           else stalls += 1;
-          if (stalls > BUSY_DELAYS_MS.length || restarts > BUSY_DELAYS_MS.length) {
+          if (stalls > SNAPSHOT_BUSY_DELAYS_MS.length || restarts > SNAPSHOT_BUSY_DELAYS_MS.length) {
             throw Object.assign(new Error('Packed CAS snapshot could not make bounded progress; retry the same snapshot.'), { code: 'SQLITE_BUSY' });
           }
-          Atomics.wait(busyWait, 0, 0, BUSY_DELAYS_MS[Math.min(stalls, BUSY_DELAYS_MS.length) - 1] ?? BUSY_DELAYS_MS[0]);
+          const delayIndex = Math.min(Math.max(stalls, restarts), SNAPSHOT_BUSY_DELAYS_MS.length) - 1;
+          Atomics.wait(busyWait, 0, 0, SNAPSHOT_BUSY_DELAYS_MS[delayIndex] ?? SNAPSHOT_BUSY_DELAYS_MS[0]);
         } else stalls = 0;
         remaining = progress.remainingPages;
         return 256;
       } });
       this.assertFileIdentity();
-      const destinationDatabase = new Database(toSqliteFilePath(target), { fileMustExist: true, timeout: 50 });
+      const destinationDatabase = new Database(toSqliteFilePath(target), { fileMustExist: true, timeout: WRITER_BUSY_TIMEOUT_MS });
       try {
-        configure(destinationDatabase, false, true);
+        configure(destinationDatabase, false, true, WRITER_BUSY_TIMEOUT_MS);
         assertSchemaAndBinding(destinationDatabase, this.binding);
         const checkpoint = destinationDatabase.pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy: number; log: number; checkpointed: number }>;
         if (checkpoint[0]?.busy !== 0 || checkpoint[0].log !== checkpoint[0].checkpointed) {
@@ -277,8 +302,8 @@ export class PackedCasStore {
       return true;
     } catch (error) {
       // The Backup API has settled and owns no destination handle here.
-      for (const suffix of ['', '-wal', '-shm', '-journal']) fs.rmSync(`${target}${suffix}`, { force: true });
-      syncDirectoryDurablySync(path.dirname(target));
+      for (const suffix of ['', '-wal', '-shm', '-journal']) rmSyncBestEffort(`${target}${suffix}`);
+      try { syncDirectoryDurablySync(path.dirname(target)); } catch { /* Best-effort sync after cleanup. */ }
       throw error;
     }
   }
@@ -347,10 +372,10 @@ export class PackedCasStore {
     const root = fs.statSync(this.binding.paths.casRootPath, { bigint: true });
     if (!root.isDirectory()) throw corrupt('Packed CAS root must be a directory.');
     const database = new Database(toSqliteFilePath(this.databasePath), {
-      readonly: this.readOnly, fileMustExist: true, timeout: 50
+      readonly: this.readOnly, fileMustExist: true, timeout: this.busyTimeoutMs
     });
     try {
-      configure(database, this.readOnly);
+      configure(database, this.readOnly, false, this.busyTimeoutMs);
       assertSchemaAndBinding(database, this.binding);
       this.identity = info;
       this.rootIdentity = root;
@@ -374,8 +399,8 @@ export class PackedCasStore {
     const temporary = path.join(root, `limcode.cas-small.${process.pid}.${randomUUID()}.sqlite`);
     let staging: Database.Database | undefined;
     try {
-      staging = new Database(toSqliteFilePath(temporary), { timeout: 50 });
-      configure(staging, false, true);
+      staging = new Database(toSqliteFilePath(temporary), { timeout: WRITER_BUSY_TIMEOUT_MS });
+      configure(staging, false, true, WRITER_BUSY_TIMEOUT_MS);
       const initialize = staging.transaction(() => {
         staging!.exec(`${METADATA_SQL}; ${BODY_SQL}; ${INDEX_SQL};`);
         staging!.prepare('INSERT INTO cas_metadata (singleton, data_set_id, root_instance_id, root_generation) VALUES (1, ?, ?, ?)')
@@ -394,9 +419,9 @@ export class PackedCasStore {
       }
       syncDirectoryDurablySync(root);
     } finally {
-      staging?.close();
-      for (const suffix of ['', '-wal', '-shm', '-journal']) fs.rmSync(`${temporary}${suffix}`, { force: true });
-      syncDirectoryDurablySync(root);
+      try { staging?.close(); } catch { /* Best-effort staging handle close. */ }
+      for (const suffix of ['', '-wal', '-shm', '-journal']) rmSyncBestEffort(`${temporary}${suffix}`);
+      try { syncDirectoryDurablySync(root); } catch { /* Best-effort directory sync after cleanup. */ }
     }
     const database = this.openExisting();
     if (!database) throw corrupt('Packed CAS database disappeared during publication.');
@@ -415,8 +440,8 @@ export class PackedCasStore {
   }
 }
 
-function configure(database: Database.Database, readOnly: boolean, creating = false): void {
-  database.pragma('busy_timeout = 50');
+function configure(database: Database.Database, readOnly: boolean, creating = false, busyTimeoutMs = WRITER_BUSY_TIMEOUT_MS): void {
+  database.pragma(`busy_timeout = ${busyTimeoutMs}`);
   database.pragma('cache_size = -2048');
   database.pragma('mmap_size = 0');
   if (creating) database.pragma('journal_mode = WAL');
@@ -465,7 +490,7 @@ function assertBinding(database: Database.Database, binding: HistoricalRootBindi
 
 /** Returns only the exact physical store identity; callers retain the authoritative binding check. */
 export function inspectPackedCasIdentity(binding: HistoricalRootBinding): PackedCasIdentity | undefined {
-  return withBusyRetry(() => withMaintenanceDatabase(binding, true, database => readBindingIdentity(database)));
+  return withBusyRetry(() => withMaintenanceDatabase(binding, true, database => readBindingIdentity(database)), WRITER_BUSY_BUDGET);
 }
 
 /** The caller owns the offline root and an authenticated epoch-6 to epoch-7 journal. */
@@ -494,7 +519,7 @@ export function migratePackedCasEpochIdentity(previous: HistoricalRootBinding, n
     if (checkpoint.length !== 1 || checkpoint[0].busy !== 0 || checkpoint[0].log !== checkpoint[0].checkpointed) {
       throw new Error('Packed CAS identity migration checkpoint did not finish.');
     }
-  }, true));
+  }, true), WRITER_BUSY_BUDGET);
 }
 
 /** Metadata-only maintenance: exact schema and physical root/file fences, without reading cas_body. */
@@ -528,10 +553,10 @@ function withMaintenanceDatabase<T>(binding: HistoricalRootBinding, readOnly: bo
       || !current?.isFile() || !sameFile(current, identity!)) throw corrupt('Packed CAS root or database changed during maintenance.');
     assertCompanions();
   };
-  const database = new Database(toSqliteFilePath(file), { readonly: readOnly, fileMustExist: true, timeout: 50 });
+  const database = new Database(toSqliteFilePath(file), { readonly: readOnly, fileMustExist: true, timeout: WRITER_BUSY_TIMEOUT_MS });
   let result: T;
   try {
-    configure(database, readOnly);
+    configure(database, readOnly, false, WRITER_BUSY_TIMEOUT_MS);
     assertSchema(database);
     assertFiles();
     result = run(database);
@@ -551,12 +576,25 @@ function withMaintenanceDatabase<T>(binding: HistoricalRootBinding, readOnly: bo
   return result;
 }
 
-function withBusyRetry<T>(operation: () => T): T {
+function isSqliteBusyOrLocked(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && SQLITE_BUSY_OR_LOCKED_RE.test(code);
+}
+
+function withBusyRetry<T>(operation: () => T, budget: BusyRetryBudget = WRITER_BUSY_BUDGET): T {
+  const startedAt = Date.now();
   for (let attempt = 0; ; attempt += 1) {
     try { return operation(); } catch (error) {
-      const code = (error as { code?: unknown })?.code;
-      if ((code !== 'SQLITE_BUSY' && code !== 'SQLITE_LOCKED') || attempt >= BUSY_DELAYS_MS.length) throw error;
-      Atomics.wait(busyWait, 0, 0, BUSY_DELAYS_MS[attempt]);
+      const delayMs = budget.delaysMs[attempt];
+      const elapsedMs = Date.now() - startedAt;
+      if (
+        !isSqliteBusyOrLocked(error)
+        || delayMs === undefined
+        || elapsedMs + delayMs + budget.busyTimeoutMs > budget.maxElapsedMs
+      ) {
+        throw error;
+      }
+      Atomics.wait(busyWait, 0, 0, delayMs);
     }
   }
 }
@@ -607,10 +645,32 @@ function syncReusedLooseDirectories(root: string, objects: readonly CasObjectIde
 }
 
 function statOrUndefined(file: string, noFollow: boolean): fs.BigIntStats | undefined {
-  try { return noFollow ? fs.lstatSync(file, { bigint: true }) : fs.statSync(file, { bigint: true }); }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
+  for (let attempt = 0; ; attempt += 1) {
+    try { return noFollow ? fs.lstatSync(file, { bigint: true }) : fs.statSync(file, { bigint: true }); }
+    catch (error) {
+      const code = String((error as NodeJS.ErrnoException | null)?.code ?? '');
+      if (code === 'ENOENT') return undefined;
+      if ((code === 'EPERM' || code === 'EBUSY') && attempt < TRANSIENT_FS_DELAYS_MS.length) {
+        Atomics.wait(busyWait, 0, 0, TRANSIENT_FS_DELAYS_MS[attempt]!);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+function rmSyncBestEffort(target: string): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.rmSync(target, { force: true });
+      return;
+    } catch (error) {
+      const code = String((error as NodeJS.ErrnoException | null)?.code ?? '');
+      if (!TRANSIENT_FS_ERROR_CODES.has(code) || attempt >= TRANSIENT_FS_DELAYS_MS.length) {
+        return;
+      }
+      Atomics.wait(busyWait, 0, 0, TRANSIENT_FS_DELAYS_MS[attempt]!);
+    }
   }
 }
 

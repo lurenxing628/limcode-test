@@ -19,6 +19,8 @@ import { estimateJsonTokens, estimateTextTokens } from './modelTokenEstimator';
 import { AGENT_MESSAGE_MAX_TEXT_BYTES } from './collaborationOutputBudget';
 import { forkSourceConversationIds } from './conversationChildHandles';
 import { isRetryableLocalExecutionError, LOCAL_EXECUTION_MAX_RETRIES, LocalExecutionRecoveryExhaustedError, waitForLocalExecutionRetry } from './localExecutionRecovery';
+import { isExecutionHandoffError } from './executionLeaseFence';
+import { RootAuthorityError } from './rootAuthority';
 
 export const COLLABORATION_MESSAGE_CONTENT_TYPE = 'text/vnd.limcode.collaboration-message';
 /** Every collaboration message body is 1..COLLABORATION_MESSAGE_MAX_TEXT_BYTES UTF-8 bytes. */
@@ -1037,41 +1039,49 @@ export class CollaborationControlPlane {
         limit: 2
       })
     ));
+    let firstError: unknown;
     for (let index = 0; index < requests.length; index += 1) {
       const request = requests[index]!;
-      const targetRows = Array.isArray(targetSnap.snapshot[index]) ? targetSnap.snapshot[index] as DomainRow[] : [];
-      if (targetRows.length !== 1) throw new Error('Expected exactly one CollaborationMessageTargetLink row.');
-      const target = targetRows[0]!;
-      const deliveries = await this.rows('RuntimeDelivery', { inbox_item_id: target.inbox_item_id });
-      const delivery = deliveries.find((row) => row.state === 'consumed');
-      if (!delivery) {
-        if (deliveries.length && deliveries.every((row) => row.state === 'failed')) {
-          const [latest] = [...deliveries].sort(compareNewest);
-          await this.failUnansweredRequest(request, `Task could not start: ${unstartedTaskReason(latest.failure_reason)}`);
+      try {
+        const targetRows = Array.isArray(targetSnap.snapshot[index]) ? targetSnap.snapshot[index] as DomainRow[] : [];
+        if (targetRows.length === 0) continue;
+        if (targetRows.length !== 1) throw new Error('Expected exactly one CollaborationMessageTargetLink row.');
+        const target = targetRows[0]!;
+        const deliveries = await this.rows('RuntimeDelivery', { inbox_item_id: target.inbox_item_id });
+        const delivery = deliveries.find((row) => row.state === 'consumed');
+        if (!delivery) {
+          if (deliveries.length && deliveries.every((row) => row.state === 'failed')) {
+            const [latest] = [...deliveries].sort(compareNewest);
+            await this.failUnansweredRequest(request, `Task could not start: ${unstartedTaskReason(latest.failure_reason)}`);
+          }
+          continue;
         }
-        continue;
+        // Acknowledged as a notification (for example to a child stopped meanwhile): no Turn took it in.
+        if (delivery.phase === 'notify_only' && delivery.target_turn_id === null) {
+          await this.failUnansweredRequest(request, 'Task could not start: the target conversation could not take it.');
+          continue;
+        }
+        if (delivery.target_turn_id === null) {
+          throw new Error(`Consumed RuntimeDelivery ${String(delivery.id)} (${String(delivery.phase)}) is missing target_turn_id.`);
+        }
+        // The Turn that took it in was deleted with its Conversation before the reply went out.
+        if (!await this.maybe('Turn', String(delivery.target_turn_id))) {
+          await this.failUnansweredRequest(request, 'Task ended without a result: the target conversation was deleted before it replied.');
+          continue;
+        }
+        const links = await this.rows('CollaborationRequestTurnLink', { request_id: request.id });
+        if (!links.length) {
+          try { await this.database.transaction([DOMAIN_REPOSITORIES.domain('RuntimeDelivery').assert(String(delivery.id), { state: 'consumed', target_turn_id: delivery.target_turn_id }), DOMAIN_REPOSITORIES.domain('CollaborationRequestTurnLink').insert({ id: stablePhaseFId('collaboration_request_turn', String(request.id)), request_id: request.id, turn_id: delivery.target_turn_id, created_at: this.now() })]); }
+          catch (error) { if (!sqliteUniqueFailureIncludes(error, ['collaboration_request_turn_link.id', 'collaboration_request_turn_link.request_id'])) throw error; }
+        }
+        const terminal = await this.rows('TurnTermination', { turn_id: delivery.target_turn_id });
+        if (terminal.length) await this.completeRequestsForTurn({ turnId: String(delivery.target_turn_id) });
+      } catch (error) {
+        if (isFatalReconcileError(error, this.database)) throw error;
+        firstError ??= error;
       }
-      // Acknowledged as a notification (for example to a child stopped meanwhile): no Turn took it in.
-      if (delivery.phase === 'notify_only' && delivery.target_turn_id === null) {
-        await this.failUnansweredRequest(request, 'Task could not start: the target conversation could not take it.');
-        continue;
-      }
-      if (delivery.target_turn_id === null) {
-        throw new Error(`Consumed RuntimeDelivery ${String(delivery.id)} (${String(delivery.phase)}) is missing target_turn_id.`);
-      }
-      // The Turn that took it in was deleted with its Conversation before the reply went out.
-      if (!await this.maybe('Turn', String(delivery.target_turn_id))) {
-        await this.failUnansweredRequest(request, 'Task ended without a result: the target conversation was deleted before it replied.');
-        continue;
-      }
-      const links = await this.rows('CollaborationRequestTurnLink', { request_id: request.id });
-      if (!links.length) {
-        try { await this.database.transaction([DOMAIN_REPOSITORIES.domain('RuntimeDelivery').assert(String(delivery.id), { state: 'consumed', target_turn_id: delivery.target_turn_id }), DOMAIN_REPOSITORIES.domain('CollaborationRequestTurnLink').insert({ id: stablePhaseFId('collaboration_request_turn', String(request.id)), request_id: request.id, turn_id: delivery.target_turn_id, created_at: this.now() })]); }
-        catch (error) { if (!sqliteUniqueFailureIncludes(error, ['collaboration_request_turn_link.id', 'collaboration_request_turn_link.request_id'])) throw error; }
-      }
-      const terminal = await this.rows('TurnTermination', { turn_id: delivery.target_turn_id });
-      if (terminal.length) await this.completeRequestsForTurn({ turnId: String(delivery.target_turn_id) });
     }
+    if (firstError !== undefined) throw firstError;
   }
   public async completeRequestsForTurn(input: { turnId: string; text?: string }): Promise<void> {
     const terminations = await this.rows('TurnTermination', { turn_id: input.turnId });
@@ -1617,4 +1627,15 @@ function readTeamCursor(value: string | undefined, root: string): { afterChildId
     || !Number.isSafeInteger(parsed[3]) || parsed[3] < 1 || parsed[3] > 256
     || teamCursor(root, parsed[1], parsed[2], parsed[3]) !== value) throw new Error('Team page cursor belongs to a different scope or is invalid.');
   return { afterChildId: parsed[1], includeRoot: parsed[2], limit: parsed[3] };
+}
+
+function isFatalReconcileError(error: unknown, database?: RuntimeDatabase): boolean {
+  if (database?.isClosed === true) return true;
+  if (isExecutionHandoffError(error) || error instanceof RootAuthorityError) return true;
+  if (error instanceof Error) {
+    const code = (error as { code?: unknown }).code;
+    if (code === 'packed-cas-corrupt') return true;
+    if (error.message === 'RuntimeDatabase is closed.') return true;
+  }
+  return false;
 }

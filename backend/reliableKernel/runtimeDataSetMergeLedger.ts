@@ -266,15 +266,28 @@ export async function runtimeDataSetMergeSourceUnchanged(
     && upgrade.files === await runtimeDataSetFileState(binding.paths.databasePath);
 }
 
-/** Called within the existing offline upgrade admission, after its database has closed. */
+export interface RuntimeDataSetFormatUpgradeSnapshot {
+  rootGeneration: number;
+  pointerRevision: number;
+  files: string;
+}
+
+/**
+ * Called under configuration admission after releasing source maintenance, using the exact
+ * post-upgrade snapshot captured while source maintenance was still held.
+ */
 export async function rememberMergedSourceFormatUpgrade(
   candidate: VscodeRuntimeDataSetCandidate,
-  record: RuntimeDataSetMergeLedgerRecord
+  record: RuntimeDataSetMergeLedgerRecord,
+  snapshot: RuntimeDataSetFormatUpgradeSnapshot
 ): Promise<void> {
-  const binding = await requireCompleteRuntimeDataSet(candidate);
   await writeRuntimeDataSetMergeLedgerRecord({ globalStoragePath: candidate.configurationRootPath }, {
-    ...record, formatUpgrade: { rootGeneration: binding.rootGeneration, pointerRevision: binding.pointerRevision,
-      files: await runtimeDataSetFileState(binding.paths.databasePath) }
+    ...record,
+    formatUpgrade: {
+      rootGeneration: snapshot.rootGeneration,
+      pointerRevision: snapshot.pointerRevision,
+      files: snapshot.files
+    }
   });
 }
 
@@ -1016,6 +1029,24 @@ export async function ledgerFile(paths: StoragePaths, section: string, id: strin
 /** What readDirectoryJson gives for a file that is no JSON at all, when asked to (`unparsable`). */
 const UNPARSABLE = Symbol('unparsable');
 
+const WINDOWS_RETRYABLE_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WINDOWS_FS_RETRY_DELAYS_MS = [10, 25, 50, 100, 150, 250];
+
+async function retryWindowsFs<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (process.platform !== 'win32'
+        || attempt >= WINDOWS_FS_RETRY_DELAYS_MS.length
+        || !WINDOWS_RETRYABLE_FS_CODES.has(String((error as NodeJS.ErrnoException)?.code))) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, WINDOWS_FS_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 async function readDirectoryJson(paths: StoragePaths, section: string, unparsable = false): Promise<Array<[string, unknown]>> {
   const directory = path.join(resolveVscodeRuntimeMergeLedgerRoot(paths), section);
   await assertNoSymbolicPrefix(path.resolve(paths.globalStoragePath), directory);
@@ -1028,7 +1059,7 @@ async function readDirectoryJson(paths: StoragePaths, section: string, unparsabl
   const result: Array<[string, unknown]> = [];
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
-    try { result.push([name, JSON.parse(await fs.readFile(path.join(directory, name), 'utf8')) as unknown]); }
+    try { result.push([name, JSON.parse(await retryWindowsFs(() => fs.readFile(path.join(directory, name), 'utf8'))) as unknown]); }
     catch { if (unparsable) result.push([name, UNPARSABLE]); /* Else a torn or foreign file is not a record. */ }
   }
   return result;
@@ -1046,16 +1077,16 @@ export async function writeLedgerJson(paths: StoragePaths, section: string, id: 
     } finally {
       await handle.close();
     }
-    await fs.rename(temporary, file);
+    await retryWindowsFs(() => fs.rename(temporary, file));
   } finally {
-    await fs.rm(temporary, { force: true });
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
   }
   await syncDirectoryDurably(path.dirname(file));
 }
 
 export async function removeLedgerJson(paths: StoragePaths, section: string, id: string): Promise<void> {
   const file = await ledgerFile(paths, section, id);
-  await fs.rm(file, { force: true });
+  await retryWindowsFs(() => fs.rm(file, { force: true }));
   await syncDirectoryDurably(path.dirname(file)).catch(() => undefined);
 }
 
@@ -1063,6 +1094,6 @@ async function removeLedgerFile(paths: StoragePaths, section: string, name: stri
   const directory = path.join(resolveVscodeRuntimeMergeLedgerRoot(paths), section);
   const file = path.join(directory, name);
   if (path.dirname(file) !== directory) throw new TypeError('Merge ledger file is not a plain name.');
-  await fs.rm(file, { force: true });
+  await retryWindowsFs(() => fs.rm(file, { force: true }));
   await syncDirectoryDurably(directory).catch(() => undefined);
 }

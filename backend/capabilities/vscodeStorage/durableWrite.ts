@@ -10,6 +10,8 @@ let atomicWriteSequence = 0;
 
 const TRANSIENT_FILE_OPERATION_MAX_ATTEMPTS = 4;
 const TRANSIENT_FILE_OPERATION_BASE_DELAY_MS = 10;
+// Total ~820ms backoff window for transient Windows sharing/AV rename interference.
+const WINDOWS_RENAME_BACKOFF_MS = [10, 20, 40, 80, 120, 150, 200, 200] as const;
 
 export type DurableFileIdentity = Pick<fs.BigIntStats, 'dev' | 'ino' | 'size' | 'mtimeNs' | 'ctimeNs'>;
 
@@ -30,7 +32,7 @@ export async function writeFileAtomicDurable(
   const tempPath = createAtomicTempPath(filePath);
   try {
     const written = await writeFileDurable(tempPath, data, !!onPublished);
-    await renameWithRetry(tempPath, filePath);
+    await renameFileWithRetry(tempPath, filePath);
     if (written && onPublished) {
       // Match the inode we wrote, rather than attributing another writer's replacement to us.
       // Identity collection is optional bookkeeping and cannot turn a committed write into failure.
@@ -57,6 +59,26 @@ export function writeFileAtomicDurableSync(filePath: string, data: Uint8Array | 
     removeAtomicTempBestEffortSync(tempPath);
   }
   syncDirectoryAfterRenameSync(path.dirname(filePath));
+}
+
+/**
+ * Replaces `target` with `source`, retrying transient Windows sharing/AV errors
+ * (`EPERM`/`EACCES`/`EBUSY`) across an ~820ms backoff window.
+ */
+export async function renameFileWithRetry(source: string, target: string): Promise<void> {
+  if (process.platform !== 'win32') {
+    await retryTransientFileOperation(() => fsp.rename(source, target));
+    return;
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fsp.rename(source, target);
+      return;
+    } catch (error) {
+      if (attempt >= WINDOWS_RENAME_BACKOFF_MS.length || !isTransientFileBusyError(error)) throw error;
+      await delay(WINDOWS_RENAME_BACKOFF_MS[attempt]!);
+    }
+  }
 }
 
 export function isTransientFileBusyError(error: unknown): boolean {
@@ -146,10 +168,6 @@ function syncDirectoryAfterRenameSync(directoryPath: string): void {
 
 function createAtomicTempPath(filePath: string): string {
   return `${filePath}.${process.pid}.${Date.now()}.${atomicWriteSequence++}.tmp`;
-}
-
-async function renameWithRetry(source: string, target: string): Promise<void> {
-  await retryTransientFileOperation(() => fsp.rename(source, target));
 }
 
 function renameWithRetrySync(source: string, target: string): void {

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type { VscodeReliableKernelApplicationFacade } from '../backend/application/reliableKernel/VscodeReliableKernelApplicationFacade';
 import type { DataRootUnavailableReason } from '../backend/reliableKernel/runtimeDataRootRelocation';
-import { EXTENSION_BRAND } from '../shared/extensionIdentity';
+import { EXTENSION_BRAND, EXTENSION_COMMAND_IDS } from '../shared/extensionIdentity';
 import { ApplicationStartup } from './ApplicationStartup';
 import { registerCommands } from './commands/registerCommands';
 import { MainPanel } from './panels/MainPanel';
@@ -12,6 +12,7 @@ let backendApp: VscodeReliableKernelApplicationFacade | undefined;
 let exclusiveMaintenanceParticipant: { dispose(): Promise<void>; unregister(): Promise<void> } | undefined;
 let activeStartup: ApplicationStartup | undefined;
 let activeContext: vscode.ExtensionContext | undefined;
+let activeOpenController: AbortController | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
   const activationStartedAt = Date.now();
@@ -40,6 +41,10 @@ async function startApplication(
   startup: ApplicationStartup,
   activationStartedAt: number
 ): Promise<void> {
+  activeOpenController?.abort();
+  const openController = typeof AbortController === 'function' ? new AbortController() : undefined;
+  activeOpenController = openController;
+  let failingParticipant: { dispose(): Promise<void>; unregister(): Promise<void> } | undefined;
   try {
     const moduleStartedAt = Date.now();
     const { VscodeReliableKernelApplicationFacade } = await import(
@@ -67,10 +72,29 @@ async function startApplication(
       application = await openWithRuntimeDataSetSelection(context, () => VscodeReliableKernelApplicationFacade.open(context, {
         onRuntimeWait: (wait) => { if (activeStartup === startup) openingWait.onWait(wait); },
         // Taken: nothing stale stays on screen while the Runtime opens (or a library has to be picked).
-        onRuntimeWaitOver: () => { if (activeStartup === startup) openingWait.settle(); }
+        onRuntimeWaitOver: () => { if (activeStartup === startup) openingWait.settle(); },
+        ...(openController ? { signal: openController.signal } : {}),
+        onRuntimeFailure: {
+          beforeClose: async () => {
+            if (activeStartup !== startup || backendApp !== application) return;
+            const participant = exclusiveMaintenanceParticipant;
+            if (!participant) return;
+            failingParticipant = participant;
+            await participant.dispose().catch(() => undefined);
+          },
+          afterClose: async () => {
+            const participant = failingParticipant
+              ?? (activeStartup === startup && backendApp === application ? exclusiveMaintenanceParticipant : undefined);
+            failingParticipant = undefined;
+            if (!participant) return;
+            if (exclusiveMaintenanceParticipant === participant) exclusiveMaintenanceParticipant = undefined;
+            await participant.unregister().catch(() => undefined);
+          }
+        }
       }));
     } finally {
       openingWait.end();
+      if (activeOpenController === openController) activeOpenController = undefined;
     }
     const applicationOpenedAt = Date.now();
 
@@ -97,7 +121,7 @@ async function startApplication(
     // Runtime barrier opens so they cannot extend the synchronous activation path.
     void import('./watchers/GlobalSettingsWatcher').then(
       ({ registerGlobalSettingsWatcher }) => {
-        if (activeStartup === startup && backendApp === application) {
+        if (activeStartup === startup && backendApp === application && !application.isClosedOrFailed?.()) {
           registerGlobalSettingsWatcher(context, application);
         }
       },
@@ -106,12 +130,17 @@ async function startApplication(
     // Other windows may later ask for a short exclusive window (historical merge); take part.
     void import('./runtimeExclusiveMaintenance').then(
       ({ startExclusiveMaintenanceParticipant, takeNoticeKeptAcrossReload }) => {
-        if (activeStartup !== startup || backendApp !== application) return;
+        if (activeStartup !== startup || backendApp !== application || application.isClosedOrFailed?.()) return;
         exclusiveMaintenanceParticipant = startExclusiveMaintenanceParticipant(application, {
-          isCurrent: () => activeStartup === startup && backendApp === application,
+          isCurrent: () => activeStartup === startup && backendApp === application && !application.isClosedOrFailed?.(),
           windowState: context.workspaceState,
           // Unsent input typed within the composer's save delay is written before a reload.
-          saveDrafts: () => MainPanel.saveComposerDrafts((clientId, message) => application.postToWebview(clientId, message))
+          saveDrafts: () => MainPanel.saveComposerDrafts((clientId, message) => application.postToWebview(clientId, message)),
+          onRegistered: () => {
+            if (activeStartup === startup && backendApp === application && !application.isClosedOrFailed?.()) {
+              application.handoffOpeningMaintenanceRegistration?.();
+            }
+          }
         });
         // The user's operation gave way to another window's maintenance, which then reloaded this one.
         // Valid by when this window reopened, not by how long it then waited for that maintenance.
@@ -132,8 +161,8 @@ async function startApplication(
     // panel) run before this next-turn recovery kickoff and therefore enqueue their bounded visible
     // reads ahead of background scans on the single SQLite worker.
     setImmediate(() => {
-      if (activeStartup !== startup || backendApp !== application) return;
-      const isCurrent = () => activeStartup === startup && backendApp === application;
+      if (activeStartup !== startup || backendApp !== application || application.isClosedOrFailed?.()) return;
+      const isCurrent = () => activeStartup === startup && backendApp === application && !application.isClosedOrFailed?.();
       // Old data sets are upgraded, then merged online into this Runtime, both in the background.
       void upgradeHistoricalDataSetsOnStartup(context, isCurrent)
         .catch(error => console.error(`${EXTENSION_BRAND} historical data upgrade failed.`, error))
@@ -151,6 +180,7 @@ async function startApplication(
       );
     });
   } catch (error) {
+    if (activeOpenController === openController) activeOpenController = undefined;
     startup.reject(error);
     if (activeStartup !== startup) return;
     const message = error instanceof Error ? error.message : String(error);
@@ -163,11 +193,25 @@ async function startApplication(
         .catch((offerError) => console.error(`${EXTENSION_BRAND} data root recovery prompt failed.`, offerError));
       return;
     }
-    void vscode.window.showErrorMessage(`${EXTENSION_BRAND} 运行时无法启动：${message}`);
+    void Promise.resolve(vscode.window.showErrorMessage(
+      `${EXTENSION_BRAND} 运行时无法启动：${message}`,
+      '重试启动',
+      '打开数据目录'
+    )).then((choice) => {
+      if (activeStartup !== startup) return;
+      if (choice === '重试启动') {
+        void startup.retry();
+      } else if (choice === '打开数据目录' && EXTENSION_COMMAND_IDS?.revealGlobalStorage) {
+        void vscode.commands.executeCommand(EXTENSION_COMMAND_IDS.revealGlobalStorage);
+      }
+    }, () => undefined);
   }
 }
 
 export async function deactivate(): Promise<void> {
+  const openController = activeOpenController;
+  activeOpenController = undefined;
+  openController?.abort();
   const startup = activeStartup;
   activeStartup = undefined;
   const app = backendApp;

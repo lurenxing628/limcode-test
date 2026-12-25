@@ -1,6 +1,7 @@
-﻿import { randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { syncDirectoryDurably } from '../capabilities/filesystem/durableDirectorySync';
+import { renameFileWithRetry } from '../capabilities/vscodeStorage/durableWrite';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
@@ -656,7 +657,7 @@ async function commitPendingBinding(
   measurement?: RootAuthorityValidationMeasurement
 ): Promise<RootBinding> {
   try {
-    await fs.rename(expected.paths.rootPendingPath, expected.paths.rootPointerPath);
+    await renameFileWithRetry(expected.paths.rootPendingPath, expected.paths.rootPointerPath);
     await syncDirectory(path.dirname(expected.paths.rootPointerPath));
   } catch (error) {
     // A verified recovery in another Host may publish this exact generation first.
@@ -672,14 +673,20 @@ async function commitPendingBinding(
 async function writeDurableJson(filePath: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  const handle = await fs.open(temporaryPath, 'wx', 0o600);
+  let published = false;
   try {
-    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    await handle.sync();
+    const handle = await fs.open(temporaryPath, 'wx', 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await renameFileWithRetry(temporaryPath, filePath);
+    published = true;
   } finally {
-    await handle.close();
+    if (!published) await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
   }
-  await fs.rename(temporaryPath, filePath);
   await syncDirectory(path.dirname(filePath));
 }
 

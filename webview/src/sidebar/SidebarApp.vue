@@ -31,6 +31,7 @@ import { deleteConfirmDescriptionHtml, operationNoticeKind, withDeletedDescendan
 import {
   SIDEBAR_MESSAGE,
   type ConversationHistoryScope,
+  type ExtensionToSidebarMessage,
   type ProjectFolderCandidateRecord,
   type SidebarHistoryScopeKind,
   type SidebarConversationHistoryEntry
@@ -48,6 +49,14 @@ import {
 } from './collapseIntent';
 
 type SidebarView = 'history' | 'settings' | 'projectPicker';
+interface SidebarWaitingStatus {
+  title: string;
+  description: string;
+}
+type SidebarRuntimeMessage =
+  | ExtensionToSidebarMessage
+  | { type: 'sidebar.waiting'; waiting: SidebarWaitingStatus | null }
+  | { type: 'sidebar.historyLoadError'; message: string };
 interface ScopeOption {
   key: string;
   label: string;
@@ -73,6 +82,8 @@ const MAX_VISUAL_TREE_DEPTH = 8;
 const SCOPE_PAGE_SIZE = 3;
 const view = ref<SidebarView>('history');
 const historyReady = ref(false);
+const startupWaiting = ref<SidebarWaitingStatus | undefined>();
+const historyLoadError = ref<string | undefined>();
 const entries = ref<SidebarConversationHistoryEntry[]>([]);
 const originLinks = ref<ConversationOriginLinkRecord[]>([]);
 const deletingConversationIds = ref<Set<string>>(new Set());
@@ -133,7 +144,10 @@ const visibleHistoryNodes = computed(() => flattenVisibleHistoryNodesWithIntent(
 }));
 const historyScrollbarRefreshKey = computed(() => `${visibleEntries.value.length}:${visibleHistoryNodes.value.length}`);
 const historyCountText = computed(() => {
-  if (!historyReady.value) return "正在加载对话...";
+  if (!historyReady.value) {
+    if (historyLoadError.value) return '对话列表读取失败';
+    return startupWaiting.value?.title || '正在加载对话...';
+  }
   if (scopePagePending.value) return '正在读取所选范围…';
   // 收藏视图只反映当前已加载页内被收藏的条目数;其他视图按后端分页 total 统计
   if (favoritesViewActive.value) {
@@ -239,60 +253,72 @@ let operationNoticeTimer: ReturnType<typeof setTimeout> | undefined;
 
 onMounted(() => {
   disposeMessages = onSidebarMessage((message) => {
-    if (message.type === SIDEBAR_MESSAGE.conversationOperationResult) {
+    const incoming = message as SidebarRuntimeMessage;
+    if (incoming.type === 'sidebar.waiting') {
+      startupWaiting.value = incoming.waiting ?? undefined;
+      return;
+    }
+    if (incoming.type === 'sidebar.historyLoadError') {
+      scopePagePending.value = false;
+      historyLoadError.value = incoming.message;
+      return;
+    }
+    if (incoming.type === SIDEBAR_MESSAGE.conversationOperationResult) {
       if (
-        message.operation === 'abort'
-        && (!message.requestId || abortRequests.value[message.conversationId]?.requestId !== message.requestId)
+        incoming.operation === 'abort'
+        && (!incoming.requestId || abortRequests.value[incoming.conversationId]?.requestId !== incoming.requestId)
       ) return;
-      setConversationOperationPending(message.operation, message.conversationId, false);
-      if (message.operation === 'abort') clearAbortRequest(message.conversationId);
-      if (message.operation === 'delete' && message.ok) {
+      setConversationOperationPending(incoming.operation, incoming.conversationId, false);
+      if (incoming.operation === 'abort') clearAbortRequest(incoming.conversationId);
+      if (incoming.operation === 'delete' && incoming.ok) {
         const next = new Set(removedConversationIds.value);
-        const deletedConversationIds = Array.isArray(message.deletedConversationIds)
-          ? message.deletedConversationIds
-          : [message.conversationId];
+        const deletedConversationIds = Array.isArray(incoming.deletedConversationIds)
+          ? incoming.deletedConversationIds
+          : [incoming.conversationId];
         for (const deletedConversationId of deletedConversationIds) next.add(deletedConversationId);
         removedConversationIds.value = next;
       }
-      const text = message.message
-        ?? (message.operation === 'delete'
+      const text = incoming.message
+        ?? (incoming.operation === 'delete'
           ? '对话已删除。'
-          : message.status === 'already_satisfied'
+          : incoming.status === 'already_satisfied'
             ? '目标任务已经结束，无需再次终止。'
             : '后台任务已终止。');
-      showOperationNotice(text, operationNoticeKind(message.ok, message.severity));
+      showOperationNotice(text, operationNoticeKind(incoming.ok, incoming.severity));
       return;
     }
-    if (message.type !== SIDEBAR_MESSAGE.state) return;
+    if (incoming.type !== SIDEBAR_MESSAGE.state) return;
+    startupWaiting.value = undefined;
     // Panel-activation notifications can carry the Host's cached history while a new scope is
     // loading. Keep the displayed rows, but never lend that old scope's cursor to the new one.
-    openConversations.value = Array.isArray(message.openConversations) ? message.openConversations : [];
+    openConversations.value = Array.isArray(incoming.openConversations) ? incoming.openConversations : [];
     const intent = historyScopeIntent.value;
-    if (intent && (message.activeScopeKind !== intent.scopeKind
-      || (intent.scopeKind === 'project' && message.activeProjectFolderUri !== intent.projectFolderUri))) return;
-    if (scopePagePending.value && message.history?.pageInfo?.pageIndex !== 0) return;
+    if (intent && (incoming.activeScopeKind !== intent.scopeKind
+      || (intent.scopeKind === 'project' && incoming.activeProjectFolderUri !== intent.projectFolderUri))) return;
+    if (scopePagePending.value && incoming.history?.pageInfo?.pageIndex !== 0) return;
+    historyLoadError.value = undefined;
     scopePagePending.value = false;
     historyReady.value = true;
-    const nextScopeKind = favoritesViewActive.value ? activeScopeKind.value : (message.activeScopeKind ?? activeScopeKind.value);
-    const nextPageIdentity = historyPageIdentity(message.history);
+    const nextScopeKind = favoritesViewActive.value ? activeScopeKind.value : (incoming.activeScopeKind ?? activeScopeKind.value);
+    const nextPageIdentity = historyPageIdentity(incoming.history);
     if (nextPageIdentity !== currentHistoryPageIdentity) {
       currentHistoryPageIdentity = nextPageIdentity;
       autoExpandedActiveConversationKey = undefined;
     }
-    entries.value = Array.isArray(message.history?.entries) ? message.history.entries : [];
+    entries.value = Array.isArray(incoming.history?.entries) ? incoming.history.entries : [];
     for (const entry of entries.value) {
       if (!entry.isRunning && abortingConversationIds.value.has(entry.id)) {
         setConversationOperationPending('abort', entry.id, false);
         clearAbortRequest(entry.id);
       }
     }
-    originLinks.value = Array.isArray(message.history?.originLinks) ? message.history.originLinks : [];
-    pageInfo.value = message.history?.pageInfo;
+    originLinks.value = Array.isArray(incoming.history?.originLinks) ? incoming.history.originLinks : [];
+    pageInfo.value = incoming.history?.pageInfo;
     activeScopeKind.value = nextScopeKind;
-    if (message.activeProjectFolderUri !== undefined) activeProjectFolderUri.value = message.activeProjectFolderUri;
+    if (incoming.activeProjectFolderUri !== undefined) activeProjectFolderUri.value = incoming.activeProjectFolderUri;
     else if (nextScopeKind !== 'project') activeProjectFolderUri.value = undefined;
-    currentProjectScope.value = message.currentProjectScope ?? currentProjectScope.value;
-    projectFolders.value = Array.isArray(message.projectFolders) ? message.projectFolders : [];
+    currentProjectScope.value = incoming.currentProjectScope ?? currentProjectScope.value;
+    projectFolders.value = Array.isArray(incoming.projectFolders) ? incoming.projectFolders : [];
     ensureActiveScopeVisible();
     ensureActiveConversationAncestorsExpanded();
     ensureNewActiveAgentAncestorsExpanded();
@@ -319,6 +345,11 @@ function requestHistoryPage(
   projectFolderUri = activeProjectFolderUri.value
 ): void {
   postSidebarMessage({ type: SIDEBAR_MESSAGE.historyPageGet, scopeKind, projectFolderUri, cursor, limit: PAGE_SIZE });
+}
+
+function retryHistoryLoad(): void {
+  historyLoadError.value = undefined;
+  requestHistoryPage(activeScopeKind.value, undefined, activeProjectFolderUri.value);
 }
 
 function switchScope(option: ScopeOption): void {
@@ -817,14 +848,24 @@ function historyNodeStyle(node: VisibleHistoryTreeNode): Record<string, string> 
         </div>
       </div>
 
-      <div v-if="operationNotice" class="operation-notice" :class="`is-${operationNotice.kind}`" role="status">
+      <div v-if="historyReady && historyLoadError" class="operation-notice is-error history-load-error-bar" role="alert">
+        <span class="history-load-error-text">{{ historyLoadError }}</span>
+        <button type="button" class="secondary-button history-load-error-retry" @click="retryHistoryLoad">重新加载</button>
+      </div>
+      <div v-else-if="operationNotice" class="operation-notice" :class="`is-${operationNotice.kind}`" role="status">
         {{ operationNotice.text }}
       </div>
 
       <div class="history-list-shell">
         <div v-if="!historyReady" class="history-initializing" role="status" aria-live="polite">
-          <span class="history-initializing-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span>正在连接本地运行时并读取当前工作区…</span>
+          <template v-if="historyLoadError">
+            <span>{{ historyLoadError }}</span>
+            <button type="button" class="secondary-button" @click="retryHistoryLoad">重新加载</button>
+          </template>
+          <template v-else>
+            <span class="history-initializing-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span>{{ startupWaiting?.description || '正在连接本地运行时并读取当前工作区…' }}</span>
+          </template>
         </div>
         <div v-else ref="historyList" class="history-list" role="tree" aria-label="分级对话历史">
           <div
@@ -1100,3 +1141,24 @@ function historyNodeStyle(node: VisibleHistoryTreeNode): Record<string, string> 
     />
   </main>
 </template>
+
+<style scoped>
+.history-load-error-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.history-load-error-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.history-load-error-retry {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  font-size: 11px;
+}
+</style>

@@ -167,6 +167,8 @@ interface CurrentWorkspaceFolder {
   index: number;
 }
 
+const WORKSPACE_SYNCHRONIZATION_RETRY_COOLDOWN_MS = 1_500;
+
 /** 每次 operation 重新经 getPaths 解析 settings authority；不读取或写入 Runtime SQLite。 */
 export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, AttachmentSettingsAuthority {
   public readonly mutations: VscodeConfigurationMutations;
@@ -174,8 +176,10 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
   private readonly effectiveModelReads = new Map<string, Promise<ChatModelOverrideRecord>>();
   private currentWorkspaceFolderIds = new Set<string>();
   private currentWorkspaceFolderRecords = new Map<string, WorkEnvironmentRecord>();
+  private lastWorkspaceFolders: CurrentWorkspaceFolder[] = [];
   private workspaceOperations: Promise<unknown> = Promise.resolve();
   private workspaceSynchronizationError: unknown;
+  private workspaceSynchronizationRetryAfterMs = 0;
 
   public constructor(
     private readonly getPaths: () => StoragePaths,
@@ -237,7 +241,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
 
   public compile(request: TurnAuthorityCompilationRequest): Promise<CompiledTurnAuthority> {
     return this.enqueueWorkspaceOperation(async () => {
-      if (this.workspaceSynchronizationError) throw this.workspaceSynchronizationError;
+      await this.retryWorkspaceSynchronizationLocked();
       return this.compileWithCurrentWorkspace(request);
     });
   }
@@ -268,7 +272,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
    */
   public previewWorkEnvironment(request: TurnWorkEnvironmentPreviewRequest): Promise<TurnWorkEnvironmentPreview> {
     return this.enqueueWorkspaceOperation(async () => {
-      if (this.workspaceSynchronizationError) throw this.workspaceSynchronizationError;
+      await this.retryWorkspaceSynchronizationLocked();
       // Eligibility only observes directory selection. Do not load model, prompt, tool or
       // compression catalogs here; compile() still reads and freezes the full fresh authority.
       // Every preview uses current paths and source records, including peer-window changes.
@@ -616,11 +620,14 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
       // Presence is Host-local even when a shared catalog write fails. New Turns fail closed until
       // a later complete synchronization succeeds; existing Turns retain their frozen identity.
       this.setCurrentWorkspaceFolders(snapshot);
+      this.workspaceSynchronizationRetryAfterMs = 0;
       try {
         await this.mutations.synchronizeWorkspaceFolders(snapshot);
         this.workspaceSynchronizationError = undefined;
+        this.workspaceSynchronizationRetryAfterMs = 0;
       } catch (error) {
         this.workspaceSynchronizationError = error;
+        this.workspaceSynchronizationRetryAfterMs = Date.now() + WORKSPACE_SYNCHRONIZATION_RETRY_COOLDOWN_MS;
         throw error;
       }
     });
@@ -632,10 +639,35 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     return task;
   }
 
+  private async retryWorkspaceSynchronizationLocked(): Promise<void> {
+    if (!this.workspaceSynchronizationError) return;
+    if (Date.now() < this.workspaceSynchronizationRetryAfterMs) {
+      throw this.workspaceSynchronizationError;
+    }
+    const snapshot = this.lastWorkspaceFolders.map((folder) => ({ ...folder }));
+    try {
+      await this.mutations.synchronizeWorkspaceFolders(snapshot);
+      this.workspaceSynchronizationError = undefined;
+      this.workspaceSynchronizationRetryAfterMs = 0;
+    } catch (error) {
+      this.workspaceSynchronizationError = error;
+      this.workspaceSynchronizationRetryAfterMs = Date.now() + WORKSPACE_SYNCHRONIZATION_RETRY_COOLDOWN_MS;
+      throw error;
+    }
+  }
+
+  private async ensureWorkspaceSynchronized(): Promise<void> {
+    await this.workspaceOperations;
+    if (!this.workspaceSynchronizationError) return;
+    if (Date.now() < this.workspaceSynchronizationRetryAfterMs) {
+      throw this.workspaceSynchronizationError;
+    }
+    await this.enqueueWorkspaceOperation(() => this.retryWorkspaceSynchronizationLocked());
+  }
+
   /** Configuration-only projection. Runtime facts remain exclusively on the bounded reliable Feed. */
   public async configurationClientState(): Promise<ClientState> {
-    await this.workspaceOperations;
-    if (this.workspaceSynchronizationError) throw this.workspaceSynchronizationError;
+    await this.ensureWorkspaceSynchronized();
     // The client-state tables do not contain provider or compression settings. Keep those independently
     // versioned settings stores out of bridge bootstrap so one invalid section cannot strand every tab.
     // Records returned by loadRecordStore are already fresh deep clones; only shared constants need cloning.
@@ -710,8 +742,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
   }
 
   public async workEnvironment(workEnvironmentId: string): Promise<WorkEnvironmentRecord> {
-    await this.workspaceOperations;
-    if (this.workspaceSynchronizationError) throw this.workspaceSynchronizationError;
+    await this.ensureWorkspaceSynchronized();
     const id = requireId(workEnvironmentId, 'workEnvironmentId');
     const environment = (await this.loadWorkEnvironments()).find((candidate) => candidate.id === id);
     if (!environment) throw new Error(`工作环境配置不存在：${id}`);
@@ -719,8 +750,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
   }
 
   public async workEnvironments(): Promise<WorkEnvironmentRecord[]> {
-    await this.workspaceOperations;
-    if (this.workspaceSynchronizationError) throw this.workspaceSynchronizationError;
+    await this.ensureWorkspaceSynchronized();
     return (await this.loadWorkEnvironments()).map((environment) => ({ ...environment }));
   }
 
@@ -895,6 +925,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
   }
 
   private setCurrentWorkspaceFolders(folders: readonly CurrentWorkspaceFolder[]): void {
+    this.lastWorkspaceFolders = folders.map((folder) => ({ ...folder }));
     const observedAt = Date.now();
     const records = folders.map((folder) => createLocalFolderWorkEnvironmentRecord({
       id: workEnvironmentIdFromUri(folder.uri),

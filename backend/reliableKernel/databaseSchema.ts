@@ -33,16 +33,22 @@ export interface DatabaseIntegrityAudit {
 
 export function configureWriterConnection(database: Database.Database): void {
   database.defaultSafeIntegers(true);
-  database.pragma('journal_mode = WAL');
+  database.pragma('busy_timeout = 5000');
+  const currentJournalMode = String(database.pragma('journal_mode', { simple: true }) ?? '').toLowerCase();
+  if (currentJournalMode !== 'wal') {
+    const nextJournalMode = String(database.pragma('journal_mode = WAL', { simple: true }) ?? '').toLowerCase();
+    if (nextJournalMode !== 'wal') {
+      throw new Error(`Failed to enable SQLite WAL journal mode (got ${nextJournalMode || 'unknown'}).`);
+    }
+  }
   database.pragma('synchronous = NORMAL');
   database.pragma('foreign_keys = ON');
-  database.pragma('busy_timeout = 5000');
 }
 
 export function configureReaderConnection(database: Database.Database): void {
   database.defaultSafeIntegers(true);
-  database.pragma('foreign_keys = ON');
   database.pragma('busy_timeout = 5000');
+  database.pragma('foreign_keys = ON');
 }
 
 export function initializeCurrentSchema(database: Database.Database, binding: RootBinding): void {

@@ -81,9 +81,28 @@ async function readOne<T extends RuntimeHistoryPending | RuntimeHistoryResidual>
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
 }
 
+const WINDOWS_RETRYABLE_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WINDOWS_FS_RETRY_DELAYS_MS = [10, 25, 50, 100, 150, 250];
+
+async function retryWindowsFs<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (process.platform !== 'win32'
+        || attempt >= WINDOWS_FS_RETRY_DELAYS_MS.length
+        || !WINDOWS_RETRYABLE_FS_CODES.has(String((error as NodeJS.ErrnoException)?.code))) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, WINDOWS_FS_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 async function readRecordFile<T extends RuntimeHistoryPending | RuntimeHistoryResidual>(paths: Paths, section: 'pending' | 'residual', file: string): Promise<T> {
-  if (!(await fs.lstat(file)).isFile()) throw new Error(`历史登记不是普通文件：${file}`);
-  const record = JSON.parse(await fs.readFile(file, 'utf8')) as T;
+  const info = await retryWindowsFs(() => fs.lstat(file));
+  if (!info.isFile()) throw new Error(`历史登记不是普通文件：${file}`);
+  const record = JSON.parse(await retryWindowsFs(() => fs.readFile(file, 'utf8'))) as T;
   if (!record || typeof record.id !== 'string' || !record.location
     || !['local', 'migration', 'archive', 'copied', 'reset'].includes(record.sourceKind)
     || path.basename(await ledgerFile(paths, section, record.id)) !== path.basename(file)

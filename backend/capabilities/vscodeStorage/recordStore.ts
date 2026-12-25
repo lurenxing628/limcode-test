@@ -1,15 +1,25 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import * as vscode from 'vscode';
 import { RECORDS_DIR, STORAGE_VERSION } from './constants';
 import { SettingsRevisionConflictError } from '../settingsRevisionConflict';
 import { readJson, readJsonStrict, writeJson } from './json';
 import { sortableName } from './naming';
 import { createMissingStorageRevision, createStorageRevision, sameStorageContent } from './storageRevision';
-import { isRetryableWindowsLockPublicationRenameError } from './lockRenameErrors';
+import {
+  comparableFilesystemPath,
+  isRetryableWindowsLockGenerationRenameError,
+  isRetryableWindowsLockPublicationRenameError,
+  sameComparablePath
+} from './lockRenameErrors';
 import { isNodeFsStorageUri, nodeFsStoragePath } from './localStorageUri';
 import { recordStorageFileRemoval } from './storageFilePublications';
+import {
+  inspectRecordedProcess,
+  ownProcessStartIdentityAsync
+} from '../../reliableKernel/runtimeClaimPrimitives';
 
 interface RecordsIndexFile {
   schemaVersion: typeof STORAGE_VERSION;
@@ -107,7 +117,6 @@ export interface UpsertRecordOptions {
 const LOAD_RECORD_BATCH_SIZE = 32;
 const WRITE_RECORD_BATCH_SIZE = 16;
 const RECORD_STORE_CACHE_MAX_STORES = 64;
-const RECORD_STORE_LOCK_STALE_MS = 30_000;
 // A full-store generation save can legitimately exceed a couple of seconds on remote or busy
 // filesystems. Keep the wait bounded for UI feedback, but do not misclassify an ordinary live
 // writer as a failed configuration mutation merely because its atomic save is still in flight.
@@ -116,16 +125,45 @@ const RECORD_STORE_LOCK_INVALID_WAIT_MS = 100;
 const RECORD_STORE_LOCK_OWNER_FILE = 'owner.json';
 const RECORD_STORE_LOCK_FS_ATTEMPTS = 100;
 const RECORD_STORE_LOCK_FS_DELAY_MS = 10;
+const RECORD_STORE_ALIVE_REVERIFY_MS = 10_000;
+const RECORD_STORE_PENDING_RELEASE_INITIAL_RETRY_MS = 1_000;
+const RECORD_STORE_PENDING_RELEASE_MAX_RETRY_MS = 30_000;
+const RECORD_STORE_PENDING_RELEASE_MAX_ATTEMPTS = 12;
+const RECORD_STORE_PENDING_RELEASE_MAX_AGE_MS = 5 * 60_000;
+const RECORD_STORE_LOCK_HANDOFF_REREAD_LIMIT = 4;
+const RECORD_STORE_QUARANTINE_SEQUENTIAL_LIMIT = 16;
+const RECORD_STORE_QUARANTINE_RANDOM_RETRIES = 4;
+const RETRYABLE_RECORD_STORE_PENDING_RELEASE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'EMFILE', 'ENFILE']);
 const recordStoreMutationQueues = new Map<string, Promise<void>>();
-// Only actions that have settled can enter this map. The next queued operation may finish
-// releasing that exact owner; a live PID or an old timestamp alone never grants this right.
-const recordStorePendingReleases = new Map<string, RecordStoreLockMetadata>();
+
+interface PendingRecordStoreRelease {
+  readonly lockPath: string;
+  readonly pathKey: string;
+  readonly expected: RecordStoreLockMetadata;
+  attempts: number;
+  nextRetryAt: number;
+  readonly createdAt: number;
+}
+
+interface InFlightRecordStoreRelease {
+  readonly ownerToken: string;
+  readonly promise: Promise<void>;
+}
+
+// Only actions that have settled can enter this map. The next queued operation or bounded
+// background timer may finish releasing that exact owner through the single-flight in-flight
+// release map; a live PID or an old timestamp alone never grants this right.
+const recordStorePendingReleases = new Map<string, PendingRecordStoreRelease>();
+const recordStoreInFlightReleases = new Map<string, InFlightRecordStoreRelease>();
+let recordStorePendingReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+let recordStorePendingReleaseTimerDueAt = Number.POSITIVE_INFINITY;
 /** Stat-validated (dev/ino/size/mtimeNs/ctimeNs) store cache; zero TTL, always cross-Host fresh. */
 const recordStoreCache = new Map<string, CachedRecordStore>();
 
 interface RecordStoreLockMetadata {
   ownerToken: string;
   pid: number;
+  processStartIdentity?: string;
   createdAt: number;
   indexPath: string;
 }
@@ -226,7 +264,7 @@ export async function withRecordStoreTransaction<T>(lockUri: vscode.Uri, action:
 
 /** True when a mutation queue or cross-process lock directory is currently active for `lockUri`. */
 export async function isRecordStoreLockHeld(lockUri: vscode.Uri): Promise<boolean> {
-  if (recordStoreMutationQueues.has(lockUri.toString(true))) return true;
+  if (recordStoreMutationQueues.has(recordStoreMutationQueueKey(lockUri))) return true;
   if (!isNodeFsStorageUri(lockUri)) return false;
   return recordStoreLockExists(`${nodeFsStoragePath(lockUri)}.lock`);
 }
@@ -1126,8 +1164,12 @@ async function deleteRecordFile(root: vscode.Uri, file: string): Promise<void> {
 }
 
 
+function recordStoreMutationQueueKey(uri: vscode.Uri): string {
+  return isNodeFsStorageUri(uri) ? comparableFilesystemPath(nodeFsStoragePath(uri)) : uri.toString(true);
+}
+
 async function withRecordStoreMutationLock<T>(indexUri: vscode.Uri, action: () => Promise<T>): Promise<T> {
-  const key = indexUri.toString(true);
+  const key = recordStoreMutationQueueKey(indexUri);
   const previous = recordStoreMutationQueues.get(key) ?? Promise.resolve();
   let releaseTurn!: () => void;
   const turn = new Promise<void>((resolve) => { releaseTurn = resolve; });
@@ -1143,23 +1185,38 @@ async function withRecordStoreMutationLock<T>(indexUri: vscode.Uri, action: () =
   }
 }
 
+interface RecordStoreLockProbeCache {
+  key: string | undefined;
+  pid: number;
+  verifiedAt: number;
+  verifiedWithEperm: boolean;
+}
+
 async function withCrossProcessRecordStoreLock<T>(indexUri: vscode.Uri, action: () => Promise<T>): Promise<T> {
   if (!isNodeFsStorageUri(indexUri)) return action();
 
   const indexPath = nodeFsStoragePath(indexUri);
   const lockPath = `${indexPath}.lock`;
-  const pendingRelease = recordStorePendingReleases.get(lockPath);
+  const lockPathKey = comparableFilesystemPath(lockPath);
+  const pendingRelease = recordStorePendingReleases.get(lockPathKey);
   if (pendingRelease) {
-    await releaseRecordStoreLock(lockPath, pendingRelease, true);
-    recordStorePendingReleases.delete(lockPath);
+    await attemptPendingRecordStoreRelease(pendingRelease, true);
   }
   await fs.mkdir(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + RECORD_STORE_LOCK_WAIT_MS;
+  const processStartIdentity = await ownProcessStartIdentityAsync();
   const metadata: RecordStoreLockMetadata = {
     ownerToken: randomUUID(),
     pid: process.pid,
+    ...(processStartIdentity !== undefined ? { processStartIdentity } : {}),
     createdAt: Date.now(),
     indexPath: path.resolve(indexPath)
+  };
+  const probeCache: RecordStoreLockProbeCache = {
+    key: undefined,
+    pid: 0,
+    verifiedAt: 0,
+    verifiedWithEperm: false
   };
 
   let filesystemFailures = 0;
@@ -1173,7 +1230,7 @@ async function withCrossProcessRecordStoreLock<T>(indexUri: vscode.Uri, action: 
       }
       let recovery: ExistingRecordStoreLockRecovery;
       try {
-        recovery = await recoverExistingRecordStoreLock(lockPath, metadata.indexPath);
+        recovery = await recoverExistingRecordStoreLock(lockPath, metadata.indexPath, probeCache);
       } catch (recoveryError) {
         if (++filesystemFailures >= RECORD_STORE_LOCK_FS_ATTEMPTS || !isRetryableRecordStoreLockFsError(recoveryError)) {
           throw recordStoreLockFsError('inspect or recover', lockPath, recoveryError);
@@ -1219,34 +1276,264 @@ async function withCrossProcessRecordStoreLock<T>(indexUri: vscode.Uri, action: 
 
 type ExistingRecordStoreLockRecovery = 'missing' | 'recovered' | 'held';
 
+type RecordStoreLockStat = Awaited<ReturnType<typeof statRecordStoreLock>>;
+
+function statRecordStoreLock(lockPath: string) {
+  return fs.stat(lockPath, { bigint: true });
+}
+
+function sameRecordStoreLockIdentity(
+  left: RecordStoreLockStat,
+  right: RecordStoreLockStat,
+  options: { allowRename?: boolean } = {}
+): boolean {
+  if (left.dev !== right.dev || left.ino !== right.ino || left.isDirectory() !== right.isDirectory()) {
+    return false;
+  }
+  if (left.ino === 0n) {
+    if (!options.allowRename && left.ctimeNs !== right.ctimeNs) return false;
+    if (left.birthtimeNs !== right.birthtimeNs) return false;
+  }
+  return true;
+}
+
 async function recoverExistingRecordStoreLock(
   lockPath: string,
-  expectedIndexPath: string
+  expectedIndexPath: string,
+  probeCache: RecordStoreLockProbeCache
 ): Promise<ExistingRecordStoreLockRecovery> {
   const observedAt = Date.now();
+  let stat: RecordStoreLockStat;
   try {
-    const stat = await fs.stat(lockPath);
-    const raw = await fs.readFile(
-      stat.isDirectory() ? path.join(lockPath, RECORD_STORE_LOCK_OWNER_FILE) : lockPath,
-      'utf8'
-    );
-    const parsed = parseRecordStoreLockMetadata(raw);
-    const metadata = parsed && path.resolve(parsed.indexPath) === expectedIndexPath ? parsed : undefined;
-    const legacy = metadata ? undefined : parseLegacyRecordStoreLockMetadata(raw, expectedIndexPath);
-    const ageMs = Math.max(0, observedAt - (metadata?.createdAt ?? legacy?.createdAt ?? stat.mtimeMs));
-    const staleAfterMs = metadata || legacy ? RECORD_STORE_LOCK_STALE_MS : RECORD_STORE_LOCK_INVALID_WAIT_MS;
-    if (ageMs < staleAfterMs) return 'held';
-    if ((metadata || legacy) && processIsAlive((metadata ?? legacy)!.pid)) return 'held';
-    const generation = metadata ? `owner-${metadata.ownerToken}`
-      : legacy ? `legacy-${legacy.pid}-${legacy.createdAt}`
-      : `invalid-${stat.dev}-${stat.ino}-${Math.floor(stat.birthtimeMs || stat.ctimeMs)}-${stat.size}`;
-    const quarantinePath = recordStoreLockQuarantinePath(lockPath, generation);
-    await fs.rename(lockPath, quarantinePath);
-    return 'recovered';
+    stat = await statRecordStoreLock(lockPath);
   } catch (error) {
     if (isFileNotFound(error)) return 'missing';
-    if (isAlreadyExistsError(error)) return 'recovered';
     throw error;
+  }
+
+  let raw: string | undefined;
+  for (let handoff = 0; ; handoff += 1) {
+    try {
+      raw = await fs.readFile(
+        stat.isDirectory() ? path.join(lockPath, RECORD_STORE_LOCK_OWNER_FILE) : lockPath,
+        'utf8'
+      );
+      break;
+    } catch (error) {
+      if (!isFileNotFound(error)) throw error;
+      // Distinguish a completed release (lockPath vanished), a live generational handoff
+      // (lockPath was atomically replaced with a new dev/ino), and an empty/orphan lock directory
+      // without owner.json (same dev/ino, treated as invalid and isolated after INVALID_WAIT_MS).
+      let recheckedStat: RecordStoreLockStat;
+      try {
+        recheckedStat = await statRecordStoreLock(lockPath);
+      } catch (recheckError) {
+        if (isFileNotFound(recheckError)) return 'missing';
+        throw recheckError;
+      }
+      if (!sameRecordStoreLockIdentity(stat, recheckedStat)) {
+        if (handoff >= RECORD_STORE_LOCK_HANDOFF_REREAD_LIMIT) return 'missing';
+        stat = recheckedStat;
+        continue;
+      }
+      stat = recheckedStat;
+      raw = undefined;
+      break;
+    }
+  }
+
+  const parsed = raw !== undefined ? parseRecordStoreLockMetadata(raw) : undefined;
+  const metadata = parsed && sameComparablePath(parsed.indexPath, expectedIndexPath) ? parsed : undefined;
+  const legacy = metadata || raw === undefined ? undefined : parseLegacyRecordStoreLockMetadata(raw, expectedIndexPath);
+
+  if (metadata || legacy) {
+    // Check process death first using a per-wait-loop liveness cache so alive holders are tracked
+    // with cheap kill(pid, 0) instead of spawning PowerShell/ps every 25ms, while proven dead
+    // holders isolate immediately without waiting 30s.
+    const recordedPid = (metadata ?? legacy)!.pid;
+    const recordedIdentity = metadata?.processStartIdentity;
+    const ownerKey = metadata ? `owner:${metadata.ownerToken}` : `legacy:${legacy!.pid}:${legacy!.createdAt}`;
+    let dead: boolean;
+    if (recordedIdentity === undefined) {
+      dead = isProcessConfirmedDead(recordedPid);
+      if (dead) probeCache.key = undefined;
+    } else {
+      const now = performance.now();
+      let needsInspect = probeCache.key !== ownerKey || probeCache.pid !== recordedPid;
+      dead = false;
+      if (!needsInspect) {
+        const signal = probeRecordStoreProcessSignal(recordedPid);
+        if (signal === 'esrch') {
+          probeCache.key = undefined;
+          dead = true;
+        } else if (signal === 'ok') {
+          if (probeCache.verifiedWithEperm || now - probeCache.verifiedAt >= RECORD_STORE_ALIVE_REVERIFY_MS) {
+            needsInspect = true;
+          }
+        } else if (signal === 'eperm') {
+          if (!probeCache.verifiedWithEperm || now - probeCache.verifiedAt >= RECORD_STORE_ALIVE_REVERIFY_MS) {
+            needsInspect = true;
+          }
+        } else {
+          needsInspect = true;
+        }
+      }
+      if (needsInspect) {
+        const inspection = await inspectRecordedProcess(recordedPid, recordedIdentity);
+        if (inspection.state === 'dead') {
+          probeCache.key = undefined;
+          dead = true;
+        } else if (inspection.state === 'alive') {
+          probeCache.key = ownerKey;
+          probeCache.pid = recordedPid;
+          probeCache.verifiedAt = performance.now();
+          probeCache.verifiedWithEperm = probeRecordStoreProcessSignal(recordedPid) === 'eperm';
+          dead = false;
+        } else {
+          probeCache.key = undefined;
+          dead = false;
+        }
+      }
+    }
+    if (!dead) return 'held';
+  } else {
+    probeCache.key = undefined;
+    const ageMs = Math.max(0, observedAt - Number(stat.mtimeMs));
+    if (ageMs < RECORD_STORE_LOCK_INVALID_WAIT_MS) return 'held';
+  }
+
+  // Tombstone directories are never deleted (unlike normal release staging `.generation-released-*`),
+  // so concurrent stale contenders collide instead of moving a replacement owner's lock.
+  const generation = metadata ? `owner-${metadata.ownerToken}`
+    : legacy ? `legacy-${legacy.pid}-${legacy.createdAt}`
+    : `invalid-${stat.dev}-${stat.ino}-${stat.birthtimeMs > 0n ? stat.birthtimeMs : stat.ctimeMs}-${stat.size}`;
+  let quarantinePath = recordStoreLockQuarantinePath(lockPath, generation);
+  let collisionRetries = 0;
+  let transientAttempts = 0;
+  for (;;) {
+    // Always re-read and confirm the exact dead/legacy/invalid generation immediately before
+    // renaming (especially after async process inspection) so a replacement live owner is never moved.
+    const stillSame = await isSameUnrecoveredRecordStoreLock(lockPath, expectedIndexPath, metadata, legacy, stat);
+    if (!stillSame) {
+      return (await recordStoreLockExists(lockPath)) ? 'held' : 'recovered';
+    }
+    try {
+      await fs.rename(lockPath, quarantinePath);
+      break;
+    } catch (error) {
+      if (isFileNotFound(error)) return 'missing';
+      if (await isRecordStoreTombstoneCollisionError(error, quarantinePath)) {
+        const remainingSame = await isSameUnrecoveredRecordStoreLock(lockPath, expectedIndexPath, metadata, legacy, stat);
+        if (!remainingSame) {
+          return (await recordStoreLockExists(lockPath)) ? 'held' : 'recovered';
+        }
+        collisionRetries += 1;
+        if (collisionRetries <= RECORD_STORE_QUARANTINE_SEQUENTIAL_LIMIT - 1) {
+          quarantinePath = recordStoreLockQuarantinePath(lockPath, `${generation}-${collisionRetries + 1}`);
+        } else if (collisionRetries <= (RECORD_STORE_QUARANTINE_SEQUENTIAL_LIMIT - 1) + RECORD_STORE_QUARANTINE_RANDOM_RETRIES) {
+          quarantinePath = recordStoreLockQuarantinePath(lockPath, `${generation}-${randomUUID().slice(0, 8)}`);
+        } else {
+          throw error;
+        }
+        transientAttempts = 0;
+        continue;
+      }
+      if (
+        ++transientAttempts < RECORD_STORE_LOCK_FS_ATTEMPTS
+        && isRetryableWindowsLockGenerationRenameError(error, lockPath, quarantinePath, process.platform)
+      ) {
+        await delay(RECORD_STORE_LOCK_FS_DELAY_MS);
+        continue;
+      }
+      throw error;
+    }
+  }
+  const movedMatches = await isSameUnrecoveredRecordStoreLock(
+    quarantinePath,
+    expectedIndexPath,
+    metadata,
+    legacy,
+    stat
+  );
+  if (!movedMatches) {
+    throw new Error(
+      `Record store lock isolation moved an unexpected generation to ${quarantinePath}; refusing to continue.`
+    );
+  }
+  return 'recovered';
+}
+
+async function isSameUnrecoveredRecordStoreLock(
+  lockPath: string,
+  expectedIndexPath: string,
+  expectedMetadata: RecordStoreLockMetadata | undefined,
+  expectedLegacy: Pick<RecordStoreLockMetadata, 'pid' | 'createdAt' | 'indexPath'> | undefined,
+  expectedStat: RecordStoreLockStat
+): Promise<boolean> {
+  let currentStat: RecordStoreLockStat;
+  try {
+    currentStat = await statRecordStoreLock(lockPath);
+  } catch {
+    return false;
+  }
+  if (!expectedMetadata && !expectedLegacy) {
+    if (!sameRecordStoreLockIdentity(currentStat, expectedStat, { allowRename: true })) return false;
+    try {
+      const raw = await fs.readFile(
+        currentStat.isDirectory() ? path.join(lockPath, RECORD_STORE_LOCK_OWNER_FILE) : lockPath,
+        'utf8'
+      );
+      const parsed = parseRecordStoreLockMetadata(raw);
+      if (parsed && sameComparablePath(parsed.indexPath, expectedIndexPath)) return false;
+      if (parseLegacyRecordStoreLockMetadata(raw, expectedIndexPath)) return false;
+    } catch (error) {
+      // Fail closed on any non-ENOENT I/O error (e.g. Windows EPERM/EACCES/EBUSY or EMFILE):
+      // never quarantine a lock whose owner record could not be proven missing.
+      if (!isFileNotFound(error)) return false;
+      let recheckedStat: RecordStoreLockStat;
+      try {
+        recheckedStat = await statRecordStoreLock(lockPath);
+      } catch {
+        return false;
+      }
+      if (!sameRecordStoreLockIdentity(recheckedStat, expectedStat, { allowRename: true })) return false;
+    }
+    return true;
+  }
+  let raw: string;
+  try {
+    raw = await fs.readFile(
+      currentStat.isDirectory() ? path.join(lockPath, RECORD_STORE_LOCK_OWNER_FILE) : lockPath,
+      'utf8'
+    );
+  } catch {
+    return false;
+  }
+  if (expectedMetadata) {
+    const current = parseRecordStoreLockMetadata(raw);
+    return current !== undefined
+      && current.ownerToken === expectedMetadata.ownerToken
+      && current.pid === expectedMetadata.pid
+      && current.processStartIdentity === expectedMetadata.processStartIdentity
+      && current.createdAt === expectedMetadata.createdAt
+      && sameComparablePath(current.indexPath, expectedIndexPath);
+  }
+  const currentLegacy = parseLegacyRecordStoreLockMetadata(raw, expectedIndexPath);
+  return currentLegacy !== undefined
+    && currentLegacy.pid === expectedLegacy?.pid
+    && currentLegacy.createdAt === expectedLegacy?.createdAt;
+}
+
+async function isRecordStoreTombstoneCollisionError(error: unknown, quarantinePath: string): Promise<boolean> {
+  if (isAlreadyExistsError(error)) return true;
+  if (process.platform !== 'win32') return false;
+  const code = (error as NodeJS.ErrnoException)?.code;
+  if (code !== 'EPERM' && code !== 'EACCES') return false;
+  try {
+    await fs.lstat(quarantinePath);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -1271,18 +1558,164 @@ async function createRecordStoreLockDirectory(
   }
 }
 
+function isRetryablePendingRecordStoreReleaseError(error: unknown): boolean {
+  const cause = (error as { cause?: unknown })?.cause ?? error;
+  if ((cause as { recordStoreLockOwnerMismatch?: unknown })?.recordStoreLockOwnerMismatch === true) return false;
+  if (isFileNotFound(cause)) return false;
+  const code = (cause as NodeJS.ErrnoException)?.code;
+  return typeof code === 'string' && RETRYABLE_RECORD_STORE_PENDING_RELEASE_CODES.has(code);
+}
+
 async function releaseCompletedRecordStoreLock(lockPath: string, expected: RecordStoreLockMetadata): Promise<void> {
-  recordStorePendingReleases.set(lockPath, expected);
-  await releaseRecordStoreLock(lockPath, expected);
-  recordStorePendingReleases.delete(lockPath);
+  const pathKey = comparableFilesystemPath(lockPath);
+  while (recordStoreInFlightReleases.has(pathKey)) {
+    const existing = recordStoreInFlightReleases.get(pathKey)!;
+    if (existing.ownerToken === expected.ownerToken) {
+      return existing.promise;
+    }
+    await existing.promise.catch(() => undefined);
+  }
+  const promise = releaseRecordStoreLock(lockPath, expected, { retryCompletedRelease: false });
+  const entry: InFlightRecordStoreRelease = { ownerToken: expected.ownerToken, promise };
+  recordStoreInFlightReleases.set(pathKey, entry);
+  try {
+    await promise;
+    const pending = recordStorePendingReleases.get(pathKey);
+    if (pending?.expected.ownerToken === expected.ownerToken) {
+      recordStorePendingReleases.delete(pathKey);
+    }
+  } catch (error) {
+    if (isRetryablePendingRecordStoreReleaseError(error)) {
+      const now = Date.now();
+      recordStorePendingReleases.set(pathKey, {
+        lockPath,
+        pathKey,
+        expected,
+        attempts: 0,
+        nextRetryAt: now + RECORD_STORE_PENDING_RELEASE_INITIAL_RETRY_MS,
+        createdAt: now
+      });
+      scheduleRecordStorePendingReleaseRetry();
+    }
+    throw error;
+  } finally {
+    if (recordStoreInFlightReleases.get(pathKey) === entry) {
+      recordStoreInFlightReleases.delete(pathKey);
+    }
+  }
+}
+
+function scheduleRecordStorePendingReleaseRetry(): void {
+  if (recordStorePendingReleases.size === 0) {
+    if (recordStorePendingReleaseTimer !== undefined) {
+      clearTimeout(recordStorePendingReleaseTimer);
+      recordStorePendingReleaseTimer = undefined;
+      recordStorePendingReleaseTimerDueAt = Number.POSITIVE_INFINITY;
+    }
+    return;
+  }
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const pending of recordStorePendingReleases.values()) {
+    if (pending.nextRetryAt < earliest) earliest = pending.nextRetryAt;
+  }
+  if (recordStorePendingReleaseTimer !== undefined && recordStorePendingReleaseTimerDueAt <= earliest) return;
+  if (recordStorePendingReleaseTimer !== undefined) clearTimeout(recordStorePendingReleaseTimer);
+  const waitMs = Math.max(50, earliest - Date.now());
+  recordStorePendingReleaseTimerDueAt = earliest;
+  recordStorePendingReleaseTimer = setTimeout(() => {
+    recordStorePendingReleaseTimer = undefined;
+    recordStorePendingReleaseTimerDueAt = Number.POSITIVE_INFINITY;
+    void drainRecordStorePendingReleases();
+  }, waitMs);
+  recordStorePendingReleaseTimer.unref?.();
+}
+
+async function attemptPendingRecordStoreRelease(
+  pending: PendingRecordStoreRelease,
+  throwOnError: boolean
+): Promise<void> {
+  while (recordStoreInFlightReleases.has(pending.pathKey)) {
+    const existing = recordStoreInFlightReleases.get(pending.pathKey)!;
+    if (existing.ownerToken === pending.expected.ownerToken) {
+      if (throwOnError) {
+        await existing.promise;
+      } else {
+        await existing.promise.catch(() => undefined);
+      }
+      return;
+    }
+    await existing.promise.catch(() => undefined);
+    if (recordStorePendingReleases.get(pending.pathKey) !== pending) return;
+  }
+  if (recordStorePendingReleases.get(pending.pathKey) !== pending) return;
+  const promise = (async () => {
+    try {
+      await releaseRecordStoreLock(pending.lockPath, pending.expected, {
+        retryCompletedRelease: true,
+        maxAttempts: 1
+      });
+      if (recordStorePendingReleases.get(pending.pathKey) === pending) {
+        recordStorePendingReleases.delete(pending.pathKey);
+      }
+    } catch (error) {
+      if (recordStorePendingReleases.get(pending.pathKey) === pending) {
+        const now = Date.now();
+        const retryable = isRetryablePendingRecordStoreReleaseError(error);
+        if (!retryable) {
+          recordStorePendingReleases.delete(pending.pathKey);
+        } else if (now >= pending.nextRetryAt) {
+          pending.attempts += 1;
+          const exhausted = pending.attempts >= RECORD_STORE_PENDING_RELEASE_MAX_ATTEMPTS
+            || (now - pending.createdAt) >= RECORD_STORE_PENDING_RELEASE_MAX_AGE_MS;
+          if (exhausted) {
+            recordStorePendingReleases.delete(pending.pathKey);
+            console.warn(
+              `[LimCode] Stopped retrying record store lock release for ${pending.lockPath} after ${pending.attempts} attempt(s).`,
+              error
+            );
+          } else {
+            const backoffMs = Math.min(
+              RECORD_STORE_PENDING_RELEASE_MAX_RETRY_MS,
+              RECORD_STORE_PENDING_RELEASE_INITIAL_RETRY_MS * (2 ** Math.min(pending.attempts, 5))
+            );
+            pending.nextRetryAt = now + backoffMs;
+          }
+        }
+      }
+      throw error;
+    }
+  })();
+  const entry: InFlightRecordStoreRelease = { ownerToken: pending.expected.ownerToken, promise };
+  recordStoreInFlightReleases.set(pending.pathKey, entry);
+  try {
+    await promise;
+  } catch (error) {
+    if (throwOnError) throw error;
+  } finally {
+    if (recordStoreInFlightReleases.get(pending.pathKey) === entry) {
+      recordStoreInFlightReleases.delete(pending.pathKey);
+    }
+    scheduleRecordStorePendingReleaseRetry();
+  }
+}
+
+async function drainRecordStorePendingReleases(): Promise<void> {
+  const now = Date.now();
+  for (const pending of [...recordStorePendingReleases.values()]) {
+    if (now < pending.nextRetryAt) continue;
+    await attemptPendingRecordStoreRelease(pending, false);
+  }
+  scheduleRecordStorePendingReleaseRetry();
 }
 
 async function releaseRecordStoreLock(
   lockPath: string,
   expected: RecordStoreLockMetadata,
-  retryCompletedRelease = false
+  options: { retryCompletedRelease?: boolean; maxAttempts?: number } = {}
 ): Promise<void> {
-  const quarantinePath = recordStoreLockQuarantinePath(lockPath, `owner-${expected.ownerToken}`);
+  const retryCompletedRelease = options.retryCompletedRelease === true;
+  const maxAttempts = options.maxAttempts ?? RECORD_STORE_LOCK_FS_ATTEMPTS;
+  const releasedPath = recordStoreLockQuarantinePath(lockPath, `released-${expected.ownerToken}`);
   for (let attempt = 1; ; attempt += 1) {
     try {
       const raw = await fs.readFile(path.join(lockPath, RECORD_STORE_LOCK_OWNER_FILE), 'utf8');
@@ -1291,31 +1724,38 @@ async function releaseRecordStoreLock(
         !actual
         || actual.ownerToken !== expected.ownerToken
         || actual.pid !== expected.pid
+        || actual.processStartIdentity !== expected.processStartIdentity
         || actual.createdAt !== expected.createdAt
-        || path.resolve(actual.indexPath) !== expected.indexPath
+        || !sameComparablePath(actual.indexPath, expected.indexPath)
       ) {
         if (retryCompletedRelease) return;
-        throw new Error(`Record store lock owner changed; refusing to delete another writer's generation: ${lockPath}`);
+        throw Object.assign(
+          new Error(`Record store lock owner changed; refusing to delete another writer's generation: ${lockPath}`),
+          { recordStoreLockOwnerMismatch: true }
+        );
       }
       // Re-read the owner on every retry; a failed rename does not authorize moving a replacement.
-      await fs.rename(lockPath, quarantinePath);
+      await fs.rename(lockPath, releasedPath);
       break;
     } catch (error) {
       if (retryCompletedRelease && isFileNotFound(error)) return;
-      if (attempt >= RECORD_STORE_LOCK_FS_ATTEMPTS || !isRetryableRecordStoreLockFsError(error)) {
+      if (attempt >= maxAttempts || !isRetryableRecordStoreLockFsError(error)) {
         throw recordStoreLockFsError('release', lockPath, error);
       }
       await delay(RECORD_STORE_LOCK_FS_DELAY_MS);
     }
   }
-  if (Math.max(0, Date.now() - expected.createdAt) < RECORD_STORE_LOCK_STALE_MS) {
-    try {
-      await fs.rm(quarantinePath, { recursive: true, force: false });
-    } catch (error) {
-      // The owner-fenced rename already released the canonical lock. Residue cannot turn a
-      // completed configuration write into a failure and provoke an unnecessary business retry.
-      console.warn(`[LimCode] Released record store lock; failed to clean generation: ${quarantinePath}`, error);
-    }
+  try {
+    await fs.rm(releasedPath, {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+      retryDelay: RECORD_STORE_LOCK_FS_DELAY_MS
+    });
+  } catch (error) {
+    // The owner-fenced rename already released the canonical lock. Residue cannot turn a
+    // completed configuration write into a failure and provoke an unnecessary business retry.
+    console.warn(`[LimCode] Released record store lock; failed to clean generation: ${releasedPath}`, error);
   }
 }
 
@@ -1330,6 +1770,8 @@ function parseRecordStoreLockMetadata(raw: string): RecordStoreLockMetadata | un
     if (
       typeof value.ownerToken !== 'string' || !value.ownerToken.trim()
       || typeof value.pid !== 'number' || !Number.isSafeInteger(value.pid) || value.pid <= 0
+      || (value.processStartIdentity !== undefined
+        && (typeof value.processStartIdentity !== 'string' || value.processStartIdentity.length === 0))
       || typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt) || value.createdAt <= 0
       || typeof value.indexPath !== 'string' || !value.indexPath.trim()
     ) return undefined;
@@ -1350,7 +1792,7 @@ function parseLegacyRecordStoreLockMetadata(
       typeof value.pid !== 'number' || !Number.isSafeInteger(value.pid) || value.pid <= 0
       || typeof value.createdAt !== 'number' || !Number.isFinite(value.createdAt) || value.createdAt <= 0
       || typeof value.indexPath !== 'string'
-      || path.resolve(value.indexPath) !== expectedIndexPath
+      || !sameComparablePath(value.indexPath, expectedIndexPath)
     ) return undefined;
     return { pid: value.pid, createdAt: value.createdAt, indexPath: value.indexPath };
   } catch {
@@ -1358,13 +1800,20 @@ function parseLegacyRecordStoreLockMetadata(
   }
 }
 
-function processIsAlive(pid: number): boolean {
+function probeRecordStoreProcessSignal(pid: number): 'ok' | 'eperm' | 'esrch' | 'other' {
   try {
     process.kill(pid, 0);
-    return true;
+    return 'ok';
   } catch (error) {
-    return (error as { code?: unknown }).code === 'EPERM';
+    const code = (error as { code?: unknown }).code;
+    if (code === 'ESRCH') return 'esrch';
+    if (code === 'EPERM') return 'eperm';
+    return 'other';
   }
+}
+
+function isProcessConfirmedDead(pid: number): boolean {
+  return probeRecordStoreProcessSignal(pid) === 'esrch';
 }
 
 function isAlreadyExistsError(error: unknown): boolean {
@@ -1374,7 +1823,10 @@ function isAlreadyExistsError(error: unknown): boolean {
 
 function isRecordStoreLockPublicationError(error: unknown, lockPath: string): boolean {
   const candidate = error as { syscall?: unknown; dest?: unknown };
-  return (isAlreadyExistsError(error) && candidate.syscall === 'rename' && candidate.dest === lockPath)
+  return (isAlreadyExistsError(error)
+    && candidate.syscall === 'rename'
+    && typeof candidate.dest === 'string'
+    && sameComparablePath(candidate.dest, lockPath))
     || isRetryableWindowsLockPublicationRenameError(error, lockPath, process.platform);
 }
 

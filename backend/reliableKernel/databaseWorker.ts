@@ -328,9 +328,42 @@ let measuringRequest: RequestMeasurement | undefined;
 
 const port = requireParentPort();
 const data = workerData as DatabaseWorkerData;
-const casByteAccess = new RuntimeSynchronousCasByteAccess(data.binding);
+let casByteAccess: RuntimeSynchronousCasByteAccess | undefined;
 let historyMessageCounts: ConversationHistoryMessageCounts;
 let clientProjectionCaches: ClientProjectionReadCaches;
+
+const SQLITE_BUSY_OR_LOCKED_RE = /^(SQLITE_BUSY|SQLITE_LOCKED)(?:_|$)/;
+const OPEN_BUSY_RETRY_DELAYS_MS = [50, 150, 350, 750];
+const openBusyWait = new Int32Array(new SharedArrayBuffer(4));
+
+function requireCasByteAccess(): RuntimeSynchronousCasByteAccess {
+  if (!casByteAccess) throw new Error('Runtime synchronous CAS byte access is not initialized.');
+  return casByteAccess;
+}
+
+function isSqliteBusyOrLocked(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && SQLITE_BUSY_OR_LOCKED_RE.test(code);
+}
+
+function withOpenSqliteBusyRetry<T>(operation: () => T): T {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return operation();
+    } catch (error) {
+      if (!isSqliteBusyOrLocked(error) || attempt >= OPEN_BUSY_RETRY_DELAYS_MS.length) throw error;
+      Atomics.wait(openBusyWait, 0, 0, OPEN_BUSY_RETRY_DELAYS_MS[attempt]!);
+    }
+  }
+}
+
+function safeClose(close: () => void): void {
+  try {
+    close();
+  } catch {
+    // Preserve the original failure while closing remaining open handles.
+  }
+}
 const CLEAN_TERMINAL_PROCESS_LINK_DOMAINS = new Set<string>([
   'Conversation',
   'Process',
@@ -372,22 +405,27 @@ function clearTransactionChangeCapture(database: Database.Database): void {
 const clientProjectionContent: ClientProjectionContentAccess = {
   readVerifiedBytes: (metadata) => {
     requireRuntimeId(metadata.id);
+    const access = requireCasByteAccess();
     if (sharedContextCasCache) {
-      return Buffer.from(sharedContextCasCache.read(metadata, casByteAccess));
+      return Buffer.from(sharedContextCasCache.read(metadata, access));
     }
-    return casByteAccess.readBytes(requireCasObjectIdentity(metadata));
+    return access.readBytes(requireCasObjectIdentity(metadata));
   }
 };
 
 void start().catch((error) => {
-  post({ type: 'fatal', error: serializeError(error) });
-  process.exitCode = 1;
+  try {
+    post({ type: 'fatal', error: serializeError(error) });
+  } finally {
+    process.exitCode = 1;
+    port.close();
+  }
 });
 
 async function start(): Promise<void> {
   if (data.mode === 'initialize') {
     await mkdir(data.binding.paths.casRootPath, { recursive: false });
-    const database = new Database(toSqliteFilePath(data.binding.paths.databasePath), { fileMustExist: false });
+    const database = new Database(toSqliteFilePath(data.binding.paths.databasePath), { fileMustExist: false, timeout: 5000 });
     try {
       configureWriterConnection(database);
       initializeCurrentSchema(database, data.binding);
@@ -399,16 +437,38 @@ async function start(): Promise<void> {
     return;
   }
 
-  const writer = new Database(toSqliteFilePath(data.binding.paths.databasePath), { fileMustExist: true });
-  configureWriterConnection(writer);
-  assertCurrentSchema(writer, data.binding);
-  if (data.maintenance !== true) {
-    reconcileCorruptedRuntimeDeliveriesOnOpen(writer);
+  let openedCasByteAccess: RuntimeSynchronousCasByteAccess | undefined;
+  let openedWriter: Database.Database | undefined;
+  let openedReader: Database.Database | undefined;
+  try {
+    openedCasByteAccess = new RuntimeSynchronousCasByteAccess(data.binding);
+    casByteAccess = openedCasByteAccess;
+    openedWriter = withOpenSqliteBusyRetry(() => new Database(toSqliteFilePath(data.binding.paths.databasePath), {
+      fileMustExist: true,
+      timeout: 5000
+    }));
+    withOpenSqliteBusyRetry(() => configureWriterConnection(openedWriter!));
+    withOpenSqliteBusyRetry(() => assertCurrentSchema(openedWriter!, data.binding));
+    if (data.maintenance !== true) {
+      withOpenSqliteBusyRetry(() => reconcileCorruptedRuntimeDeliveriesOnOpen(openedWriter!));
+    }
+    withOpenSqliteBusyRetry(() => configureTransactionChangeCapture(openedWriter!));
+    openedReader = withOpenSqliteBusyRetry(() => new Database(toSqliteFilePath(data.binding.paths.databasePath), {
+      readonly: true,
+      fileMustExist: true,
+      timeout: 5000
+    }));
+    withOpenSqliteBusyRetry(() => configureReaderConnection(openedReader!));
+    if (data.maintenance === true) configureMaintenanceConnections(openedWriter, openedReader);
+  } catch (error) {
+    safeClose(() => openedReader?.close());
+    safeClose(() => openedWriter?.close());
+    safeClose(() => openedCasByteAccess?.close());
+    casByteAccess = undefined;
+    throw error;
   }
-  configureTransactionChangeCapture(writer);
-  const reader = new Database(toSqliteFilePath(data.binding.paths.databasePath), { readonly: true, fileMustExist: true });
-  configureReaderConnection(reader);
-  if (data.maintenance === true) configureMaintenanceConnections(writer, reader);
+  const writer = openedWriter;
+  const reader = openedReader;
   // Prepared statements live exactly as long as these two connections of this worker.
   const writerStatements = attachRuntimeStatementCache(writer);
   const readerStatements = attachRuntimeStatementCache(reader);
@@ -962,7 +1022,8 @@ async function start(): Promise<void> {
       taskCards.clear();
       detachRuntimeStatementCache(reader);
       detachRuntimeStatementCache(writer);
-      casByteAccess.close();
+      casByteAccess?.close();
+      casByteAccess = undefined;
       reader.close();
       writer.close();
       respond({ type: 'response', id: request.id, ok: true, result: null });
@@ -978,14 +1039,14 @@ async function start(): Promise<void> {
 
 function configureTransactionChangeCapture(database: Database.Database): void {
   database.exec(`
-    CREATE TEMP TABLE runtime_transaction_change (
+    CREATE TEMP TABLE IF NOT EXISTS runtime_transaction_change (
       sequence INTEGER PRIMARY KEY,
       domain TEXT NOT NULL,
       id TEXT NOT NULL,
       kind TEXT NOT NULL CHECK (kind IN ('upsert', 'remove')),
       scope_json TEXT
     );
-    CREATE TEMP TABLE runtime_transaction_internal_domain_change (
+    CREATE TEMP TABLE IF NOT EXISTS runtime_transaction_internal_domain_change (
       domain TEXT PRIMARY KEY NOT NULL
     ) WITHOUT ROWID
   `);
@@ -995,7 +1056,7 @@ function configureTransactionChangeCapture(database: Database.Database): void {
       // One key per hidden domain, independent of how many private rows the transaction writes.
       // This complete invalidation lane is deliberately separate from projected Client Feed rows.
       for (const operation of ['insert', 'update', 'delete'] as const) {
-        database.exec(`CREATE TEMP TRIGGER ${quote(`capture_internal_${schema.table}_${operation}`)}
+        database.exec(`CREATE TEMP TRIGGER IF NOT EXISTS ${quote(`capture_internal_${schema.table}_${operation}`)}
           AFTER ${operation.toUpperCase()} ON ${quote(schema.table)} BEGIN
             INSERT OR IGNORE INTO runtime_transaction_internal_domain_change (domain) VALUES (${domain});
           END`);
@@ -1008,7 +1069,7 @@ function configureTransactionChangeCapture(database: Database.Database): void {
       const scope = operation === 'delete' && CLIENT_STRUCTURAL_REMOVAL_DOMAINS.has(schema.key)
         || operation === 'update' && schema.key === 'Message' ? clientRemovalScopeSql(schema, row) : 'NULL';
       database.exec(`
-        CREATE TEMP TRIGGER ${quote(`capture_${schema.table}_${operation}`)}
+        CREATE TEMP TRIGGER IF NOT EXISTS ${quote(`capture_${schema.table}_${operation}`)}
         ${operation === 'delete' ? 'BEFORE' : 'AFTER'} ${operation.toUpperCase()} ON ${quote(schema.table)}
         BEGIN
           INSERT INTO runtime_transaction_change (domain, id, kind, scope_json)
@@ -1393,6 +1454,57 @@ function synchronousLevel(database: Database.Database): bigint {
   return BigInt(database.pragma('synchronous', { simple: true }) as number | bigint);
 }
 
+function casObjectVerificationKey(identity: CasObjectIdentity): string {
+  return `${identity.sha256}:${identity.byte_length.toString()}:${identity.storage_key}`;
+}
+
+function collectCandidateCasObjects(steps: readonly RepositoryTransactionStep[], out: CasObjectIdentity[]): void {
+  const repository = DOMAIN_REPOSITORIES.domain('ContentObject');
+  for (const step of steps) {
+    if (step.kind === 'savepoint') {
+      collectCandidateCasObjects(step.steps, out);
+      continue;
+    }
+    if (step.kind === 'insert' && step.domain === 'ContentObject') {
+      try {
+        const encoded = repository.codec.encodeInsert(step.row);
+        out.push(requireCasObjectIdentity(encoded));
+      } catch {
+        // Leave malformed rows to fail inside executeMutation with their exact codec/invariant error.
+      }
+    }
+  }
+}
+
+/**
+ * Verifies immutable CAS objects before acquiring SQLite's BEGIN IMMEDIATE write lock so packed-CAS
+ * contention cannot stall other windows on the main database lock. Any object that fails pre-check
+ * stays unverified so transaction assertions, savepoint rollbacks and exact error precedence remain
+ * intact inside executeSteps.
+ */
+function preVerifyTransactionCasObjects(steps: readonly RepositoryTransactionStep[]): Set<string> {
+  const candidates: CasObjectIdentity[] = [];
+  collectCandidateCasObjects(steps, candidates);
+  const verified = new Set<string>();
+  if (candidates.length === 0) return verified;
+  const unique: CasObjectIdentity[] = [];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const key = casObjectVerificationKey(candidate);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(candidate);
+  }
+  try {
+    requireCasByteAccess().assertPublishedBatch(unique);
+    for (const candidate of unique) verified.add(casObjectVerificationKey(candidate));
+  } catch (error) {
+    if (isSqliteBusyOrLocked(error)) throw error;
+    // Unverified objects are re-checked after executeSteps if their inserts survive assertions/savepoints.
+  }
+  return verified;
+}
+
 function executeTransaction(
   database: Database.Database,
   steps: RepositoryTransactionStep[],
@@ -1403,13 +1515,17 @@ function executeTransaction(
   const allocatedSequences: RuntimeAllocatedSequence[] = [];
   let changes: RuntimeChange[] = [];
   let internalChangedDomains: string[] = [];
+  const preVerifiedCas = preVerifyTransactionCasObjects(steps);
   beginMeasuredWrite(database);
 
   try {
     clearTransactionChangeCapture(database);
     const pendingCasObjects: CasObjectIdentity[] = [];
     executeSteps(database, steps, allocatedSequences, attachmentScopeCache, pendingCasObjects);
-    if (pendingCasObjects.length > 0) casByteAccess.assertPublishedBatch(pendingCasObjects);
+    const unverifiedCasObjects = preVerifiedCas.size > 0
+      ? pendingCasObjects.filter((identity) => !preVerifiedCas.has(casObjectVerificationKey(identity)))
+      : pendingCasObjects;
+    if (unverifiedCasObjects.length > 0) requireCasByteAccess().assertPublishedBatch(unverifiedCasObjects);
     changes = readTransactionChanges(database);
     assertChangedModelRequestAggregates(database, changes);
     internalChangedDomains = readInternalChangedDomains(database);
@@ -1552,7 +1668,7 @@ function appendMaintenanceSteps(
   const pendingCasObjects: CasObjectIdentity[] = [];
   HISTORICAL_COPIES.set(allocated, open.historicalCopies);
   executeSteps(database, steps, allocated, attachmentScopeCache, pendingCasObjects);
-  if (pendingCasObjects.length > 0) casByteAccess.assertPublishedBatch(pendingCasObjects);
+  if (pendingCasObjects.length > 0) requireCasByteAccess().assertPublishedBatch(pendingCasObjects);
   collectMaintenanceRuntimeAggregates(database, steps, open.touched);
   clearTransactionChangeCapture(database);
   open.allocatedSequences += allocated.length;
@@ -1613,6 +1729,14 @@ function executeModelStreamEvent(
     throw new TypeError(`Unsupported ModelStream checkpoint kind: ${String(input.checkpointKind)}`);
   }
   if (typeof input.now !== 'string' || input.now.length === 0) throw new TypeError('ModelStreamEvent.now must be non-empty.');
+  const preVerifySteps: RepositoryTransactionStep[] = [];
+  if (input.contentInsert) preVerifySteps.push(input.contentInsert);
+  for (const related of input.relatedContentObjects ?? []) {
+    if (related.insert) preVerifySteps.push(related.insert);
+  }
+  const preVerifiedCas = preVerifySteps.length > 0
+    ? preVerifyTransactionCasObjects(preVerifySteps)
+    : new Set<string>();
   beginMeasuredWrite(database);
   try {
     clearTransactionChangeCapture(database);
@@ -1711,7 +1835,10 @@ function executeModelStreamEvent(
     }], 'model_stream_content');
     const pendingCasObjects: CasObjectIdentity[] = [];
     executeSteps(database, contentSteps, [], attachmentScopeCache, pendingCasObjects);
-    if (pendingCasObjects.length > 0) casByteAccess.assertPublishedBatch(pendingCasObjects);
+    const unverifiedCasObjects = preVerifiedCas.size > 0
+      ? pendingCasObjects.filter((identity) => !preVerifiedCas.has(casObjectVerificationKey(identity)))
+      : pendingCasObjects;
+    if (unverifiedCasObjects.length > 0) requireCasByteAccess().assertPublishedBatch(unverifiedCasObjects);
     const checkpoint = insertStreamFact(database, 'ModelStreamCheckpoint', {
       id: checkpointId,
       model_request_id: modelRequestId,
@@ -2692,7 +2819,7 @@ function executeMutation(
       });
     }
     const casIdentity = schema.key === 'ContentObject' ? requireCasObjectIdentity(encoded) : undefined;
-    if (casIdentity && !pendingCasObjects) casByteAccess.assertPublished(casIdentity);
+    if (casIdentity && !pendingCasObjects) requireCasByteAccess().assertPublished(casIdentity);
     if (schema.key === 'ConversationContextHandleState') assertConversationContextHandleState(database, encoded);
     if (schema.key === 'ContextRootHandleCatalog') assertContextRootHandleCatalog(database, encoded);
     const names = Object.keys(encoded);
@@ -3400,7 +3527,7 @@ function executeContextMaterialization(
         }
       }
       if (metadataToCollect.length > 0) {
-        collectContextContent(metadataToCollect, content, casByteAccess);
+        collectContextContent(metadataToCollect, content, requireCasByteAccess());
       }
     }
     const records = decodeContextRecords(database, rows, conversationId, content);
@@ -3690,7 +3817,7 @@ function decodeContextRecords(
         }
       }
       if (missingNativeMetadata.length > 0) {
-        collectContextContent(missingNativeMetadata, content, casByteAccess);
+        collectContextContent(missingNativeMetadata, content, requireCasByteAccess());
       }
     }
     let frozenContent: Map<string, DomainRow> | undefined;
@@ -3723,7 +3850,7 @@ function decodeContextRecords(
             const authorityMetadata = frozenContent.get(source.source_authority_content_id!);
             const recipeMetadata = frozenContent.get(source.source_recipe_object_id!);
             if (!authorityMetadata || !recipeMetadata) throw new Error('Native producer has missing frozen content.');
-            const [authorityBytes, recipeBytes] = content.cache.readMany([authorityMetadata, recipeMetadata], casByteAccess);
+            const [authorityBytes, recipeBytes] = content.cache.readMany([authorityMetadata, recipeMetadata], requireCasByteAccess());
             const authority = JSON.parse(authorityBytes.toString('utf8')) as Record<string, unknown>;
             const recipe = JSON.parse(recipeBytes.toString('utf8')) as Record<string, unknown>;
             origin = typeof authority.turnId === 'string' && typeof recipe.round === 'string'

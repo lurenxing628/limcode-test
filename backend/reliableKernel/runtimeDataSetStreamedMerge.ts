@@ -160,6 +160,7 @@ interface SourceCheck {
   target: HistoricalMergeTargetContext;
   state: HistoricalMergeSourceProgress;
   mode: HistoricalMergeSourceMode;
+  signal?: AbortSignal;
 }
 
 /** The unselected data sets of one configuration root (workspace scopes and the fixed root). */
@@ -171,12 +172,13 @@ export function localHistoricalMergeSources(paths: { globalStoragePath: string }
     candidate: (root) => resolveVscodeRuntimeDataSet(storagePaths, root.id),
     async assertUnchanged(root, check) {
       const candidate = await resolveVscodeRuntimeDataSet(storagePaths, root.id);
-      await engine.assertSourceUnchanged(check.paths, check.target, candidate, locatedBinding(root), check.state, check.mode);
+      await engine.assertSourceUnchanged(check.paths, check.target, candidate, locatedBinding(root), check.state, check.mode,
+        check.signal ? { signal: check.signal } : undefined);
     },
-    async snapshot(root) {
+    async snapshot(root, options) {
       const candidate = await resolveVscodeRuntimeDataSet(storagePaths, root.id);
       const files = await runtimeDataSetFileState(root.located.databasePath);
-      return engine.withLocalPackedSnapshot(candidate, locatedBinding(root), await createLocatedRuntimeDatabaseSnapshot(root), files);
+      return engine.withLocalPackedSnapshot(candidate, locatedBinding(root), await createLocatedRuntimeDatabaseSnapshot(root), files, options?.signal);
     }
   };
 }
@@ -213,7 +215,8 @@ export function historicalMergeSources(
     async assertUnchanged(root, check) {
       if (root.origin.kind !== 'foreign') return local.assertUnchanged(root, check);
       const { candidate } = verified(root);
-      await engine.assertSourceUnchanged(check.paths, check.target, candidate, engine.foreignBinding(candidate), check.state, check.mode);
+      await engine.assertSourceUnchanged(check.paths, check.target, candidate, engine.foreignBinding(candidate), check.state, check.mode,
+        check.signal ? { signal: check.signal } : undefined);
     },
     snapshot: (root, options) => {
       if (root.origin.kind !== 'foreign') return local.snapshot(root, options);
@@ -857,17 +860,23 @@ class PreparationClaims {
   private backup: Omit<RuntimeLargeMergeTargetBackup, 'kind' | 'heartbeatAt'> | undefined;
   private backupWrites: Promise<void> = Promise.resolve();
   private refreshing = false;
+  private sessionActive = false;
   /** This process's start identity where it can be read: a record naming a reused pid is not this window's. */
   private readonly identity = ownProcessStartIdentity();
 
   public constructor(
     private readonly paths: { globalStoragePath: string },
     private readonly heartbeatMs: number = PREPARATION_HEARTBEAT_MS,
-    private readonly fault?: LargeMergeEngineOptions['onFaultPoint']
+    private readonly fault?: LargeMergeEngineOptions['onFaultPoint'],
+    private readonly signal?: AbortSignal
   ) {}
 
+  public setSessionActive(active: boolean): void {
+    this.sessionActive = active;
+  }
+
   /** False while another live window prepares or holds the source. */
-  public async claim(candidateId: string): Promise<boolean> {
+  public async claim(candidateId: string, signal: AbortSignal | undefined = this.signal): Promise<boolean> {
     return withRuntimeDataRootAdmission(this.paths.globalStoragePath, async () => {
       const current = await readRuntimeDataSetMergePreparation(this.paths, candidateId).catch(() => undefined);
       const mine = this.held.get(candidateId);
@@ -880,22 +889,26 @@ class PreparationClaims {
       this.held.set(candidateId, claim);
       this.startHeartbeat();
       return true;
-    });
+    }, signal ? { signal } : undefined);
   }
 
-  public async release(candidateId: string): Promise<void> {
+  public async release(candidateId: string, releaseSignal?: AbortSignal): Promise<void> {
     const claim = this.held.get(candidateId);
     if (!claim) return;
     this.held.delete(candidateId);
     if (this.held.size === 0 && !this.backup) this.stopHeartbeat();
+    const signal = releaseSignal ?? this.signal;
+    // When aborted/shutting down, never block deactivate() waiting for another window's admission:
+    // try non-blockingly and leave any held cleanup to pruneMergePreparations.
+    const wait = signal?.aborted ? { refuseWhenHeld: true as const } : (signal ? { signal } : undefined);
     await withRuntimeDataRootAdmission(this.paths.globalStoragePath, async () => {
       const current = await readRuntimeDataSetMergePreparation(this.paths, candidateId).catch(() => undefined);
       if (current?.token === claim.token) await removeRuntimeDataSetMergePreparation(this.paths, candidateId);
-    }).catch(() => undefined);
+    }, wait).catch(() => undefined);
   }
 
-  public async releaseAll(): Promise<void> {
-    for (const candidateId of [...this.held.keys()]) await this.release(candidateId);
+  public async releaseAll(releaseSignal?: AbortSignal): Promise<void> {
+    for (const candidateId of [...this.held.keys()]) await this.release(candidateId, releaseSignal);
   }
 
   /**
@@ -968,16 +981,15 @@ class PreparationClaims {
   /**
    * Only while the record is still ours, checked and written under the configuration admission (a
    * release or another window's claim, both under it, cannot come in between: a record released or
-   * taken over is never written back). The beat waits for the admission (another window, or this
-   * window's own session, may hold it for minutes) and refreshes as soon as the holder lets go
-   * (another window judges the record stale only under the same admission); meanwhile no other beat
-   * starts.
+   * taken over is never written back). Uses refuseWhenHeld and skips admission while this process's
+   * large-merge session (or current ALS) already holds it, so the timer never stalls across ALS
+   * waiting on its own admission and always keeps persistBackup() fresh.
    */
   private async refresh(): Promise<void> {
     if (this.refreshing) return;
     this.refreshing = true;
     try {
-      if (this.held.size > 0) {
+      if (this.held.size > 0 && !this.sessionActive && !isRuntimeDataRootAdmissionHeld(this.paths.globalStoragePath)) {
         await withRuntimeDataRootAdmission(this.paths.globalStoragePath, async () => {
           for (const [candidateId, claim] of this.held) {
             const current = await readRuntimeDataSetMergePreparation(this.paths, candidateId).catch(() => undefined);
@@ -985,7 +997,7 @@ class PreparationClaims {
             await this.fault?.('preparation-heartbeat', { candidateId });
             await writeRuntimeDataSetMergePreparation(this.paths, { ...current, heartbeatAt: new Date().toISOString() }).catch(() => undefined);
           }
-        }).catch(() => undefined);
+        }, { refuseWhenHeld: true }).catch(() => undefined);
       }
       if (this.backup) await this.persistBackup().catch(() => undefined);
     } finally {
@@ -1169,12 +1181,13 @@ export async function prepareLargeMergeSources(input: PrepareLargeMergeInput): P
     ...(input.candidateIds ? { candidateIds: input.candidateIds } : {}), requested, ...(options.sizeLimits ? { sizeLimits: options.sizeLimits } : {}),
     ...(input.signal ? { signal: input.signal } : {})
   }, report, keepGoing);
-  if (sources.length > 0) {
+  const wait = input.signal ? { signal: input.signal } : undefined;
+  if (sources.length > 0 && keepGoing()) {
     // Windows gone since leave preparations and unused target backups: removed before this one takes its own.
-    await withRuntimeDataRootAdmission(paths.globalStoragePath, () => engine.pruneMergePreparations(paths)).catch(() => undefined);
+    await withRuntimeDataRootAdmission(paths.globalStoragePath, () => engine.pruneMergePreparations(paths), wait).catch(() => undefined);
   }
   const internals: PreparationInternals = {
-    claims: new PreparationClaims(paths, options.heartbeatMs, options.onFaultPoint), pickedAt, requested, options, sources: new Map(), released: false, retainedSnapshots: new Map(), peakSnapshotBytes: 0
+    claims: new PreparationClaims(paths, options.heartbeatMs, options.onFaultPoint, input.signal), pickedAt, requested, options, sources: new Map(), released: false, retainedSnapshots: new Map(), peakSnapshotBytes: 0
   };
   const prepared: PreparedLargeMergeSource[] = [];
   const small: string[] = [];
@@ -1200,8 +1213,10 @@ export async function prepareLargeMergeSources(input: PrepareLargeMergeInput): P
         }
       };
       // Writing its preparation record can fail too (no room, I/O): this source's outcome, told as the batch tells it.
-      const claimed = await internals.claims.claim(candidateId).catch(async (error: unknown) =>
-        engine.sourceOutcome(await diskFull(error, target.controlRoot, '准备合并这份旧聊天记录时', '这次没有合并', undefined, options), {}));
+      const claimed = await internals.claims.claim(candidateId, input.signal).catch(async (error: unknown) =>
+        input.signal?.aborted
+          ? { kind: 'stopped' as const }
+          : engine.sourceOutcome(await diskFull(error, target.controlRoot, '准备合并这份旧聊天记录时', '这次没有合并', undefined, options), {}));
       if (claimed !== true) {
         if (claimed === false) {
           report.deferred.push(issue({ code: 'runtime-data-set-merge-preparing-elsewhere', message: '另一个窗口正在准备合并这份较大的旧聊天记录，由那个窗口完成。' }));
@@ -1234,7 +1249,7 @@ export async function prepareLargeMergeSources(input: PrepareLargeMergeInput): P
             if (input.signal?.aborted) throw new engine.StopRequested();
             throw await diskFull(error, target.controlRoot, '准备合并这份旧聊天记录时', '这次没有合并', undefined, options);
           }),
-        sourceInternals.state), async outcome => {
+        sourceInternals.state, input.signal), async outcome => {
         // Its unfinished work was closed by this preparation (whatever came of it): its data changed.
         if (sourceInternals.state.finalized && !sourceInternals.state.finalized.earlier) finalizedSources += 1;
         if (outcome.kind === 'prepared') {
@@ -1289,11 +1304,11 @@ export async function prepareLargeMergeSources(input: PrepareLargeMergeInput): P
   await settlements.close();
   const sourceOrder = new Map(sources.map((source,index) => [source.id,index]));
   prepared.sort((a,b) => sourceOrder.get(a.candidateId)! - sourceOrder.get(b.candidateId)!);
-  if (sources.length > 0) {
+  if (sources.length > 0 && keepGoing()) {
     await withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
       await pruneRuntimeDataSetMergeCommits(paths);
       await engine.pruneMergePreparations(paths);
-    }).catch(() => undefined);
+    }, wait).catch(() => undefined);
   }
   if (!keepGoing() || report.stopped) {
     // Cancelled: nothing of it runs. Released below with the claims and the unused target backup.
@@ -1384,6 +1399,7 @@ async function prepareSource(
   internals: PreparationInternals
 ): Promise<HistoricalMergeSourceOutcome | PreparedOutcome> {
   const options = input.options ?? {};
+  const mergeOptions = input.signal ? { ...options, signal: input.signal } : options;
   const stopIfAsked = (): void => {
     if (input.signal?.aborted) throw new engine.StopRequested();
   };
@@ -1397,9 +1413,9 @@ async function prepareSource(
       ...(earlier.settlement ? {settlement:earlier.settlement} : {})
     };
   }
-  const settled = await engine.settledSource(paths, target, candidateId, state, mode.requested);
+  const settled = await engine.settledSource(paths, target, candidateId, state, mode.requested, undefined, input.signal);
   if (settled) return settled;
-  const { candidate, binding } = await engine.resolveSource(paths, target, candidateId, mode, state);
+  const { candidate, binding } = await engine.resolveSource(paths, target, candidateId, mode, state, input.signal);
   const threshold = input.threshold ?? 'in-memory';
   // Audited before in exactly this file state: a source the session does not take is not copied.
   const cached = await engine.cachedAudit(paths, candidate, state);
@@ -1423,7 +1439,7 @@ async function prepareSource(
     // charged again here; the prompt's total is retained explicitly for estimates and diagnostics.
     internals.retainedSnapshots.set(candidateId, bytes);
     internals.peakSnapshotBytes = Math.max(internals.peakSnapshotBytes, held + bytes);
-    return engine.takeVerifiedSnapshot(candidate, binding, 'finalize', state, mode, options, paths).catch(error => {
+    return engine.takeVerifiedSnapshot(candidate, binding, 'finalize', state, mode, mergeOptions, paths).catch(error => {
       internals.retainedSnapshots.delete(candidateId);
       throw error;
     });
@@ -1494,14 +1510,14 @@ async function prepareSource(
       stopIfAsked();
       await engine.fault(options, 'before-source-finalization');
       progress('finalize');
-      await engine.finalizeSource(paths, target, candidate, binding, work, state, options, mode, stopIfAsked);
+      await engine.finalizeSource(paths, target, candidate, binding, work, state, mergeOptions, mode, stopIfAsked);
       state.exclusions?.close();
       await taken.snapshot.close();
       taken = await snapshot();
       if (state.finalized) {
         engine.countFinalized(taken.snapshot.database,state.finalized);
         state.finalized.complete &&= !state.unsettledConversationIds?.length;
-        await engine.rememberFinalized(paths,candidate,state.finalized);
+        await engine.rememberFinalized(paths, target, candidate, state.finalized, state.finalizedSince, input.signal ? { signal: input.signal } : undefined);
       }
       state.exclusions = undefined;
       state.excluded = undefined;
@@ -1515,7 +1531,7 @@ async function prepareSource(
     if (scan.insertRows === 0) {
       // Nothing new (all its rows are here already): recorded as merged at once, as an online merge records it.
       const plan: HistoricalMergeRowPlan = { targetVersion: scanTargetVersion!, steps: [], inserted: [], reused: scan.reusedRows, insertedConversations: 0, conflicts: { count: 0, samples: [] } };
-      return await engine.commitSource(paths, target, candidate, binding, plan, undefined, state, options, mode, stopIfAsked);
+      return await engine.commitSource(paths, target, candidate, binding, plan, undefined, state, mergeOptions, mode, stopIfAsked);
     }
     progress('backup');
     await engine.ensureTargetBackup(target, options, {
@@ -1684,6 +1700,7 @@ export async function runLargeMergeSession(input: RunLargeMergeSessionInput): Pr
     return results;
   };
   let backupSettled = false;
+  internals.claims.setSessionActive(true);
   try {
     // Every disk the session writes to (the target's, the private copies', SQLite's temporary files'), as the window checked them.
     const short = await engine.largeMergeShortDisk(preparation.space, options);
@@ -1766,6 +1783,7 @@ export async function runLargeMergeSession(input: RunLargeMergeSessionInput): Pr
     }
 
   } finally {
+    internals.claims.setSessionActive(false);
     internals.released = true;
     await releaseHolds(internals);
     await internals.claims.releaseAll();
@@ -1865,7 +1883,7 @@ async function mergeLocked(
   targetIndexBytes: number
 ): Promise<HistoricalMergeSourceOutcome> {
   const { candidateId } = prepared;
-  await resolver.assertUnchanged(root, { paths, target, state, mode });
+  await resolver.assertUnchanged(root, { paths, target, state, mode, ...(signal ? { signal } : {}) });
   const candidate = await resolver.candidate(root);
   const previous = (await readRuntimeDataSetMergeLedger(paths)).get(candidateId);
   engine.assertNoCommitElsewhere(previous, target);
@@ -1875,7 +1893,7 @@ async function mergeLocked(
     }
     if ((previous.state === 'merged' || !mode.requested) && sameRuntimeDataSetIdentity(previous.source, candidate)
       && sameRuntimeDataSetFingerprint(previous.source, state.fingerprint)) {
-      return { kind: 'current', result: await engine.currentResult(paths, candidate, target, state) };
+      return { kind: 'current', result: await engine.currentResult(paths, candidate, target, state, signal) };
     }
   }
   progress('copying', 0);

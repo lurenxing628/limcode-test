@@ -1,8 +1,9 @@
+import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { registerInProcessSqliteDatabase } from '../capabilities/filesystem/sqliteDatabaseFileGuard';
 import { requireCasObjectIdentity, type CasObjectIdentity } from './casObjectAccess';
-import type { RootBinding } from './contracts';
+import { RUNTIME_KERNEL_EPOCH, type RootBinding } from './contracts';
 import type { HistoricalRootBinding } from './rootAuthority';
 import { ExecutionHandoffError } from './executionLeaseFence';
 import {
@@ -274,7 +275,23 @@ function handoffError(): Error {
 }
 
 /** A metadata-only probe. Ordinary store opens continue to require the whole binding identity. */
-export function inspectPackedCasIdentity(binding: HistoricalRootBinding): Promise<PackedCasIdentity | undefined> {
+export async function inspectPackedCasIdentity(binding: HistoricalRootBinding): Promise<PackedCasIdentity | undefined> {
+  if (binding.runtimeKernelEpoch === 6 || binding.runtimeKernelEpoch === RUNTIME_KERNEL_EPOCH) {
+    const file = path.join(binding.paths.casRootPath, PACKED_CAS_FILE);
+    const present = await Promise.all(
+      ['', '-wal', '-shm', '-journal'].map(async (suffix) => {
+        try {
+          await fs.lstat(`${file}${suffix}`);
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+          // Non-ENOENT errors fall through to the worker's strict boundary checks.
+          return true;
+        }
+      })
+    );
+    if (present.every((exists) => !exists)) return undefined;
+  }
   return runPackedCasMaintenance({ kind: 'inspectIdentity', binding: copyBinding(binding) });
 }
 

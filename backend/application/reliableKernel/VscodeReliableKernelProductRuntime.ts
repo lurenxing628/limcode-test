@@ -856,26 +856,59 @@ export class VscodeReliableKernelProductRuntime {
     this.configuration.mutations.retireModelProfileAuthority();
     this.recoveryController.abort(cancellation);
     this.externalRuntimeWatcher.cancel();
+    let firstError: unknown;
+    const captureError = (error: unknown): void => {
+      if (firstError === undefined) firstError = error;
+    };
     try {
-      await this.debugCapture.close().catch(() => undefined);
-      this.fileDiffs.dispose();
-      this.conversations.dispose();
-      await this.workspaceFoldersChangeTask.catch(() => undefined);
-      await this.application.beginHandoff();
-      // MCP discovery has its own AbortSignal generation. Dispose it before awaiting recovery so
-      // an unresponsive external server cannot make Extension Host reload wait forever.
-      await this.toolHost.dispose();
-      await this.recoveryTask?.catch(() => undefined);
-      await this.eligibilityRescan;
-      await Promise.allSettled(this.conversationRecoveryTasks.values());
-      await this.externalRuntimeWatcher.stop();
-      await this.conversations.waitForIdle();
-      // Never close the database underneath in-flight child Turn finalization.
-      await this.childAgents.dispose();
-      await this.application.close();
+      try {
+        await this.debugCapture.close().catch(() => undefined);
+        this.fileDiffs.dispose();
+        this.conversations.dispose();
+        await this.workspaceFoldersChangeTask.catch(() => undefined);
+        await this.application.beginHandoff().catch(captureError);
+        // MCP discovery has its own AbortSignal generation. Dispose it with a bounded timeout
+        // before awaiting recovery so an unresponsive external server cannot block Host shutdown.
+        await disposeToolHostBounded(() => this.toolHost.dispose(), TOOL_HOST_DISPOSE_TIMEOUT_MS).catch(captureError);
+        await this.recoveryTask?.catch(() => undefined);
+        await this.eligibilityRescan.catch(() => undefined);
+        await Promise.allSettled(this.conversationRecoveryTasks.values());
+        await this.externalRuntimeWatcher.stop().catch(captureError);
+        await this.conversations.waitForIdle().catch(captureError);
+        // Never close the database underneath in-flight child Turn finalization.
+        await this.childAgents.dispose().catch(captureError);
+      } finally {
+        await this.application.close();
+      }
+      if (firstError !== undefined) throw firstError;
     } finally {
       await this.diagnostics.close();
     }
+  }
+}
+
+const TOOL_HOST_DISPOSE_TIMEOUT_MS = 2_000;
+
+async function disposeToolHostBounded(dispose: () => Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const task = Promise.resolve().then(dispose);
+  // Keep a late rejection observed if shutdown already moved on after timeout.
+  void task.catch((error) => {
+    if (timedOut) console.warn('[LimCode] ToolHost/MCP dispose failed after timeout.', error);
+  });
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      console.warn(`[LimCode] ToolHost/MCP dispose timed out after ${timeoutMs}ms; continuing Runtime close.`);
+      resolve();
+    }, timeoutMs);
+    timer.unref?.();
+  });
+  try {
+    await Promise.race([task, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 

@@ -47,7 +47,7 @@ import { liveRuntimeHistoryViews } from './runtimeForeignHistoryViews';
 import { readRuntimeHistoryPending,readRuntimeHistoryResidual,RUNTIME_RESET_BACKUPS_DIRECTORY } from './runtimeHistoryRegistry';
 import {
 assertRuntimeHostsOffline,RUNTIME_HOST_LIVENESS_DIRECTORY,withRuntimeDataRootAdmission,withRuntimeMaintenance,withRuntimeMaintenanceActivity,
-type RuntimeMaintenanceActivity
+type RuntimeMaintenanceActivity,type RuntimeMaintenanceActivityHandle
 } from './runtimeHostControl';
 import { locateLocalRuntimeDataSet,sameLocatedRuntimeRoot,type LocatedRuntimeRoot } from './runtimeLocatedRoot';
 import { assertNoSymbolicPath,requireCompleteRuntimeDataSet } from './runtimeStorageInspection';
@@ -563,79 +563,113 @@ export async function deleteRuntimeBackups(
   const total = selected.length + selectedForeign.length;
   let started = 0;
   const stage = () => `正在删除第 ${Math.max(started, 1)}/${total} 份备份`;
+  // Recorded as soon as rename + durable verified mark succeeds: any later error leaves a verified
+  // .deleting-* directory that the next cleanup will delete, so it must be reported unfinished, never kept.
+  const markedDeleting = new Map<string, string>();
   if (selected.length > 0) {
     try {
-      // Published in the admission as well as in each maintenance claim: a window waiting to open sees
-      // why (清理备份) for as long as the deletion holds either.
-      await withRuntimeDataRootAdmission(configurationRootPath, () => withRuntimeMaintenanceActivity({
-        ...ACTIVITY, stage: stage()
-      }, async (admission) => {
-        const cache = new CoverageCache(configurationRootPath);
-        for (const group of byRoot.values()) {
-          const controlRootPath = group[0].controlRootPath;
-          const paths = createRuntimeRootPaths(path.join(controlRootPath, VSCODE_RUNTIME_ACTIVE_DIRECTORY));
-          await withRuntimeMaintenance(paths, () => withRuntimeMaintenanceActivity({ ...ACTIVITY, stage: stage() }, async (activity) => {
-            const { roots, databaseFiles } = await listControlRoots(configurationRootPath, current, () => undefined);
-            const root = roots.find((entry) => comparable(entry.controlRootPath) === comparable(controlRootPath));
-            const ledger = await readLedgerFacts(configurationRootPath);
-            for (const proof of group) {
-              started += 1;
-              activity.report(stage());
-              const keep = (reason: string, detail?: string) => result.kept.push({
-                key: proof.item.key, name: proof.item.name, path: proof.item.path, reason, ...(detail ? { detail } : {})
+      const cache = new CoverageCache(configurationRootPath);
+      for (const group of byRoot.values()) {
+        const controlRootPath = group[0].controlRootPath;
+        const paths = createRuntimeRootPaths(path.join(controlRootPath, VSCODE_RUNTIME_ACTIVE_DIRECTORY));
+        await withMaintenanceReleasingAdmission<void>(configurationRootPath, paths, { ...ACTIVITY, stage: stage() }, async (activity) => {
+          const { roots, databaseFiles } = await listControlRoots(configurationRootPath, current, () => undefined);
+          const root = roots.find((entry) => comparable(entry.controlRootPath) === comparable(controlRootPath));
+          const ledger = await readLedgerFacts(configurationRootPath);
+          const toRemove: Array<{ proof: BackupProof; entryPath: string; deleting: string }> = [];
+          for (const proof of group) {
+            started += 1;
+            activity.report(stage());
+            const keep = (reason: string, detail?: string) => result.kept.push({
+              key: proof.item.key, name: proof.item.name, path: proof.item.path, reason, ...(detail ? { detail } : {})
+            });
+            if (!root) { keep('所在历史库已不在原处，这一项没有删除'); continue; }
+            const entry = await backupEntry(configurationRootPath, root, proof.kind, proof.item.name);
+            if (!entry) { keep('已经不在原处（可能已被其它操作删除）'); continue; }
+            const evaluation = await evaluateBackup({
+              configurationRootPath, root, kind: proof.kind, entry, ledger, current, cache, databaseFiles, bodies: new BodyCheck(current), now: now(), known: proof
+            });
+            if (!evaluation.proof) { keep(`${evaluation.item.reason}；这一项没有删除`, evaluation.item.detail); continue; }
+            try {
+              await options.onFaultPoint?.('before-rename', proof.item.key);
+            } catch (error) {
+              keep('没有删除', errorMessage(error));
+              continue;
+            }
+            // The last step before the rename (its coverage was read again meanwhile): the same directory
+            // (not a link put in its place), with the same entries in the same state.
+            if (!await sameShallowTree(entry.path, proof.tree)) { keep('列出之后这份备份有变化，请重新检查；这一项没有删除'); continue; }
+            const marked = await renameAndMark(entry.path, {
+              configurationRootPath,
+              afterRename: () => options.onFaultPoint?.('after-rename', proof.item.key),
+              stillCovered: async (deleting) => await stillCovered(root, proof, current)
+                ?? (await sameShallowTree(deleting, proof.tree) ? undefined : '改名前后这份备份有变化，请重新检查')
+            });
+            if (marked.state !== 'marked') {
+              keep(marked.reason, marked.detail);
+              continue;
+            }
+            markedDeleting.set(proof.item.key, marked.deleting);
+            try {
+              await options.onFaultPoint?.('after-verify', proof.item.key);
+            } catch (error) {
+              const unfinished = unfinishedRemoval(marked.deleting, error);
+              result.unfinished.push({
+                key: proof.item.key, name: proof.item.name, path: proof.item.path, reason: unfinished.reason,
+                ...(unfinished.detail ? { detail: unfinished.detail } : {})
               });
-              if (!root) { keep('所在历史库已不在原处，这一项没有删除'); continue; }
-              const entry = await backupEntry(configurationRootPath, root, proof.kind, proof.item.name);
-              if (!entry) { keep('已经不在原处（可能已被其它操作删除）'); continue; }
-              const evaluation = await evaluateBackup({
-                configurationRootPath, root, kind: proof.kind, entry, ledger, current, cache, databaseFiles, bodies: new BodyCheck(current), now: now(), known: proof
-              });
-              if (!evaluation.proof) { keep(`${evaluation.item.reason}；这一项没有删除`, evaluation.item.detail); continue; }
-              try {
-                await options.onFaultPoint?.('before-rename', proof.item.key);
-              } catch (error) {
-                keep('没有删除', errorMessage(error));
-                continue;
-              }
-              // The last step before the rename (its coverage was read again meanwhile): the same directory
-              // (not a link put in its place), with the same entries in the same state.
-              if (!await sameShallowTree(entry.path, proof.tree)) { keep('列出之后这份备份有变化，请重新检查；这一项没有删除'); continue; }
-              const outcome = await removeBackupDirectory(entry.path, {
-                configurationRootPath,
-                afterRename: () => options.onFaultPoint?.('after-rename', proof.item.key),
-                afterVerify: () => options.onFaultPoint?.('after-verify', proof.item.key),
-                stillCovered: async (deleting) => await stillCovered(root, proof, current)
-                  ?? (await sameShallowTree(deleting, proof.tree) ? undefined : '改名前后这份备份有变化，请重新检查')
-              });
-              if (outcome.state === 'deleted') {
-                result.deleted.push({
-                  key: proof.item.key, name: proof.item.name, path: proof.item.path,
-                  bytes: proof.item.bytes, reclaimableBytes: proof.item.reclaimableBytes
-                });
-                await cache.remove(backupSubject(configurationRootPath, entry.path));
-              } else if (outcome.state === 'unfinished') {
-                result.unfinished.push({
-                  key: proof.item.key, name: proof.item.name, path: proof.item.path, reason: outcome.reason,
-                  ...(outcome.detail ? { detail: outcome.detail } : {})
-                });
-              } else {
-                keep(outcome.reason, outcome.detail);
+              continue;
+            }
+            toRemove.push({ proof, entryPath: entry.path, deleting: marked.deleting });
+          }
+          if (toRemove.length === 0) return { value: undefined };
+          return {
+            value: undefined,
+            after: async (afterActivity) => {
+              for (const item of toRemove) {
+                afterActivity.report(stage());
+                const outcome = await removeMarked(item.deleting);
+                if (outcome.state === 'deleted') {
+                  result.deleted.push({
+                    key: item.proof.item.key, name: item.proof.item.name, path: item.proof.item.path,
+                    bytes: item.proof.item.bytes, reclaimableBytes: item.proof.item.reclaimableBytes
+                  });
+                  await cache.remove(backupSubject(configurationRootPath, item.entryPath)).catch(() => undefined);
+                } else if (outcome.state === 'unfinished') {
+                  result.unfinished.push({
+                    key: item.proof.item.key, name: item.proof.item.name, path: item.proof.item.path, reason: outcome.reason,
+                    ...(outcome.detail ? { detail: outcome.detail } : {})
+                  });
+                } else {
+                  result.kept.push({
+                    key: item.proof.item.key, name: item.proof.item.name, path: item.proof.item.path, reason: outcome.reason,
+                    ...(outcome.detail ? { detail: outcome.detail } : {})
+                  });
+                }
               }
             }
-          }));
-          // Leaving the maintenance claim also took the marker out of the admission: publish it again.
-          admission.report(`已处理 ${started}/${total} 份备份`);
-        }
-      }));
+          };
+        });
+      }
     } catch (error) {
       // Deletion is irreversible: releasing a claim cannot erase the outcomes already recorded.
       console.warn('[LimCode] Backup cleanup stopped; completed deletion results are retained.', error);
       const reported = new Set([...result.deleted, ...result.kept, ...result.unfinished].map((item) => item.key));
       for (const proof of [...selected, ...selectedForeign]) {
-        if (!reported.has(proof.item.key)) result.kept.push({
-          key: proof.item.key, name: proof.item.name, path: proof.item.path,
-          reason: '清理途中出错，这一项没有删除', detail: errorMessage(error)
-        });
+        if (reported.has(proof.item.key)) continue;
+        const deleting = markedDeleting.get(proof.item.key);
+        if (deleting !== undefined) {
+          const unfinished = unfinishedRemoval(deleting, error);
+          result.unfinished.push({
+            key: proof.item.key, name: proof.item.name, path: proof.item.path,
+            reason: unfinished.reason, ...(unfinished.detail ? { detail: unfinished.detail } : {})
+          });
+        } else {
+          result.kept.push({
+            key: proof.item.key, name: proof.item.name, path: proof.item.path,
+            reason: '清理途中出错，这一项没有删除', detail: errorMessage(error)
+          });
+        }
       }
       return result;
     }
@@ -649,17 +683,33 @@ export async function deleteRuntimeBackups(
     let removal: RemovalOutcome | undefined;
     try {
       if (proof.local) {
-        outcome = await withRuntimeDataRootAdmission(configurationRootPath, () => withRuntimeMaintenance(proof.root.located, async () => {
-          await assertRuntimeHostsOffline(proof.root.located);
-          if(await legacyWorkspaceRuntimeOwnerState(proof.local!)!=='absent') return {state:'kept' as const,reason:'旧版本窗口仍在使用或身份无法确认，原位保留'};
-          const marked = await markForeignRoot(proof,{configurationRootPath,current,options});
-          if(marked.state !== 'marked') return marked;
-          try {
-            await options.onFaultPoint?.('after-verify',proof.item.key);
-            await options.onFaultPoint?.('before-removal',proof.item.key);
-            return removal = await removeMarked(marked.deleting);
-          } catch(error) { return removal = unfinishedRemoval(marked.deleting,error); }
-        }));
+        outcome = await withMaintenanceReleasingAdmission<RemovalOutcome>(configurationRootPath, proof.root.located,
+          { ...ACTIVITY, stage: stage() }, async () => {
+            await assertRuntimeHostsOffline(proof.root.located);
+            if (await legacyWorkspaceRuntimeOwnerState(proof.local!) !== 'absent') {
+              return { value: { state: 'kept' as const, reason: '旧版本窗口仍在使用或身份无法确认，原位保留' } };
+            }
+            const marked = await markForeignRoot(proof, { configurationRootPath, current, options });
+            if (marked.state !== 'marked') return { value: marked };
+            markedDeleting.set(proof.item.key, marked.deleting);
+            try {
+              await options.onFaultPoint?.('after-verify', proof.item.key);
+            } catch (error) {
+              return { value: removal = unfinishedRemoval(marked.deleting, error) };
+            }
+            return {
+              value: { state: 'deleted' },
+              after: async () => {
+                try {
+                  await options.onFaultPoint?.('before-removal', proof.item.key);
+                  removal = await removeMarked(marked.deleting);
+                } catch (error) {
+                  removal = unfinishedRemoval(marked.deleting, error);
+                }
+                return removal;
+              }
+            };
+          });
       } else {
       // Never waited for: another window or operation using it keeps it. The admission is held until
       // the mark is durable; the removal of a large content store then runs under the claim alone.
@@ -667,6 +717,7 @@ export async function deleteRuntimeBackups(
         proof.root.located.rootPointerPath, { ...ACTIVITY, stage: stage() }, async () => {
           const marked = await markForeignRoot(proof, { configurationRootPath, current, options });
           if (marked.state !== 'marked') return { value: marked };
+          markedDeleting.set(proof.item.key, marked.deleting);
           try {
             await options.onFaultPoint?.('after-verify', proof.item.key);
           } catch (error) {
@@ -688,14 +739,17 @@ export async function deleteRuntimeBackups(
       outcome = claimed.acquired ? claimed.value : { state: 'kept', reason: `${FOREIGN_BUSY}，这一项没有删除` };
       }
     } catch (error) {
-      outcome = removal ?? { state: 'kept', reason: '没有删除：再次核对时出错', detail: errorMessage(error) };
+      const deleting = markedDeleting.get(proof.item.key);
+      outcome = removal ?? (deleting !== undefined
+        ? unfinishedRemoval(deleting, error)
+        : { state: 'kept', reason: '没有删除：再次核对时出错', detail: errorMessage(error) });
     }
     if (outcome.state === 'deleted') {
       result.deleted.push({
         key: proof.item.key, name: proof.item.name, path: proof.item.path,
         bytes: proof.item.bytes, reclaimableBytes: proof.item.reclaimableBytes
       });
-      await cache.remove(foreignSubject(proof.root.id));
+      await cache.remove(foreignSubject(proof.root.id)).catch(() => undefined);
       if (proof.copiedDirectory) emptied.set(comparable(proof.copiedDirectory), proof.copiedDirectory);
     } else if (outcome.state === 'unfinished') {
       result.unfinished.push({
@@ -1663,26 +1717,6 @@ async function keptItem(
 // ---------------------------------------------------------------------------------------------
 // Deleting
 
-/**
- * The rename hides the copy. Its coverage is then checked once more (deleting a Conversation takes
- * no claim); only a copy still covered is marked verified (a file inside it naming the renamed
- * directory and this configuration root) and removed. A copy no longer covered, or one whose check or
- * mark failed, gets its name back and is reported kept; when even that fails it keeps the `.deleting-`
- * name without a valid mark, and the next cleanup gives it its name back instead of deleting it. A
- * failure after the mark reports the copy as not removed completely (the next cleanup finishes it),
- * never as kept.
- */
-async function removeBackupDirectory(directory: string, hooks: RenameHooks & { afterVerify(): Promise<void> | void }): Promise<RemovalOutcome> {
-  const marked = await renameAndMark(directory, hooks);
-  if (marked.state !== 'marked') return marked;
-  try {
-    await hooks.afterVerify();
-  } catch (error) {
-    return unfinishedRemoval(marked.deleting, error);
-  }
-  return removeMarked(marked.deleting);
-}
-
 interface RenameHooks {
   configurationRootPath: string;
   afterRename(): Promise<void> | void;
@@ -1693,7 +1727,7 @@ interface RenameHooks {
 }
 
 /** Renamed, checked once more and marked verified (durably); anything short of that gets the name back. */
-async function renameAndMark(directory: string, hooks: RenameHooks): Promise<{ state: 'marked'; deleting: string } | RemovalOutcome> {
+async function renameAndMark(directory: string, hooks: RenameHooks): Promise<{ state: 'marked'; deleting: string } | { state: 'kept'; reason: string; detail?: string }> {
   const parent = path.dirname(directory);
   const deleting = `${directory}${DELETING_MARKER}${randomBytes(8).toString('hex')}`;
   try {
@@ -1739,7 +1773,7 @@ async function removeMarked(deleting: string): Promise<RemovalOutcome> {
   return { state: 'deleted' };
 }
 
-function unfinishedRemoval(deleting: string, error: unknown): RemovalOutcome {
+function unfinishedRemoval(deleting: string, error: unknown): { state: 'unfinished'; reason: string; detail?: string } {
   return {
     state: 'unfinished',
     reason: `已核对并改名为 ${path.basename(deleting)}，但没有删完；下次清理备份时会删完`,
@@ -1900,6 +1934,8 @@ async function withForeignClaimReleasingAdmission<T>(
 ): Promise<{ acquired: true; value: T } | { acquired: false }> {
   let decided!: () => void;
   const decision = new Promise<void>((resolve) => { decided = resolve; });
+  let admissionReleased!: () => void;
+  const released = new Promise<void>((resolve) => { admissionReleased = resolve; });
   let claimed: Promise<{ acquired: true; value: T } | { acquired: false }> | undefined;
   let completed: { acquired: true; value: T } | undefined;
   try {
@@ -1911,7 +1947,13 @@ async function withForeignClaimReleasingAdmission<T>(
         } finally {
           decided();
         }
-        const value = step.after ? await step.after() : step.value;
+        let value: T;
+        if (step.after) {
+          await released;
+          value = await step.after();
+        } else {
+          value = step.value;
+        }
         completed = { acquired: true, value };
         return value;
       });
@@ -1921,6 +1963,8 @@ async function withForeignClaimReleasingAdmission<T>(
     if (!claimed) throw error;
     // The foreign task owns its result after handoff; a release failure must still join that task.
     console.warn('[LimCode] Backup cleanup admission release failed; awaiting the foreign operation result.', error);
+  } finally {
+    admissionReleased();
   }
   try {
     return await claimed!;
@@ -1932,12 +1976,65 @@ async function withForeignClaimReleasingAdmission<T>(
 }
 
 /**
+ * Same lock-order handoff for a local root's maintenance claim: `decide` runs under both global
+ * `.runtime-admission` and the root's `.runtime-maintenance` (re-check, rename `.deleting-*`,
+ * durable verified mark). As soon as `decide` returns, `.runtime-admission` is released, and only
+ * after it is gone does `after` run the recursive `fs.rm` under `.runtime-maintenance` alone.
+ */
+async function withMaintenanceReleasingAdmission<T>(
+  configurationRootPath: string,
+  paths: RuntimeRootPaths,
+  activity: RuntimeMaintenanceActivity,
+  decide: (activityHandle: RuntimeMaintenanceActivityHandle) => Promise<{ value: T; after?: (activityHandle: RuntimeMaintenanceActivityHandle) => Promise<T> }>
+): Promise<T> {
+  let decided!: () => void;
+  const decision = new Promise<void>((resolve) => { decided = resolve; });
+  let admissionReleased!: () => void;
+  const released = new Promise<void>((resolve) => { admissionReleased = resolve; });
+  let maintenance: Promise<T> | undefined;
+  let completed: { value: T } | undefined;
+  try {
+    await withRuntimeDataRootAdmission(configurationRootPath, () => withRuntimeMaintenanceActivity(activity, async () => {
+      maintenance = withRuntimeMaintenance(paths, () => withRuntimeMaintenanceActivity(activity, async (maintenanceActivity) => {
+        let step: { value: T; after?: (handle: RuntimeMaintenanceActivityHandle) => Promise<T> };
+        try {
+          step = await decide(maintenanceActivity);
+        } finally {
+          decided();
+        }
+        let value: T;
+        if (step.after) {
+          await released;
+          value = await step.after(maintenanceActivity);
+        } else {
+          value = step.value;
+        }
+        completed = { value };
+        return value;
+      }));
+      await Promise.race([decision, maintenance.then(() => undefined, () => undefined)]);
+    }));
+  } catch (error) {
+    if (!maintenance) throw error;
+    // The maintenance task owns its result after handoff; a release failure must still join that task.
+    console.warn('[LimCode] Backup cleanup admission release failed; awaiting the maintenance operation result.', error);
+  } finally {
+    admissionReleased();
+  }
+  try {
+    return await maintenance!;
+  } catch (error) {
+    if (!completed) throw error;
+    console.warn('[LimCode] Backup cleanup maintenance claim release failed; the completed result is retained.', error);
+    return completed.value;
+  }
+}
+
+/**
  * `.deleting-*` leftovers of an interrupted cleanup, under the same claims as a deletion: one this
- * configuration root verified is removed; any other gets its name back and is checked again. A
- * foreign root's leftover is found where discovery would find the root under its name, and settled
- * under the admission and that root's foreign claim (the id its mark records, else the one discovery
- * gives it from its pointer), taken without waiting; a verified one is removed after the admission
- * is released, under the claim alone.
+ * configuration root verified is removed; any other gets its name back and is checked again. Both
+ * local and foreign verified leftovers are removed after the admission is released, under their
+ * root claim alone.
  */
 async function settleInterruptedDeletions(
   configurationRootPath: string,
@@ -1985,30 +2082,30 @@ async function settleInterruptedDeletions(
   };
   const stage = '正在收尾上次没有删完的备份';
   if (pending.length > 0) {
-    try {
-      await withRuntimeDataRootAdmission(configurationRootPath, () => withRuntimeMaintenanceActivity({ ...ACTIVITY, stage }, async (admission) => {
-        for (const { root, leftovers } of pending) {
-          try {
-            await withRuntimeMaintenance(root.paths, () => withRuntimeMaintenanceActivity({ ...ACTIVITY, stage }, async () => {
-              for (const leftover of leftovers) {
-                if(leftover.original===root.controlRootPath) {
-                  await assertRuntimeHostsOffline(root.paths);
-                  if(await legacyWorkspaceRuntimeOwnerState({configurationRootPath,runtimeScopeRootPath:root.scopeRootPath})!=='absent') continue;
-                }
-                const decision = await decideLeftover(leftover, configurationRootPath, configurationRootPath, readLocalText, problem, previous);
-                record(decision === 'verified' ? await finishLeftover(leftover, problem) : decision, leftover);
-              }
-            }));
-          } catch (error) {
-            problem(`${root.controlRootPath} 上次清理的收尾或维护声明释放出错；已完成的结果保留，其余下次再试。`, error);
+    for (const { root, leftovers } of pending) {
+      try {
+        await withMaintenanceReleasingAdmission<void>(configurationRootPath, root.paths, { ...ACTIVITY, stage }, async () => {
+          const toFinish: Array<{ path: string; original: string }> = [];
+          for (const leftover of leftovers) {
+            if (leftover.original === root.controlRootPath) {
+              await assertRuntimeHostsOffline(root.paths);
+              if (await legacyWorkspaceRuntimeOwnerState({ configurationRootPath, runtimeScopeRootPath: root.scopeRootPath }) !== 'absent') continue;
+            }
+            const decision = await decideLeftover(leftover, configurationRootPath, configurationRootPath, readLocalText, problem, previous);
+            if (decision === 'verified') toFinish.push(leftover);
+            else record(decision, leftover);
           }
-          // Leaving a claim also took the marker out of the admission: publish it again.
-          admission.report(`${stage}（${path.basename(root.controlRootPath)}）`);
-        }
-      }));
-    } catch (error) {
-      problem('上次清理的准入操作出错；已完成的结果保留，其余下次再试。', error);
-      return { finished, restored };
+          if (toFinish.length === 0) return { value: undefined };
+          return {
+            value: undefined,
+            after: async () => {
+              for (const leftover of toFinish) record(await finishLeftover(leftover, problem), leftover);
+            }
+          };
+        });
+      } catch (error) {
+        problem(`${root.controlRootPath} 上次清理的收尾或维护声明释放出错；已完成的结果保留，其余下次再试。`, error);
+      }
     }
   }
   if (foreign.length === 0) return { finished, restored };

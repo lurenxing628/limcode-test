@@ -1,9 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import { MainPanel, type MainPanelOptions } from '../panels/MainPanel';
 import { getUnavailableWebviewHtml, getWebviewHtml } from '../webview/getWebviewHtml';
 import type { ApplicationFacade, ConversationHistoryRevealTarget } from '../ApplicationFacade';
-import type { ApplicationStartup } from '../ApplicationStartup';
-import { EXTENSION_BRAND, SIDEBAR_ENTRY_VIEW_ID } from '../../shared/extensionIdentity';
+import type { ApplicationStartup, ApplicationStartupWaiting } from '../ApplicationStartup';
+import { EXTENSION_BRAND, EXTENSION_COMMAND_IDS, SIDEBAR_ENTRY_VIEW_ID } from '../../shared/extensionIdentity';
 import { isConversationDeleteIncompleteError } from '../../backend/application/reliableKernel/conversationDeleteCommand';
 import { toStructuredClonePlainData } from '../../shared/plainData';
 import type {
@@ -22,6 +23,10 @@ const OPEN_AGENT_SETTINGS_MESSAGE = 'openAgentSettings';
 const HISTORY_PAGE_GET_MESSAGE = 'sidebar.historyPage.get';
 const SIDEBAR_STATE_MESSAGE = 'sidebar.state';
 const SIDEBAR_READY_MESSAGE = 'sidebar.ready';
+const SIDEBAR_WAITING_MESSAGE = 'sidebar.waiting';
+const SIDEBAR_HISTORY_LOAD_ERROR_MESSAGE = 'sidebar.historyLoadError';
+const SIDEBAR_RETRY_STARTUP_MESSAGE = 'sidebar.retryStartup';
+const SIDEBAR_REVEAL_STORAGE_MESSAGE = 'sidebar.revealGlobalStorage';
 const RENAME_CONVERSATION_MESSAGE = 'renameConversation';
 const DELETE_CONVERSATION_MESSAGE = 'deleteConversation';
 const ABORT_CONVERSATION_MESSAGE = 'abortConversation';
@@ -103,13 +108,22 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   private backendApp: ApplicationFacade | undefined;
   private historySubscription: vscode.Disposable | undefined;
   private historyRevealSubscription: vscode.Disposable | undefined;
+  private readonly waitingSubscription: { dispose(): void } | undefined;
+  private readonly resetSubscription: { dispose(): void } | undefined;
   private unavailableMessage: string | undefined;
   private disposed = false;
 
   public constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly startup: ApplicationStartup
-  ) {}
+  ) {
+    this.waitingSubscription = this.startup.onDidChangeWaiting?.((status) => {
+      this.postStartupWaiting(status);
+    });
+    this.resetSubscription = this.startup.onDidReset?.(() => {
+      this.handleStartupReset();
+    });
+  }
 
   public attachApplication(backendApp: ApplicationFacade): void {
     if (this.disposed) return;
@@ -137,8 +151,58 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     this.unavailableMessage = message;
     const target = this.activeWebview;
     if (!target) return;
-    target.options = { enableScripts: false };
-    target.html = getUnavailableWebviewHtml(message);
+    this.renderUnavailableWebview(target, message);
+  }
+
+  private renderUnavailableWebview(target: vscode.Webview, message: string): void {
+    target.options = { enableScripts: true };
+    target.html = getRecoverableSidebarUnavailableHtml(message);
+  }
+
+  private mountNormalWebview(target: vscode.Webview): void {
+    target.options = {
+      enableScripts: true,
+      localResourceRoots: [
+        vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview')
+      ]
+    };
+    target.html = getWebviewHtml(target, this.extensionUri, {
+      htmlFileName: 'sidebar.html',
+      devEntry: '/src/sidebar/main.ts',
+      title: `${EXTENSION_BRAND} Sidebar`,
+      rootId: 'sidebar-app'
+    });
+  }
+
+  private handleStartupReset(): void {
+    if (this.disposed) return;
+    const wasUnavailable = this.unavailableMessage !== undefined;
+    this.unavailableMessage = undefined;
+    this.backendApp = undefined;
+    this.historySubscription?.dispose();
+    this.historySubscription = undefined;
+    this.historyRevealSubscription?.dispose();
+    this.historyRevealSubscription = undefined;
+    this.lastStateMessage = undefined;
+    this.inFlightSidebarState = undefined;
+    this.historyRequestSeq += 1;
+    this.sidebarInvalidationVersion += 1;
+    const target = this.activeWebview;
+    if (!target) return;
+    if (wasUnavailable) {
+      this.mountNormalWebview(target);
+      return;
+    }
+    this.postStartupWaiting(this.startup.waiting?.(), target);
+    void this.postSidebarStateWhenReady(target, this.lastScopeKind, this.lastCursor, undefined, this.lastProjectFolderUri);
+  }
+
+  private postStartupWaiting(status: ApplicationStartupWaiting | undefined, target = this.activeWebview): void {
+    if (this.disposed || !target || this.unavailableMessage) return;
+    void postSidebarWebviewMessage(target, {
+      type: SIDEBAR_WAITING_MESSAGE,
+      waiting: status ?? null
+    }).then(undefined, () => undefined);
   }
 
   public dispose(): void {
@@ -149,6 +213,8 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     this.inFlightSidebarState = undefined;
     if (this.historyRefreshTimer !== undefined) clearTimeout(this.historyRefreshTimer);
     this.historyRefreshTimer = undefined;
+    this.waitingSubscription?.dispose();
+    this.resetSubscription?.dispose();
     this.historySubscription?.dispose();
     this.historySubscription = undefined;
     this.historyRevealSubscription?.dispose();
@@ -195,20 +261,18 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       this.historyRefreshTimer = undefined;
     });
 
-    if (this.unavailableMessage) {
-      webviewView.webview.options = { enableScripts: false };
-      webviewView.webview.html = getUnavailableWebviewHtml(this.unavailableMessage);
-      return;
-    }
-
-    webviewView.webview.options = {
-      enableScripts: true,
-      localResourceRoots: [
-        vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview')
-      ]
-    };
-
     webviewView.webview.onDidReceiveMessage((message: SidebarWebviewMessage) => {
+      if (message.type === SIDEBAR_RETRY_STARTUP_MESSAGE) {
+        void this.startup.retry?.();
+        return;
+      }
+
+      if (message.type === SIDEBAR_REVEAL_STORAGE_MESSAGE) {
+        const command = EXTENSION_COMMAND_IDS?.revealGlobalStorage;
+        if (command) void vscode.commands?.executeCommand?.(command);
+        return;
+      }
+
       if (message.type === OPEN_CONVERSATION_MESSAGE && message.conversationId) {
         this.openConversationFromSidebar(webviewView.webview, message.conversationId, message.title);
         return;
@@ -262,6 +326,10 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       }
 
       if (message.type === SIDEBAR_READY_MESSAGE) {
+        if (!this.startup.current?.()) {
+          const waiting = this.startup.waiting?.();
+          if (waiting) this.postStartupWaiting(waiting, webviewView.webview);
+        }
         this.postSidebarStateWhenReady(webviewView.webview, 'currentProject');
         return;
       }
@@ -271,12 +339,12 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       }
     });
 
-    webviewView.webview.html = getWebviewHtml(webviewView.webview, this.extensionUri, {
-      htmlFileName: 'sidebar.html',
-      devEntry: '/src/sidebar/main.ts',
-      title: `${EXTENSION_BRAND} Sidebar`,
-      rootId: 'sidebar-app'
-    });
+    if (this.unavailableMessage) {
+      this.renderUnavailableWebview(webviewView.webview, this.unavailableMessage);
+      return;
+    }
+
+    this.mountNormalWebview(webviewView.webview);
   }
 
   public refreshConversationHistory(): void {
@@ -363,7 +431,6 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       .catch((error) => {
         if (this.disposed || this.activeWebview !== webview || requestSeq !== this.historyRequestSeq) return;
         console.warn('[LimCode] Failed to read sidebar state.', error);
-        this.renderUnavailable(error instanceof Error ? error.message : String(error));
       })
       .finally(() => {
         if (this.inFlightSidebarState?.promise === promise) {
@@ -549,7 +616,21 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     this.lastProjectFolderUri = projectFolderUri;
     this.lastCursor = cursor;
     const backendApp = await this.application();
-    const history = await backendApp.getConversationHistoryPage({ scopeKind, projectFolderUri, cursor, limit });
+    let history: ConversationHistoryPageRecord;
+    try {
+      history = await backendApp.getConversationHistoryPage({ scopeKind, projectFolderUri, cursor, limit });
+    } catch (error) {
+      if (this.disposed || this.activeWebview !== webview || requestSeq !== this.historyRequestSeq) {
+        return;
+      }
+      console.warn('[LimCode] Failed to read sidebar conversation history page.', error);
+      const message = `读取对话列表失败：${error instanceof Error ? error.message : String(error)}`;
+      await postSidebarWebviewMessage(webview, {
+        type: SIDEBAR_HISTORY_LOAD_ERROR_MESSAGE,
+        message
+      }).then(undefined, () => undefined);
+      return;
+    }
     if (this.disposed || this.activeWebview !== webview || requestSeq !== this.historyRequestSeq) {
       return;
     }
@@ -624,4 +705,97 @@ function conversationHistoryScopeContains(scope: ConversationHistoryScope, proje
 
 function postSidebarWebviewMessage(webview: vscode.Webview, message: unknown): Thenable<boolean> {
   return webview.postMessage(toStructuredClonePlainData(message, 'sidebar webview message'));
+}
+
+function getRecoverableSidebarUnavailableHtml(message: string): string {
+  const nonce = randomUUID().replace(/-/g, '');
+  return /* html */ `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtml(EXTENSION_BRAND)} 无法启动</title>
+  <style>
+    html, body {
+      min-height: 100%;
+      margin: 0;
+      color: var(--vscode-foreground, #d4d4d4);
+      background: var(--vscode-sideBar-background, var(--vscode-editor-background, #1e1e1e));
+      font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
+    }
+    main { box-sizing: border-box; padding: 18px 14px; }
+    .eyebrow {
+      color: var(--vscode-errorForeground, #f48771);
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+    h1 { margin: 8px 0 8px; font-size: 16px; line-height: 1.35; }
+    p { margin: 0; color: var(--vscode-descriptionForeground, #a0a0a0); font-size: 12px; line-height: 1.55; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    button {
+      cursor: pointer;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-family: inherit;
+    }
+    button.primary {
+      color: var(--vscode-button-foreground, #fff);
+      background: var(--vscode-button-background, #0e639c);
+    }
+    button.primary:hover { background: var(--vscode-button-hoverBackground, #1177bb); }
+    button.secondary {
+      color: var(--vscode-button-secondaryForeground, #d4d4d4);
+      background: var(--vscode-button-secondaryBackground, #3a3d41);
+    }
+    button.secondary:hover { background: var(--vscode-button-secondaryHoverBackground, #45494e); }
+    pre {
+      margin: 14px 0 0;
+      padding: 10px;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+      color: var(--vscode-foreground, #d4d4d4);
+      background: var(--vscode-textCodeBlock-background, #181818);
+      border: 1px solid var(--vscode-panel-border, #454545);
+      border-radius: 5px;
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <main role="alert">
+    <div class="eyebrow">${escapeHtml(EXTENSION_BRAND)}</div>
+    <h1>运行时无法启动</h1>
+    <p>扩展已停止写入。排除问题后可直接点击下方按钮重试启动，或打开数据目录检查。</p>
+    <div class="actions">
+      <button type="button" class="primary" id="retry-startup">重试启动</button>
+      <button type="button" class="secondary" id="reveal-storage">打开数据目录</button>
+    </div>
+    <pre>${escapeHtml(message)}</pre>
+  </main>
+  <script nonce="${nonce}">
+    const vscodeApi = typeof acquireVsCodeApi === 'function' ? acquireVsCodeApi() : null;
+    document.getElementById('retry-startup')?.addEventListener('click', () => {
+      vscodeApi?.postMessage({ type: '${SIDEBAR_RETRY_STARTUP_MESSAGE}' });
+    });
+    document.getElementById('reveal-storage')?.addEventListener('click', () => {
+      vscodeApi?.postMessage({ type: '${SIDEBAR_REVEAL_STORAGE_MESSAGE}' });
+    });
+  </script>
+</body>
+</html>`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }

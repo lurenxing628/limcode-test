@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { syncDirectoryDurably } from '../capabilities/filesystem/durableDirectorySync';
 import { isPathInside } from '../capabilities/filesystem/pathContainment';
+import { renameFileWithRetry } from '../capabilities/vscodeStorage/durableWrite';
 import type { createVscodeStoragePaths } from '../capabilities/vscodeStorage/paths';
 import { RUNTIME_KERNEL_EPOCH,createRuntimeRootPaths } from './contracts';
 import { CUTOVER_JOURNAL_FILE,physicalCutoverRecoveryRequired } from './physicalCutover';
@@ -125,13 +126,20 @@ export interface VscodeRuntimeDataSetInspection {
   problems: VscodeRuntimeDataSetProblem[];
 }
 
-interface RuntimeDataSetSelection {
+export interface VscodeRuntimeDataSetSelection {
   kind: typeof RUNTIME_SELECTION_KIND;
   id: string;
   initialized: boolean;
   selectionRevision: number;
   selectedAt: string;
 }
+
+type RuntimeDataSetSelection = VscodeRuntimeDataSetSelection;
+
+export type VscodeRuntimeSelectionInspection =
+  | { state: 'missing' }
+  | { state: 'valid'; selection: VscodeRuntimeDataSetSelection; runtimeScopeRootPath: string }
+  | { state: 'corrupt'; selectionPath: string; reason: string };
 
 
 
@@ -243,7 +251,7 @@ export async function resolveVscodeWorkspaceRuntimePlacement(
           const backupDirectory = path.join(configurationRootPath, VSCODE_RUNTIME_RESET_BACKUPS_DIRECTORY);
           await fs.mkdir(backupDirectory, { recursive: true });
           const backup = path.join(backupDirectory, createVscodeRuntimeResetBackupName());
-          await fs.rename(control, backup);
+          await renameFileWithRetry(control, backup);
           await syncDirectoryDurably(backupDirectory);
           await syncDirectoryDurably(configurationRootPath);
           await registry.registerRuntimeResetBackup(paths, backup);
@@ -668,16 +676,11 @@ function runtimeScopeRootForId(configurationRootPath: string, id: string): strin
   return resolveVscodeWorkspaceRuntimeScopeRoot({ globalStoragePath: configurationRootPath }, { key });
 }
 
-async function readRuntimeDataSetSelection(configurationRootPath: string): Promise<RuntimeDataSetSelection | undefined> {
-  const selectionPath = resolveVscodeRuntimeSelectionPath({ globalStoragePath: configurationRootPath });
-  await assertSafeRootPath(configurationRootPath, selectionPath);
-  let value: unknown;
-  try {
-    value = await readOptionalJson(selectionPath);
-  } catch (error) {
-    throw new VscodeRuntimeDataSetError(`运行数据集选择指针无法读取：${selectionPath}`, error);
-  }
-  if (value === undefined) return undefined;
+function parseRuntimeDataSetSelection(
+  configurationRootPath: string,
+  selectionPath: string,
+  value: unknown
+): RuntimeDataSetSelection {
   const record = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
   if (
     !record || Object.keys(record).sort().join(',') !== 'id,initialized,kind,selectedAt,selectionRevision'
@@ -690,6 +693,111 @@ async function readRuntimeDataSetSelection(configurationRootPath: string): Promi
     throw new VscodeRuntimeDataSetError(`只有固定默认根允许首次初始化：${selectionPath}`);
   }
   return record as unknown as RuntimeDataSetSelection;
+}
+
+/**
+ * Strict 5-field inspection of `.limcode-runtime-selection.json` for offline recovery.
+ * Symlinks, non-regular files and unreadable I/O errors still throw and fail closed; only a
+ * readable regular file whose JSON/schema is invalid returns `{ state: 'corrupt' }`.
+ */
+export async function inspectVscodeRuntimeDataSetSelection(
+  configurationRootPath: string
+): Promise<VscodeRuntimeSelectionInspection> {
+  const root = path.resolve(configurationRootPath);
+  const selectionPath = resolveVscodeRuntimeSelectionPath({ globalStoragePath: root });
+  await assertSafeRootPath(root, selectionPath);
+  let info;
+  try {
+    info = await fs.lstat(selectionPath);
+  } catch (error) {
+    if (isMissingPathError(error)) return { state: 'missing' };
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new VscodeRuntimeDataSetError(`运行数据集选择指针不是普通文件或包含符号链接：${selectionPath}`);
+  }
+  const raw = await fs.readFile(selectionPath, 'utf8');
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch (error) {
+    return {
+      state: 'corrupt',
+      selectionPath,
+      reason: error instanceof Error ? error.message : String(error)
+    };
+  }
+  try {
+    const selection = parseRuntimeDataSetSelection(root, selectionPath, value);
+    return { state: 'valid', selection, runtimeScopeRootPath: runtimeScopeRootForId(root, selection.id) };
+  } catch (error) {
+    if (error instanceof VscodeRuntimeDataSetError) {
+      return { state: 'corrupt', selectionPath, reason: error.message };
+    }
+    throw error;
+  }
+}
+
+/**
+ * Completes an offline reset when `.limcode-runtime-selection.json` was missing or corrupt:
+ * registers other workspace scopes under the first-selection pending/residual contract, archives
+ * the corrupt selection file's exact raw bytes into the reset backup directory, and publishes a
+ * valid initialized `default` selection. Call only under configuration admission + offline check.
+ */
+export async function publishDefaultSelectionAfterOfflineReset(
+  configurationRootPath: string,
+  options: { archiveCorruptSelection?: { selectionPath: string; backupRootPath: string } } = {}
+): Promise<{ selectionBackupPath?: string }> {
+  const root = path.resolve(configurationRootPath);
+  const { candidates, problems } = await inspectCandidates(root);
+  const otherCandidates = candidates.filter((candidate) => candidate.id !== 'default');
+  const choice = await chooseInitialRuntimeDataSet(root, otherCandidates);
+  const rejectedIds = new Set(choice.rejected.map((problem) => problem.id));
+  const registry = await import('./runtimeHistoryRegistry');
+  const storagePaths = { globalStoragePath: root };
+  const existingPending = await registry.readRuntimeHistoryPending(storagePaths);
+  const existingResidual = await registry.readRuntimeHistoryResidual(storagePaths);
+  const registeredAt = new Date().toISOString();
+  for (const old of otherCandidates) {
+    if (rejectedIds.has(old.id) || existingPending.has(old.id) || existingResidual.has(old.id)) continue;
+    await registry.writeRuntimeHistoryPending(storagePaths, {
+      id: old.id, sourceKind: 'local', location: { kind: 'local', candidateId: old.id },
+      reason: '离线重置后统一并入当前历史', registeredAt
+    });
+  }
+  for (const problem of [...problems, ...choice.rejected]) {
+    if (problem.id === 'default' || existingPending.has(problem.id) || existingResidual.has(problem.id)) continue;
+    await registry.writeRuntimeHistoryResidual(storagePaths, {
+      id: problem.id, sourceKind: 'local', location: { kind: 'local', candidateId: problem.id },
+      code: 'runtime-history-initial-source-unavailable', message: problem.message, checkedAt: registeredAt
+    });
+  }
+  let selectionBackupPath: string | undefined;
+  if (options.archiveCorruptSelection) {
+    const { selectionPath, backupRootPath } = options.archiveCorruptSelection;
+    await assertSafeRootPath(root, selectionPath);
+    await assertSafeRootPath(root, backupRootPath);
+    await fs.mkdir(backupRootPath, { recursive: true, mode: 0o700 });
+    selectionBackupPath = path.join(backupRootPath, `selection-${createVscodeRuntimeResetBackupName()}.json`);
+    await renameFileWithRetry(selectionPath, selectionBackupPath);
+    await syncDirectoryDurably(backupRootPath);
+    await syncDirectoryDurably(root);
+  }
+  await publishSelection(root, 'default', true);
+  return selectionBackupPath ? { selectionBackupPath } : {};
+}
+
+async function readRuntimeDataSetSelection(configurationRootPath: string): Promise<RuntimeDataSetSelection | undefined> {
+  const selectionPath = resolveVscodeRuntimeSelectionPath({ globalStoragePath: configurationRootPath });
+  await assertSafeRootPath(configurationRootPath, selectionPath);
+  let value: unknown;
+  try {
+    value = await readOptionalJson(selectionPath);
+  } catch (error) {
+    throw new VscodeRuntimeDataSetError(`运行数据集选择指针无法读取：${selectionPath}`, error);
+  }
+  if (value === undefined) return undefined;
+  return parseRuntimeDataSetSelection(configurationRootPath, selectionPath, value);
 }
 
 async function publishSelection(
@@ -708,6 +816,7 @@ async function publishSelection(
   const target = resolveVscodeRuntimeSelectionPath({ globalStoragePath: configurationRootPath });
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   await fs.mkdir(configurationRootPath, { recursive: true });
+  let published = false;
   try {
     const handle = await fs.open(temporary, 'wx');
     try {
@@ -716,17 +825,18 @@ async function publishSelection(
     } finally {
       await handle.close();
     }
-    await fs.rename(temporary, target);
+    await renameFileWithRetry(temporary, target);
+    published = true;
     await syncDirectoryDurably(configurationRootPath);
   } finally {
-    await fs.rm(temporary, { force: true });
+    if (!published) await fs.rm(temporary, { force: true }).catch(() => undefined);
   }
   return selection;
 }
 
 /**
  * A workspace scope holding nothing but reset archives (and a leftover maintenance claim directory
- * of its deleted data set). Anything else, or an unreadable scope, is judged as a candidate.
+ * or sibling activity file of its deleted data set). Anything else, or an unreadable scope, is judged as a candidate.
  */
 async function keepsOnlyArchives(runtimeScopeRootPath: string): Promise<boolean> {
   let names: string[];
@@ -735,8 +845,13 @@ async function keepsOnlyArchives(runtimeScopeRootPath: string): Promise<boolean>
   const claim = path.basename(runtimeMaintenanceClaimPath(createRuntimeRootPaths(
     resolveVscodeRuntimeDataRoot({ globalStoragePath: runtimeScopeRootPath })
   )));
+  const claimActivity = `${claim}.activity.json`;
   return names.some((name) => name === VSCODE_RUNTIME_ARCHIVES_DIRECTORY || name === VSCODE_RUNTIME_RESET_BACKUPS_DIRECTORY)
-    && names.every((name) => name === VSCODE_RUNTIME_ARCHIVES_DIRECTORY || name === VSCODE_RUNTIME_RESET_BACKUPS_DIRECTORY || name === claim);
+    && names.every((name) =>
+      name === VSCODE_RUNTIME_ARCHIVES_DIRECTORY
+      || name === VSCODE_RUNTIME_RESET_BACKUPS_DIRECTORY
+      || name === claim
+      || name === claimActivity);
 }
 
 /**

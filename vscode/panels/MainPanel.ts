@@ -71,56 +71,113 @@ export class MainPanel {
         async deserializeWebviewPanel(webviewPanel, state) {
           const serialized = optionsFromSerializedState(state, webviewPanel.title);
           let disposed = false;
-          let startupFinished = false;
-          const unrendered = Symbol('unrendered');
-          let lastRenderedWaiting: ApplicationStartupWaiting | undefined | typeof unrendered = unrendered;
-          const renderInitializingIfVisible = (status: ApplicationStartupWaiting | undefined) => {
-            if (disposed || startupFinished || !webviewPanel.visible) return;
-            if (lastRenderedWaiting === status) return;
-            lastRenderedWaiting = status;
-            MainPanel.renderInitializing(webviewPanel, serialized, status);
+          let restored = false;
+          let attemptVersion = 0;
+          let pendingUnavailableRender: vscode.Disposable | undefined;
+          let activeWaitingListener: vscode.Disposable | undefined;
+          let activeViewStateListener: vscode.Disposable | undefined;
+          let resetListener: vscode.Disposable | undefined;
+          let disposeListener: vscode.Disposable | undefined;
+
+          const cancelPendingUnavailable = () => {
+            pendingUnavailableRender?.dispose();
+            pendingUnavailableRender = undefined;
           };
-          // While another window holds the data directory, the shell says why (the stage, no seconds).
-          const waiting = startup.onDidChangeWaiting((status) => {
-            renderInitializingIfVisible(status);
-          });
-          const startupViewState = webviewPanel.onDidChangeViewState(() => {
-            if (webviewPanel.visible) renderInitializingIfVisible(startup.waiting());
-          });
-          const startupDispose = webviewPanel.onDidDispose(() => {
-            disposed = true;
-            waiting.dispose();
-            startupViewState.dispose();
-          });
-          renderInitializingIfVisible(startup.waiting());
-          try {
-            const backendApp = await startup.wait().finally(() => waiting.dispose());
-            const options = await resolveRestoredPanelOptions(backendApp, serialized);
-            startupFinished = true;
-            startupViewState.dispose();
-            if (disposed) {
-              startupDispose.dispose();
+          const clearAttemptListeners = () => {
+            activeWaitingListener?.dispose();
+            activeWaitingListener = undefined;
+            activeViewStateListener?.dispose();
+            activeViewStateListener = undefined;
+          };
+          const disposeAll = () => {
+            cancelPendingUnavailable();
+            clearAttemptListeners();
+            resetListener?.dispose();
+            resetListener = undefined;
+            disposeListener?.dispose();
+            disposeListener = undefined;
+          };
+
+          const runRestoreAttempt = async (): Promise<void> => {
+            if (disposed || restored) return;
+            const version = ++attemptVersion;
+            // Cancel any deferred error rendering from a previous failed attempt immediately so
+            // focusing a background tab after startup.retry() never paints a stale error page.
+            cancelPendingUnavailable();
+            clearAttemptListeners();
+            let attemptFinished = false;
+            const unrendered = Symbol('unrendered');
+            let lastRenderedWaiting: ApplicationStartupWaiting | undefined | typeof unrendered = unrendered;
+            const renderInitializingIfVisible = (status: ApplicationStartupWaiting | undefined) => {
+              if (disposed || restored || attemptFinished || attemptVersion !== version || !webviewPanel.visible) return;
+              if (lastRenderedWaiting === status) return;
+              lastRenderedWaiting = status;
+              MainPanel.renderInitializing(webviewPanel, serialized, status);
+            };
+            // While another window holds the data directory, the shell says why (the stage, no seconds).
+            activeWaitingListener = startup.onDidChangeWaiting((status) => {
+              renderInitializingIfVisible(status);
+            });
+            activeViewStateListener = webviewPanel.onDidChangeViewState(() => {
+              if (webviewPanel.visible) renderInitializingIfVisible(startup.waiting());
+            });
+            renderInitializingIfVisible(startup.waiting());
+            let backendApp: ApplicationFacade;
+            try {
+              backendApp = await startup.wait();
+            } catch (error) {
+              attemptFinished = true;
+              if (attemptVersion === version) clearAttemptListeners();
+              if (disposed || restored || attemptVersion !== version) return;
+              pendingUnavailableRender = MainPanel.renderUnavailableWhenVisible(
+                webviewPanel,
+                error instanceof Error ? error.message : String(error)
+              );
               return;
+            } finally {
+              if (attemptVersion === version) {
+                activeWaitingListener?.dispose();
+                activeWaitingListener = undefined;
+              }
             }
-            await MainPanel.restoreConversationPanel(
-              webviewPanel,
-              context.extensionUri,
-              backendApp,
-              options,
-              () => disposed
-            );
-            startupDispose.dispose();
-          } catch (error) {
-            startupFinished = true;
-            waiting.dispose();
-            startupViewState.dispose();
-            startupDispose.dispose();
-            if (disposed) return;
-            MainPanel.renderUnavailableWhenVisible(
-              webviewPanel,
-              error instanceof Error ? error.message : String(error)
-            );
-          }
+            if (disposed || restored || attemptVersion !== version) return;
+            try {
+              const options = await resolveRestoredPanelOptions(backendApp, serialized);
+              attemptFinished = true;
+              if (disposed || restored || attemptVersion !== version) return;
+              clearAttemptListeners();
+              cancelPendingUnavailable();
+              await MainPanel.restoreConversationPanel(
+                webviewPanel,
+                context.extensionUri,
+                backendApp,
+                options,
+                () => disposed
+              );
+              restored = true;
+              disposeAll();
+            } catch (error) {
+              attemptFinished = true;
+              if (attemptVersion === version) clearAttemptListeners();
+              if (disposed || restored || attemptVersion !== version) return;
+              console.warn('[LimCode] Failed to restore panel after Runtime startup.', error);
+              const message = error instanceof Error ? error.message : String(error);
+              pendingUnavailableRender = MainPanel.renderRestoreNoticeWhenVisible(webviewPanel, message);
+              resetListener?.dispose();
+              resetListener = undefined;
+            }
+          };
+
+          disposeListener = webviewPanel.onDidDispose(() => {
+            disposed = true;
+            disposeAll();
+          });
+          resetListener = startup.onDidReset?.(() => {
+            if (disposed || restored) return;
+            void runRestoreAttempt();
+          });
+
+          await runRestoreAttempt();
         }
       })
     );
@@ -363,10 +420,21 @@ export class MainPanel {
     panel.webview.html = getUnavailableWebviewHtml(message);
   }
 
-  private static renderUnavailableWhenVisible(panel: vscode.WebviewPanel, message: string): void {
+  private static renderUnavailableWhenVisible(panel: vscode.WebviewPanel, message: string): vscode.Disposable {
+    return MainPanel.renderWhenVisible(panel, () => MainPanel.renderUnavailable(panel, message));
+  }
+
+  private static renderRestoreNoticeWhenVisible(panel: vscode.WebviewPanel, message: string): vscode.Disposable {
+    return MainPanel.renderWhenVisible(panel, () => {
+      panel.webview.options = { enableScripts: false };
+      panel.webview.html = getRestoredTabNoticeHtml(message);
+    });
+  }
+
+  private static renderWhenVisible(panel: vscode.WebviewPanel, render: () => void): vscode.Disposable {
     if (panel.visible) {
-      MainPanel.renderUnavailable(panel, message);
-      return;
+      render();
+      return { dispose: () => undefined };
     }
     let settled = false;
     let viewStateListener: vscode.Disposable | undefined;
@@ -381,8 +449,9 @@ export class MainPanel {
     viewStateListener = panel.onDidChangeViewState(() => {
       if (settled || !panel.visible) return;
       cleanup();
-      MainPanel.renderUnavailable(panel, message);
+      render();
     });
+    return { dispose: cleanup };
   }
 
   private static renderInitializing(
@@ -762,14 +831,14 @@ async function resolveRestoredPanelOptions(
 ): Promise<MainPanelOptions> {
   if (panelKind(options) !== 'chat') return options;
   await backendApp.waitUntilHydrated();
-  if (options.conversationId && !await backendApp.conversationExists(options.conversationId)) {
-    throw new Error('当前工作区中找不到这个对话。它可能属于其他工作区，或已被删除；请打开原工作区后重试。');
-  }
-  if (options.conversationId) {
+  if (options.conversationId && await backendApp.conversationExists(options.conversationId)) {
     return {
       ...options,
       title: backendApp.getConversationDisplayTitle(options.conversationId)
     };
+  }
+  if (options.conversationId) {
+    console.info(`[LimCode] Restored conversation ${options.conversationId} no longer exists; falling back to default conversation.`);
   }
   const existing = backendApp.getConversationHistoryEntries()[0];
   const conversationId = existing?.id ?? await backendApp.createConversation();
@@ -926,3 +995,64 @@ export function conversationRecoveryWaitingMessage(result: ConversationRecoveryR
   if (result?.status === 'eligibility_unknown') return `${EXTENSION_BRAND}：${result.message}`;
   return undefined;
 }
+
+function getRestoredTabNoticeHtml(message: string): string {
+  return /* html */ `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${escapeHtml(EXTENSION_BRAND)}</title>
+  <style>
+    html, body {
+      min-height: 100%;
+      margin: 0;
+      color: var(--vscode-foreground, #d4d4d4);
+      background: var(--vscode-editor-background, #1e1e1e);
+      font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif);
+    }
+    main { box-sizing: border-box; max-width: 680px; margin: 0 auto; padding: 28px 22px; }
+    .eyebrow {
+      color: var(--vscode-descriptionForeground, #a0a0a0);
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+    h1 { margin: 8px 0 10px; font-size: 18px; line-height: 1.35; }
+    p { color: var(--vscode-descriptionForeground, #a0a0a0); line-height: 1.55; }
+    pre {
+      margin: 16px 0 0;
+      padding: 12px;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+      color: var(--vscode-foreground, #d4d4d4);
+      background: var(--vscode-textCodeBlock-background, #181818);
+      border: 1px solid var(--vscode-panel-border, #454545);
+      border-radius: 5px;
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <main role="status">
+    <div class="eyebrow">${escapeHtml(EXTENSION_BRAND)}</div>
+    <h1>标签页未能恢复</h1>
+    <p>运行时已启动，但此旧标签页未能恢复。你可以关闭此标签页，并从侧边栏重新打开或新建对话。</p>
+    <pre>${escapeHtml(message)}</pre>
+  </main>
+</body>
+</html>`;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+

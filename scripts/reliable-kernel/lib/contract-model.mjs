@@ -1004,7 +1004,7 @@ function validateForeignHistory(root, authority, failures) {
     // Never finalized, never a migration source, fenced by its held claim, its objects copied (never linked).
     [mergeSource, "if (isForeignCandidate(candidate)) throw new TypeError('A foreign history root is never finalized.');"],
     [mergeSource, "if (isForeignCandidate(candidate)) throw new TypeError('A data-root migration has no foreign sources.');"],
-    [mergeSource, '? candidate.hold.fence(body) : withRuntimeMaintenance(binding.paths, body);'],
+    [mergeSource, '? candidate.hold.fence(body) : withRuntimeMaintenance(binding.paths, body, wait);'],
     [mergeSource, 'verified, verifyOnly, exclusions, signal: candidate.hold.signal, sourceObjects: candidate.hold.objects(candidate), freeSpace: options.freeSpace ?? freeSpace'],
     [mergeSource, "kind: 'blocked', code: 'runtime-data-set-merge-foreign-old-copy',"],
     [mergeSource, "kind: 'blocked', code: 'runtime-data-set-merge-foreign-unfinished-work',"],
@@ -1076,7 +1076,7 @@ function validateDeletedConversations(root, failures) {
     // Closures survive a new incarnation; an interrupted foreign commit converges without its root.
     [ledger, 'const { mergedInto, formerMergedInto } = carriedConversations(previous, record.source);'],
     [merge, 'const local = foreign ? undefined : await resolveVscodeRuntimeDataSet(paths, candidateId);'],
-    [merge, 'if (!await convergeInterruptedCommit(storagePaths, target, source, report)) continue;'],
+    [merge, 'if (!await convergeInterruptedCommit(storagePaths, target, source, report, options.signal)) continue;'],
     [cleanup, 'const pending = await foreignMergePending(input.configurationRootPath, found.id);'],
     [cleanup, 'const pending=await foreignMergePending(configurationRootPath,proof.root.id);'],
     // A migration that left conversations out keeps that data set in the old directory.

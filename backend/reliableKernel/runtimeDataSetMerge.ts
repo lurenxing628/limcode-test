@@ -66,8 +66,9 @@ copyForeignRuntimeSqliteFiles,heldDatabaseFiles,locatedSnapshotBinding,openPacke
 import { readRuntimeHistorySettlementConsent,recordRuntimeHistorySettlementConsent,recordRuntimeHistorySettlementConsents } from './runtimeHistoryConvergence';
 import { readRuntimeHistoryPending,readRuntimeHistoryPendingRecord,readRuntimeHistoryResidual,readRuntimeHistoryResidualRecord,removeRuntimeHistoryPending,removeRuntimeHistoryResidual,writeRuntimeHistoryResidual,type RuntimeHistoryResidual } from './runtimeHistoryRegistry';
 import {
-assertRuntimeHostsOffline,isRuntimeHostsActiveError,withRuntimeDataRootAdmission,withRuntimeMaintenance,
-withRuntimeMaintenanceActivity
+assertRuntimeHostsOffline,isRuntimeDataRootAdmissionHeld,isRuntimeHostsActiveError,isRuntimeMaintenanceHeld,
+withRuntimeDataRootAdmission,withRuntimeMaintenance,withRuntimeMaintenanceActivity,
+type RuntimeClaimWaitOptions,type RuntimeMaintenanceActivity
 } from './runtimeHostControl';
 import type { LocatedRuntimeRoot } from './runtimeLocatedRoot';
 import { MergeAggregatePreflight } from './runtimeMergeAggregatePreflight';
@@ -83,7 +84,7 @@ RuntimeMergeRecordUnreadableError
 import { reusableRuntimeMergeRefusal } from './runtimeMergeValidation';
 import { auditRuntimeSnapshot,RuntimeSnapshotAuditError,type RuntimeSnapshotAudit } from './runtimeSnapshotAudit';
 import {
-assertNoSymbolicPath,createRuntimeDataSetDatabaseSnapshot,requireCompleteRuntimeDataSet,
+assertNoSymbolicPath,copyRuntimeDataSetDatabase,createRuntimeDataSetDatabaseSnapshot,requireCompleteRuntimeDataSet,
 type RuntimeDataSetDatabaseSnapshot
 } from './runtimeStorageInspection';
 import { RUNTIME_DOMAIN_SCHEMAS } from './schema/domainManifest';
@@ -226,6 +227,8 @@ export type RuntimeDataSetMergeFaultPoint =
   | 'after-row-commit';
 
 export interface RuntimeDataSetMergeOptions {
+  /** Cancels in-flight upgrades, snapshot audits, foreign claims, copies and content reads. */
+  signal?: AbortSignal;
   isRuntimeIdle?(): Promise<boolean>;
   settleSourceWork?(authority: RootAuthority, excludedConversationIds?: ReadonlySet<string>): Promise<RelocatedWorkSettlementResult>;
   confirmSettlement?(input: RuntimeMergeSettlementRequest): Promise<boolean>;
@@ -572,6 +575,20 @@ class MergedMeanwhile extends Error {
 }
 
 /**
+ * Thrown when a maintenance-only check detects source changes so the caller releases maintenance
+ * first and settles mergedMeanwhile under configuration admission without inverting lock order.
+ */
+class SourceChangedDuringMaintenance extends Error {
+  public constructor(public readonly foreign: boolean) {
+    super('source changed during maintenance');
+  }
+}
+
+function waitOptions(signal?: AbortSignal): RuntimeClaimWaitOptions | undefined {
+  return signal ? { signal } : undefined;
+}
+
+/**
  * Merges pending historical data sets of this configuration root into the open selected Runtime.
  * From before this version: every other data set (workspace scopes and the fixed root) is merged
  * once. Data sets the user switched away from in this version, and sources already merged once,
@@ -683,11 +700,13 @@ export async function mergeHistoricalDataSetsOnline(
     await settle(source, again);
   }
   await settleTargetBackup(target, { keep: earlierBackup }).catch(() => undefined);
-  await withRuntimeDataRootAdmission(storagePaths.globalStoragePath, async () => {
-    if (sources.length > 0) await pruneRuntimeDataSetMergeCommits(storagePaths);
-    // A large-merge preparation of a window that is gone holds nothing any more, nor the target backup it took.
-    await pruneMergePreparations(storagePaths);
-  }).catch(() => undefined);
+  if (keepGoing()) {
+    await withRuntimeDataRootAdmission(storagePaths.globalStoragePath, async () => {
+      if (sources.length > 0) await pruneRuntimeDataSetMergeCommits(storagePaths);
+      // A large-merge preparation of a window that is gone holds nothing any more, nor the target backup it took.
+      await pruneMergePreparations(storagePaths);
+    }, waitOptions(options.signal)).catch(() => undefined);
+  }
   return report;
 }
 
@@ -752,119 +771,126 @@ async function pickSources(
   const streamedRows = options.sizeLimits?.streamedRows ?? RUNTIME_DATA_SET_STREAMED_MERGE_MAX_ROWS;
   // Before anything is judged: a source merged into this target after this is another window's.
   const pickedAt = new Date().toISOString();
-  const picked = await withRuntimeDataRootAdmission(storagePaths.globalStoragePath, async () => {
-    const inspection = await inspectVscodeRuntimeDataSets(storagePaths);
-    const selected = inspection.candidates.filter((candidate) => candidate.selected);
-    if (selected.length !== 1 || !sameRuntimeDataSetIdentity(target.identity, selected[0])) return [];
-    report.targetCandidateId = selected[0].id;
-    const ledger = await readRuntimeDataSetMergeLedger(storagePaths);
-    const damage = await readRuntimeDataSetMergeRecordDamage(storagePaths);
-    const pendingHistory = await readRuntimeHistoryPending(storagePaths);
-    const residualHistory = await readRuntimeHistoryResidual(storagePaths);
-    const explicit = options.requested === true;
-    const picked: PickedSource[] = [];
-    for (const candidate of inspection.candidates) {
-      if (candidate.selected || !candidate.dataSetId || !candidate.rootInstanceId) continue;
-      const registration = pendingHistory.get(candidate.id);
-      const recorded = ledger.get(candidate.id);
-      const record = recorded && sameRuntimeDataSetIdentity(recorded.source, candidate) ? recorded : undefined;
-      const damaged = damage.get(runtimeDataSetMergeRecordName(candidate.id));
-      const source: PickedSource = {
-        id: candidate.id, candidate, requested: explicit, record, pendingAt: registration?.registeredAt,
-        // A recorded request only keeps its source pending (see RUNTIME_DATA_SET_MERGE_REQUEST_TTL_MS).
-        pending: registration !== undefined && (!registration.identity || sameRuntimeDataSetIdentity(registration.identity, candidate)),
-        // Whatever it is kept as or requested for, an interrupted commit (into any data set) converges first.
-        converge: interruptedCommit(record, target),
-        elsewhere: record?.state === 'committing' && !interruptedCommit(record, target),
+  let picked: PickedSource[];
+  try {
+    picked = await withRuntimeDataRootAdmission(storagePaths.globalStoragePath, async () => {
+      const inspection = await inspectVscodeRuntimeDataSets(storagePaths);
+      const selected = inspection.candidates.filter((candidate) => candidate.selected);
+      if (selected.length !== 1 || !sameRuntimeDataSetIdentity(target.identity, selected[0])) return [];
+      report.targetCandidateId = selected[0].id;
+      const ledger = await readRuntimeDataSetMergeLedger(storagePaths);
+      const damage = await readRuntimeDataSetMergeRecordDamage(storagePaths);
+      const pendingHistory = await readRuntimeHistoryPending(storagePaths);
+      const residualHistory = await readRuntimeHistoryResidual(storagePaths);
+      const explicit = options.requested === true;
+      const picked: PickedSource[] = [];
+      for (const candidate of inspection.candidates) {
+        if (candidate.selected || !candidate.dataSetId || !candidate.rootInstanceId) continue;
+        const registration = pendingHistory.get(candidate.id);
+        const recorded = ledger.get(candidate.id);
+        const record = recorded && sameRuntimeDataSetIdentity(recorded.source, candidate) ? recorded : undefined;
+        const damaged = damage.get(runtimeDataSetMergeRecordName(candidate.id));
+        const source: PickedSource = {
+          id: candidate.id, candidate, requested: explicit, record, pendingAt: registration?.registeredAt,
+          // A recorded request only keeps its source pending (see RUNTIME_DATA_SET_MERGE_REQUEST_TTL_MS).
+          pending: registration !== undefined && (!registration.identity || sameRuntimeDataSetIdentity(registration.identity, candidate)),
+          // Whatever it is kept as or requested for, an interrupted commit (into any data set) converges first.
+          converge: interruptedCommit(record, target),
+          elsewhere: record?.state === 'committing' && !interruptedCommit(record, target),
 
-      };
-      if (options.candidateIds && !options.candidateIds.includes(candidate.id)) {
-        // Its request stays with an interrupted commit: the commit may have happened (see below).
+        };
+        if (options.candidateIds && !options.candidateIds.includes(candidate.id)) {
+          // Its request stays with an interrupted commit: the commit may have happened (see below).
 
-        continue;
-      }
-      if (damaged && (damaged === 'newer' || !source.requested)) {
-        reportDamagedRecord(source, damaged, report);
-        continue;
-      }
-      // An estimate converges nothing: one into this target says so (estimateSource), one into another
-      // data set is judged on its record as it stands.
-      if (source.converge || source.elsewhere) {
+          continue;
+        }
+        if (damaged && (damaged === 'newer' || !source.requested)) {
+          reportDamagedRecord(source, damaged, report);
+          continue;
+        }
+        // An estimate converges nothing: one into this target says so (estimateSource), one into another
+        // data set is judged on its record as it stands.
+        if (source.converge || source.elsewhere) {
+          picked.push(source);
+          continue;
+        }
+        // Residuals wait for an explicit retry, including after an offline format upgrade.
+        const residual = residualHistory.get(candidate.id);
+        if (!source.requested && !source.pending && residual
+          && (!residual.identity || sameRuntimeDataSetIdentity(residual.identity, candidate))) continue;
+        // Only a fingerprint cached for the exact current files is used here: computing one reads the
+        // whole data set, which is done per source below, outside the admission.
+        const fingerprint = record ? await cachedRuntimeDataSetFingerprint(candidate).catch(() => undefined) ?? 'uncached' : undefined;
+        const selection = await selectSource(storagePaths, target, source, fingerprint, report, streamedRows, options.signal);
+        if (selection === 'skip') continue;
+        source.unjudged = selection === 'later';
         picked.push(source);
-        continue;
       }
-      // Residuals wait for an explicit retry, including after an offline format upgrade.
-      const residual = residualHistory.get(candidate.id);
-      if (!source.requested && !source.pending && residual
-        && (!residual.identity || sameRuntimeDataSetIdentity(residual.identity, candidate))) continue;
-      // Only a fingerprint cached for the exact current files is used here: computing one reads the
-      // whole data set, which is done per source below, outside the admission.
-      const fingerprint = record ? await cachedRuntimeDataSetFingerprint(candidate).catch(() => undefined) ?? 'uncached' : undefined;
-      const selection = await selectSource(storagePaths, target, source, fingerprint, report, streamedRows);
-      if (selection === 'skip') continue;
-      source.unjudged = selection === 'later';
-      picked.push(source);
-    }
-    // Foreign history roots are no data sets of this configuration root: only a recorded request names
-    // one (where it was found), and it is a source only as a kept data set is (on request). Nothing of
-    // the root itself is read under the admission: a record's fingerprint is judged 'later'.
-    for (const recorded of pendingHistory.values()) {
-      if (recorded.location.kind === 'local' || !recorded.identity) continue;
-      const identity = recorded.identity;
-      const found = ledger.get(recorded.id);
-      const record = found && sameRuntimeDataSetIdentity(found.source, identity) ? found : undefined;
-      const source: PickedSource = {
-        id: recorded.id, label: recorded.label ?? recorded.location.containerName, foreign: { location: recorded.location, label: recorded.label ?? recorded.location.containerName }, identity,
-        requested: explicit, record, pendingAt: recorded.registeredAt,
-        pending: true,
-        converge: interruptedCommit(found, target)
-      };
-      if (options.candidateIds && !options.candidateIds.includes(source.id)) {
-        // Its request stays with an interrupted commit: the commit may have happened (see below).
+      // Foreign history roots are no data sets of this configuration root: only a recorded request names
+      // one (where it was found), and it is a source only as a kept data set is (on request). Nothing of
+      // the root itself is read under the admission: a record's fingerprint is judged 'later'.
+      for (const recorded of pendingHistory.values()) {
+        if (recorded.location.kind === 'local' || !recorded.identity) continue;
+        const identity = recorded.identity;
+        const found = ledger.get(recorded.id);
+        const record = found && sameRuntimeDataSetIdentity(found.source, identity) ? found : undefined;
+        const source: PickedSource = {
+          id: recorded.id, label: recorded.label ?? recorded.location.containerName, foreign: { location: recorded.location, label: recorded.label ?? recorded.location.containerName }, identity,
+          requested: explicit, record, pendingAt: recorded.registeredAt,
+          pending: true,
+          converge: interruptedCommit(found, target)
+        };
+        if (options.candidateIds && !options.candidateIds.includes(source.id)) {
+          // Its request stays with an interrupted commit: the commit may have happened (see below).
 
-        continue;
-      }
-      const damaged = damage.get(runtimeDataSetMergeRecordName(source.id));
-      if (damaged && (damaged === 'newer' || !source.requested)) {
-        reportDamagedRecord(source, damaged, report);
-        continue;
-      }
-      if (source.converge) {
+          continue;
+        }
+        const damaged = damage.get(runtimeDataSetMergeRecordName(source.id));
+        if (damaged && (damaged === 'newer' || !source.requested)) {
+          reportDamagedRecord(source, damaged, report);
+          continue;
+        }
+        if (source.converge) {
+          picked.push(source);
+          continue;
+        }
+        const selection = await selectSource(storagePaths, target, source, record ? 'uncached' : undefined, report, streamedRows, options.signal);
+        if (selection === 'skip') continue;
+        source.unjudged = selection === 'later';
         picked.push(source);
-        continue;
       }
-      const selection = await selectSource(storagePaths, target, source, record ? 'uncached' : undefined, report, streamedRows);
-      if (selection === 'skip') continue;
-      source.unjudged = selection === 'later';
-      picked.push(source);
-    }
-    // An interrupted commit of a foreign root into this target converges from the ledger and the target
-    // alone: also after its request ran out or was removed, and wherever the root is now.
-    for (const record of ledger.values()) {
-      if (!interruptedCommit(record, target) || !(isForeignRuntimeHistoryId(record.candidateId) || record.candidateId.startsWith('migration:') || record.candidateId.startsWith('reset:')) || pendingHistory.has(record.candidateId)) continue;
-      if (options.candidateIds && !options.candidateIds.includes(record.candidateId)) continue;
-      picked.push({
-        id: record.candidateId, identity: { dataSetId: record.source.dataSetId, rootInstanceId: record.source.rootInstanceId },
-        requested: explicit, record, pending: false, converge: true
-      });
-    }
-    return picked;
-  });
+      // An interrupted commit of a foreign root into this target converges from the ledger and the target
+      // alone: also after its request ran out or was removed, and wherever the root is now.
+      for (const record of ledger.values()) {
+        if (!interruptedCommit(record, target) || !(isForeignRuntimeHistoryId(record.candidateId) || record.candidateId.startsWith('migration:') || record.candidateId.startsWith('reset:')) || pendingHistory.has(record.candidateId)) continue;
+        if (options.candidateIds && !options.candidateIds.includes(record.candidateId)) continue;
+        picked.push({
+          id: record.candidateId, identity: { dataSetId: record.source.dataSetId, rootInstanceId: record.source.rootInstanceId },
+          requested: explicit, record, pending: false, converge: true
+        });
+      }
+      return picked;
+    }, waitOptions(options.signal));
+  } catch (error) {
+    if (!keepGoing()) return { sources: [], pickedAt };
+    throw error;
+  }
   const sources: PickedSource[] = [];
   for (const source of picked) {
     if (source.converge) {
       // An estimate writes nothing: the commit converges in the next batch or preparation (a local
       // data set's estimate reports that it waits for it).
       if (!keepGoing()) break;
-      if (!await convergeInterruptedCommit(storagePaths, target, source, report)) continue;
+      if (!await convergeInterruptedCommit(storagePaths, target, source, report, options.signal)) continue;
       // A local data set whose commit proved to be none is judged as any other, on its record put back.
 
     }
     if (source.elsewhere) {
       if (!keepGoing()) break;
       try {
-        await convergeElsewhere(storagePaths, target, source.id);
+        await convergeElsewhere(storagePaths, target, source.id, options.signal);
       } catch (error) {
+        if (!keepGoing()) break;
         const refused = sourceOutcome(error, {});
         if (refused.kind === 'stopped') break;
         report.deferred.push({ candidateId: source.id, code: refused.code, message: refused.message, newly: true, requested: source.requested });
@@ -884,7 +910,7 @@ async function pickSources(
         fingerprint = source.foreign
           ? await withForeignMergeSignal(source, options.signal, async signal =>
             (await foreignHistoryMerge()).foreignHistoricalMergeFingerprint(storagePaths, source.id, source.foreign!, { signal }))
-          : source.record ? await localFingerprint(source.candidate!).catch(() => undefined) : undefined;
+          : source.record ? await localFingerprint(source.candidate!, options.signal).catch(() => undefined) : undefined;
       } catch (error) {
         if (!keepGoing()) break;
         if (error instanceof Outcome && error.outcome.code === 'runtime-data-set-merge-background-timeout') {
@@ -893,7 +919,12 @@ async function pickSources(
         }
       }
       if (!keepGoing()) break;
-      if (await selectSource(storagePaths, target, source, fingerprint, report, streamedRows) === 'skip') continue;
+      try {
+        if (await selectSource(storagePaths, target, source, fingerprint, report, streamedRows, options.signal) === 'skip') continue;
+      } catch (error) {
+        if (!keepGoing()) break;
+        throw error;
+      }
     }
     sources.push(source);
   }
@@ -949,10 +980,11 @@ async function convergeInterruptedCommit(
   paths: { globalStoragePath: string },
   target: TargetContext,
   source: PickedSource,
-  report: RuntimeDataSetMergeBatchResult
+  report: RuntimeDataSetMergeBatchResult,
+  signal?: AbortSignal
 ): Promise<boolean> {
   const outcome = await runSourceAttempt<{ kind: 'unsettled' }>(paths, target, source.id, { finalizeWork: false, requested: source.requested },
-    async (state) => await settledSource(paths, target, source.id, state, source.requested, source.label) ?? { kind: 'unsettled' });
+    async (state) => await settledSource(paths, target, source.id, state, source.requested, source.label, signal) ?? { kind: 'unsettled' }, {}, signal);
   source.converge = false;
   if (outcome.kind === 'stopped') return false;
   if (outcome.kind === 'unsettled') {
@@ -998,7 +1030,8 @@ async function selectSource(
   source: PickedSource,
   fingerprint: RuntimeDataSetFingerprint | 'uncached' | undefined,
   report: RuntimeDataSetMergeBatchResult,
-  streamedRows: number
+  streamedRows: number,
+  signal?: AbortSignal
 ): Promise<'work' | 'skip' | 'later'> {
   const { record, pendingAt, pending } = source;
   const reference: SourceRef = source.candidate ?? { id: source.id, ...source.identity, ...(source.label ? { label: source.label } : {}) };
@@ -1007,7 +1040,7 @@ async function selectSource(
     || (source.candidate !== undefined && record.formatUpgrade !== undefined
       && await runtimeDataSetMergeSourceUnchanged(source.candidate, record, fingerprint === 'uncached' ? undefined : fingerprint)));
   if ((record?.state === 'merged' || (record?.state === 'partial' && !source.requested)) && sameRuntimeDataSetIdentity(record.target, target.identity) && unchanged) {
-    const completed = await completeHistoricalMerge(paths, record, source.candidate);
+    const completed = await completeHistoricalMerge(paths, record, source.candidate, signal);
     if (!completed) return 'work';
     // An explicit request always hears back, also when there is nothing new.
     if (source.requested) report.merged.push({ ...unchangedResult(reference, target), alreadyMerged: true, ...(completed.state === 'partial' ? { excluded: completed.excluded } : {}) });
@@ -1126,9 +1159,10 @@ export async function precopyRuntimeDataSetCas(
         await removeSqliteFiles(staged);
       }
     } else {
-      // A source without a Runtime owner is copied under its offline claim. Neither the Runtime
-      // reader nor the packed reader ever opens the source's actual SQLite files.
-      const copied = await withRuntimeDataRootAdmission(candidate.configurationRootPath, () => withRuntimeMaintenance(binding.paths, async () => {
+      // A source without a Runtime owner is copied under its own offline maintenance claim (outside
+      // global configuration admission). Neither the Runtime reader nor the packed reader ever opens
+      // the source's actual SQLite files.
+      const copied = await withRuntimeMaintenance(binding.paths, async () => {
         await assertSourceIdle(candidate);
         if (!isDeepStrictEqual(await requireCompleteRuntimeDataSet(candidate), binding)) throw new SnapshotRaced();
         const held = await heldDatabaseFiles(candidate.configurationRootPath, { except: binding.paths.databasePath });
@@ -1143,7 +1177,7 @@ export async function precopyRuntimeDataSetCas(
           finally { await copy.remove(); }
           throw error;
         }
-      }));
+      }, waitOptions(options.signal));
       sourceCopy = copied.copy;
       sourcePacked = copied.packed;
       snapshotPath = sourceCopy.databasePath;
@@ -1172,18 +1206,18 @@ export async function precopyRuntimeDataSetCas(
 }
 
 /**
- * Reads a data set other than the one this window has open (a private copy of its files) under the
- * configuration admission and that data set's maintenance claim: every opener of it in this
- * process (merge finalization, upgrade, read-only history) holds them, and copying files this
- * process has open in SQLite would release its POSIX locks on them.
+ * Reads a data set other than the one this window has open (a private copy of its files) under
+ * that data set's own maintenance claim (outside global configuration admission): every opener of
+ * it in this process (merge finalization, upgrade, read-only history) holds that claim, and copying
+ * files this process has open in SQLite would release its POSIX locks on them.
  */
 export async function withRuntimeDataSetReadClaims<T>(
-  paths: { globalStoragePath: string },
+  _paths: { globalStoragePath: string },
   candidate: VscodeRuntimeDataSetCandidate,
-  read: () => Promise<T>
+  read: () => Promise<T>,
+  options?: { signal?: AbortSignal }
 ): Promise<T> {
-  return withRuntimeDataRootAdmission(path.resolve(paths.globalStoragePath),
-    async () => withRuntimeMaintenance((await requireCompleteRuntimeDataSet(candidate)).paths, read));
+  return withRuntimeMaintenance((await requireCompleteRuntimeDataSet(candidate)).paths, read, waitOptions(options?.signal));
 }
 
 /**
@@ -1265,11 +1299,11 @@ async function mergeOneSource(
   return runSourceAttempt(paths, target, candidateId, mode, (state) => mode.migration
     // A migration keeps the configuration root closed throughout: no Host registers meanwhile.
     ? withRuntimeDataRootAdmission(paths.globalStoragePath,
-      () => mergeSource(paths, target, candidateId, options, mode, state, keepGoing))
+      () => mergeSource(paths, target, candidateId, options, mode, state, keepGoing), waitOptions(options.signal))
     : mergeSource(paths, target, candidateId, options, mode, state, keepGoing).catch(error => {
       if (options.signal?.aborted) throw new StopRequested();
       throw error;
-    }));
+    }), {}, options.signal);
 }
 
 /**
@@ -1298,7 +1332,7 @@ async function mergePickedSource(
         (state) => mergeSource(paths, target, source.id, options, mode, state, keepGoing).catch(error => {
           if (options.signal?.aborted) throw new StopRequested();
           throw error;
-        }), { foreign: hold });
+        }), { foreign: hold }, options.signal);
     } finally { await hold.release(); }
   }).catch(error => options.signal?.aborted ? { kind: 'stopped' as const } : sourceOutcome(error, {}));
 }
@@ -1334,20 +1368,26 @@ async function runSourceAttempt<Prepared extends { kind: string } = never>(
   candidateId: string,
   mode: SourceMode,
   attempt: (state: SourceProgress) => Promise<SourceOutcome | Prepared>,
-  state: SourceProgress = {}
+  state: SourceProgress = {},
+  signal?: AbortSignal
 ): Promise<SourceOutcome | Prepared> {
   let outcome: SourceOutcome | Prepared;
   try {
     outcome = await attempt(state);
   } catch (error) {
-    outcome = sourceOutcome(error, state);
+    const normalized = signal?.aborted && !(error instanceof Outcome) && !(error instanceof MergedMeanwhile) && !(error instanceof StopRequested)
+      ? new StopRequested()
+      : error;
+    outcome = sourceOutcome(normalized, state);
     // A deferral (the source changed, or anything unexpected) is no outcome when another window
     // merged the source into this target since this batch picked it.
-    const meanwhile = error instanceof MergedMeanwhile ? error.result
-      : outcome.kind === 'deferred' ? await mergedMeanwhile(paths, target, candidateId, mode, state).catch(() => undefined) : undefined;
+    const meanwhile = normalized instanceof MergedMeanwhile ? normalized.result
+      : outcome.kind === 'deferred' && !signal?.aborted
+        ? await mergedMeanwhile(paths, target, candidateId, mode, state, signal).catch(() => undefined)
+        : undefined;
     if (meanwhile) outcome = { kind: 'current', result: meanwhile };
     if ((outcome.kind === 'failed' || outcome.kind === 'blocked') && !state.recorded && !mode.migration) {
-      await recordRefusal(paths, target, candidateId, outcome, state).catch(() => undefined);
+      await recordRefusal(paths, target, candidateId, outcome, state, signal).catch(() => undefined);
     }
   }
   // Closed work stays on record until an outcome that says so (see RuntimeDataSetMergeFinalization):
@@ -1391,6 +1431,8 @@ interface SourceProgress {
   finalized?: {
     turnIds: string[]; intentIds: string[]; turns: number; intents: number; sourceBackupPath: string; complete: boolean; earlier?: boolean; settlement?: RelocatedWorkSettlementCounts;
   };
+  /** Earliest timestamp of this finalization attempt, used to reject writing back after a concurrent merge. */
+  finalizedSince?: string;
   /** Conversations the plan leaves out (see skippedRows), counted per deleted conversation. */
   excluded?: RuntimeDataSetMergeExcludedConversation[];
   exclusions?: RuntimeMergeConversationExclusions;
@@ -1467,13 +1509,14 @@ async function recordRefusal(
   target: TargetContext,
   candidateId: string,
   outcome: Refusal,
-  state: SourceProgress
+  state: SourceProgress,
+  signal?: AbortSignal
 ): Promise<void> {
   const candidate = await sourceCandidate(paths, candidateId, state);
   const databasePath = isForeignCandidate(candidate)
     ? candidate.root.located.databasePath : (await requireCompleteRuntimeDataSet(candidate)).paths.databasePath;
   if (state.files !== undefined && await runtimeDataSetFileState(databasePath) !== state.files) return;
-  const source = state.fingerprint ?? await sourceFingerprint(candidate);
+  const source = state.fingerprint ?? await sourceFingerprint(candidate, signal);
   await withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
     const current = (await readRuntimeDataSetMergeLedger(paths)).get(candidateId);
     // An interrupted commit (into any data set) is converged, never recorded over.
@@ -1491,7 +1534,7 @@ async function recordRefusal(
       : outcome.kind === 'failed'
         ? { candidateId, state: 'failed', source, code: outcome.code, message: outcome.message }
         : { candidateId, state: 'blocked', source, target: target.identity, code: outcome.code, message: outcome.message });
-  });
+  }, waitOptions(signal));
 }
 
 async function mergeSource(
@@ -1518,10 +1561,10 @@ async function mergeSource(
         sourceBackupPath: earlier.sourceBackupPath, complete: earlier.complete, earlier: true, settlement: earlier.settlement
       };
     }
-    const settled = await settledSource(paths, target, candidateId, state, mode.requested);
+    const settled = await settledSource(paths, target, candidateId, state, mode.requested, undefined, options.signal);
     if (settled) return settled;
   }
-  const { candidate, binding } = await resolveSource(paths, target, candidateId, mode, state);
+  const { candidate, binding } = await resolveSource(paths, target, candidateId, mode, state, options.signal);
   // Conversations earlier merges of this source inserted here, and every one the user deleted here
   // (a migration's target too): the ones absent here now are left out.
   const merged = await recordedConversations(paths, target, candidate);
@@ -1601,7 +1644,7 @@ async function mergeSource(
       if (state.finalized) {
         countFinalized(taken.snapshot.database, state.finalized);
         state.finalized.complete &&= !state.unsettledConversationIds?.length;
-        await rememberFinalized(paths, candidate, state.finalized);
+        await rememberFinalized(paths, target, candidate, state.finalized, state.finalizedSince, waitOptions(options.signal));
       }
       state.workPresent = taken.audit.unfinishedWork!.refused.length > 0 || hasFinalizableWork(taken.audit.unfinishedWork!);
       stopIfAsked();
@@ -1630,7 +1673,7 @@ async function mergeSource(
       paths, target, candidate, binding, plan, cas, state, options, mode, stopIfAsked
     );
     if (!size.oversized) return await commit();
-    return await commitExclusively(paths, target, candidateId, size.rows, state, mode, options.coordinateOversized!, commit);
+    return await commitExclusively(paths, target, candidateId, size.rows, state, mode, options.coordinateOversized!, commit, options.signal);
   } finally {
     verifiedCache?.close();
     state.exclusions?.close();
@@ -1720,7 +1763,8 @@ async function settledSource(
   candidateId: string,
   state: SourceProgress,
   requested = false,
-  label: string | undefined = state.foreign?.label
+  label: string | undefined = state.foreign?.label,
+  signal?: AbortSignal
 ): Promise<SourceOutcome | undefined> {
   const foreign = state.foreign !== undefined || isForeignRuntimeHistoryId(candidateId) || candidateId.startsWith('migration:') || candidateId.startsWith('reset:');
   const recorded = (await readRuntimeDataSetMergeLedger(paths)).get(candidateId);
@@ -1730,11 +1774,11 @@ async function settledSource(
     const candidate = await sourceCandidate(paths, candidateId, state);
     if (!isForeignCandidate(candidate) && recorded.formatUpgrade
       && await runtimeDataSetMergeSourceUnchanged(candidate, recorded)) {
-      return { kind: 'current', result: await currentResult(paths, candidate, target, state) };
+      return { kind: 'current', result: await currentResult(paths, candidate, target, state, signal) };
     }
-    const fingerprint = await sourceFingerprint(candidate).catch(() => undefined);
+    const fingerprint = await sourceFingerprint(candidate, signal).catch(() => undefined);
     return sameRuntimeDataSetIdentity(recorded.source, candidate) && sameRuntimeDataSetFingerprint(recorded.source, fingerprint)
-      ? { kind: 'current', result: await currentResult(paths, candidate, target, state) } : undefined;
+      ? { kind: 'current', result: await currentResult(paths, candidate, target, state, signal) } : undefined;
   }
   // Converged when the batch picked it (convergeElsewhere); found only now (another window's), it waits.
   if (recorded?.state === 'committing' && !sameRuntimeDataSetIdentity(recorded.target, target.identity)) throw new Outcome(COMMIT_ELSEWHERE);
@@ -1782,7 +1826,7 @@ async function settledSource(
       ...unchangedResult(candidate, target), insertedRows, reusedRows, insertedConversations: committed.length,
       recoveredCommit: true, ...(record.excluded?.length ? { excluded: record.excluded } : {}), ...await takeFinalized(paths, candidate, state).catch(() => finalizedResult(state))
     } };
-  });
+  }, waitOptions(signal));
 }
 
 /**
@@ -1796,11 +1840,13 @@ async function settledSource(
 async function convergeElsewhere(
   paths: { globalStoragePath: string },
   target: TargetContext,
-  candidateId: string
+  candidateId: string,
+  signal?: AbortSignal
 ): Promise<void> {
-  await withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
+  // Phase 1: short admission to read the committing ledger record and locate the other root.
+  const plan = await withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
     const record = (await readRuntimeDataSetMergeLedger(paths)).get(candidateId);
-    if (record?.state !== 'committing' || sameRuntimeDataSetIdentity(record.target, target.identity)) return;
+    if (record?.state !== 'committing' || sameRuntimeDataSetIdentity(record.target, target.identity)) return undefined;
     const inspection = await inspectVscodeRuntimeDataSets(paths);
     const there = inspection.candidates.find((dataSet) => !dataSet.selected && sameRuntimeDataSetIdentity(record.target, dataSet));
     if (!there) {
@@ -1810,45 +1856,65 @@ async function convergeElsewhere(
       }
       await restoreLedgerRecord(paths, candidateId, record.replaced);
       await removeRuntimeDataSetMergeCommit(paths, record.commitId).catch(() => undefined);
-      return;
+      return undefined;
     }
-    const committed = await (async () => {
-      await assertSourceIdle(there);
-      const binding = await requireCompleteRuntimeDataSet(there);
-      return withRuntimeMaintenance(binding.paths, async () => {
-        const copy = await createRuntimeDataSetDatabaseSnapshot(there, binding);
-        try {
-          const key = copy.database.prepare('SELECT source_key FROM command_receipt WHERE id = ?').pluck().get(mergeCommitMarkerId(record.commitId));
-          if (key !== `${MERGE_COMMIT_MARKER_KEY}${record.commitId}`) return undefined;
-          const commit = await readRuntimeDataSetMergeCommit(paths, record.commitId).catch((error: unknown) => {
-            if (error instanceof SyntaxError) return undefined;
-            throw error;
-          });
-          const conversations = (commit?.rows ?? []).filter(([domain]) => domain === 'Conversation').map(([, id]) => id);
-          const present = copy.database.prepare('SELECT 1 FROM conversation WHERE id = ?').pluck();
-          return { commit, conversations, present: conversations.filter((id) => present.get(id) !== undefined) };
-        } finally {
-          await closeSnapshot(copy);
-        }
-      });
-    })().catch((error: unknown) => {
-      // In use (a Host, an old window), unreadable, no room for the copy: that commit stays unknown.
+    const binding = await requireCompleteRuntimeDataSet(there).catch((error: unknown) => {
       console.warn('[LimCode] 这个库上次合并到的另一个历史库读不出或正在使用，确认不了那次合并的结果，先不合并。', error instanceof Error ? error.message : error);
       throw new Outcome(COMMIT_ELSEWHERE);
     });
+    return { record, there, binding };
+  }, waitOptions(signal));
+  if (!plan) return;
+
+  // Phase 2: hold only the other root's maintenance claim to copy its snapshot and inspect the commit marker.
+  const committed = await withRuntimeMaintenance(plan.binding.paths, async () => {
+    const currentThere = await resolveVscodeRuntimeDataSet(paths, plan.there.id);
+    if (currentThere.selected || !sameRuntimeDataSetIdentity(plan.record.target, currentThere)) {
+      throw new Error('The target data set changed while verifying an interrupted commit.');
+    }
+    await assertSourceIdle(currentThere);
+    const binding = await requireCompleteRuntimeDataSet(currentThere);
+    const copy = await createRuntimeDataSetDatabaseSnapshot(currentThere, binding);
+    try {
+      const key = copy.database.prepare('SELECT source_key FROM command_receipt WHERE id = ?').pluck().get(mergeCommitMarkerId(plan.record.commitId));
+      if (key !== `${MERGE_COMMIT_MARKER_KEY}${plan.record.commitId}`) return undefined;
+      const commit = await readRuntimeDataSetMergeCommit(paths, plan.record.commitId).catch((error: unknown) => {
+        if (error instanceof SyntaxError) return undefined;
+        throw error;
+      });
+      const conversations = (commit?.rows ?? []).filter(([domain]) => domain === 'Conversation').map(([, id]) => id);
+      const present = copy.database.prepare('SELECT 1 FROM conversation WHERE id = ?').pluck();
+      return { commit, conversations, present: conversations.filter((id) => present.get(id) !== undefined) };
+    } finally {
+      await closeSnapshot(copy);
+    }
+  }, waitOptions(signal)).catch((error: unknown) => {
+    if (signal?.aborted) throw error;
+    // In use (a Host, an old window), unreadable, no room for the copy: that commit stays unknown.
+    console.warn('[LimCode] 这个库上次合并到的另一个历史库读不出或正在使用，确认不了那次合并的结果，先不合并。', error instanceof Error ? error.message : error);
+    throw new Outcome(COMMIT_ELSEWHERE);
+  });
+
+  // Phase 3: after releasing the other root's maintenance claim, briefly take admission to recheck and update the ledger.
+  await withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
+    const latest = (await readRuntimeDataSetMergeLedger(paths)).get(candidateId);
+    if (latest?.state !== 'committing' || latest.commitId !== plan.record.commitId
+      || !sameRuntimeDataSetIdentity(latest.target, plan.record.target)) {
+      return;
+    }
     if (!committed) {
-      await restoreLedgerRecord(paths, candidateId, record.replaced);
-      await removeRuntimeDataSetMergeCommit(paths, record.commitId).catch(() => undefined);
+      await restoreLedgerRecord(paths, candidateId, latest.replaced);
+      await removeRuntimeDataSetMergeCommit(paths, latest.commitId).catch(() => undefined);
       return;
     }
     await writeRuntimeDataSetMergeLedgerRecord(paths, {
-      candidateId, ...(record.excluded?.length ? { state: 'partial' as const, excluded: record.excluded } : { state: 'merged' as const }), source: record.source, target: record.target, mergedAt: new Date().toISOString(),
+      candidateId, ...(latest.excluded?.length ? { state: 'partial' as const, excluded: latest.excluded } : { state: 'merged' as const }), source: latest.source, target: latest.target, mergedAt: new Date().toISOString(),
       insertedRows: committed.commit?.insertedRows ?? 0, reusedRows: committed.commit?.reusedRows ?? 0,
       insertedConversations: committed.conversations.length, insertedConversationIds: committed.present,
-      ...(record.skippedConversations ? { skippedConversations: record.skippedConversations } : {})
+      ...(latest.skippedConversations ? { skippedConversations: latest.skippedConversations } : {})
     });
-    await removeRuntimeDataSetMergeCommit(paths, record.commitId).catch(() => undefined);
-  });
+    await removeRuntimeDataSetMergeCommit(paths, latest.commitId).catch(() => undefined);
+  }, waitOptions(signal));
 }
 
 const COMMIT_ELSEWHERE: Refusal = {
@@ -1868,7 +1934,8 @@ async function resolveSource(
   target: Pick<TargetContext, 'identity'> & Partial<Pick<TargetContext, 'configurationRootPath'>>,
   candidateId: string,
   mode: SourceMode,
-  state: SourceProgress
+  state: SourceProgress,
+  signal?: AbortSignal
 ): Promise<{ candidate: HistoricalMergeCandidate; binding: HistoricalRootBinding }> {
   const withRoot = (): Pick<TargetContext, 'identity' | 'configurationRootPath'> => {
     if (target.configurationRootPath === undefined) throw new TypeError('A merge into a data set names its configuration root.');
@@ -1909,9 +1976,11 @@ async function resolveSource(
     throw new Outcome({ kind: 'deferred', code: 'runtime-data-set-merge-upgrade-pending', message: '这份旧聊天记录还是已发布的旧格式，启动时会先在后台升级，之后才能估计。' });
   }
   if (epoch === 3 || epoch === 4 || epoch === 5 || epoch === 6) {
+    if (signal?.aborted) throw new StopRequested();
     const upgrade = await upgradeRuntimeDataSet(paths, {
       candidateId, expectedDataSetId: candidate.dataSetId, expectedRootInstanceId: candidate.rootInstanceId
-    }).catch(async (error: unknown) => {
+    }, signal ? { signal } : {}).catch(async (error: unknown) => {
+      if (signal?.aborted) throw new StopRequested();
       if (isRuntimeHostsActiveError(error)) throw new Outcome({ kind: 'deferred', code: 'runtime-hosts-active', message: '这个历史库正被旧版本窗口使用，关闭那个窗口后会自动合并。' });
       if (isTransientError(error)) throw new Outcome({ kind: 'deferred', code: errorCode(error), message: `升级这份已发布的旧格式时出错，稍后重试：${errorMessage(error)}` });
       // Recorded for the files as they are then: a failed attempt may itself have touched them.
@@ -2118,6 +2187,65 @@ function conflictRefusal(conflicts: { count: number; samples: readonly string[] 
   };
 }
 
+/**
+ * Acquires configuration admission before source maintenance (canonical lock order), runs `run`,
+ * and lets `run` release configuration admission as soon as offline opening/registration finishes
+ * while keeping source maintenance held for the rest of the offline settlement.
+ */
+async function withSourceMaintenanceReleasingAdmission<T>(
+  configurationRootPath: string,
+  paths: RuntimeRootPaths,
+  activity: RuntimeMaintenanceActivity,
+  signal: AbortSignal | undefined,
+  run: (handoff: { releaseAdmissionNow: () => Promise<void> }) => Promise<T>
+): Promise<T> {
+  const wait = waitOptions(signal);
+  let releaseAdmission!: () => void;
+  const readyToRelease = new Promise<void>((resolve) => { releaseAdmission = resolve; });
+  let markAdmissionReleased!: () => void;
+  const admissionReleased = new Promise<void>((resolve) => { markAdmissionReleased = resolve; });
+  let maintenance: Promise<T> | undefined;
+  let completed: { value: T } | undefined;
+  let admissionReleaseTriggered = false;
+  const releaseAdmissionNow = async (): Promise<void> => {
+    if (!admissionReleaseTriggered) {
+      admissionReleaseTriggered = true;
+      releaseAdmission();
+    }
+    await admissionReleased;
+  };
+  try {
+    await withRuntimeDataRootAdmission(configurationRootPath, () => withRuntimeMaintenanceActivity(activity, async () => {
+      maintenance = withRuntimeMaintenance(paths, () => withRuntimeMaintenanceActivity(activity, async () => {
+        try {
+          const value = await run({ releaseAdmissionNow });
+          completed = { value };
+          return value;
+        } finally {
+          if (!admissionReleaseTriggered) {
+            admissionReleaseTriggered = true;
+            releaseAdmission();
+          }
+        }
+      }), wait);
+      await Promise.race([readyToRelease, maintenance.then(() => undefined, () => undefined)]);
+    }), wait);
+  } catch (error) {
+    if (!maintenance) throw error;
+    // The maintenance task owns its result after handoff; a release failure must still join that task.
+    console.warn('[LimCode] 历史合并收尾释放全局准入锁失败，继续等待来源维护操作完成。', error);
+  } finally {
+    markAdmissionReleased();
+  }
+  try {
+    return await maintenance!;
+  } catch (error) {
+    if (!completed) throw error;
+    console.warn('[LimCode] 历史合并收尾已完成，但释放来源维护锁失败。', error);
+    return completed.value;
+  }
+}
+
 /** Backs up the source and closes its finalizable work, under its maintenance claim. */
 async function finalizeSource(
   paths: { globalStoragePath: string },
@@ -2140,57 +2268,161 @@ async function finalizeSource(
       code: 'runtime-data-set-merge-settlement-consent-required', message: '这份旧数据有未结束的工作，等待确认按中止收尾。' });
     if (!await readRuntimeHistorySettlementConsent(paths, consent)) await recordRuntimeHistorySettlementConsent(paths, consent);
   }
-  // Windows opening meanwhile wait on the admission and say why (the source backup can take a while).
-  await withRuntimeDataRootAdmission(paths.globalStoragePath, () => withRuntimeMaintenance(binding.paths, () => withRuntimeMaintenanceActivity({
+  const finalizedSince = state.finalizedSince ??= mode.pickedAt ?? new Date().toISOString();
+  const wait = waitOptions(options.signal);
+  // Phase 1: hold only the source's maintenance claim to take its pre-finalization backup.
+  // Never acquire configuration admission inside this maintenance-only scope; if the source changed,
+  // exit maintenance first and settle mergedMeanwhile under admission afterwards.
+  let finalized: NonNullable<SourceProgress['finalized']>;
+  try {
+    finalized = await withRuntimeMaintenance(binding.paths, () => withRuntimeMaintenanceActivity({
+      operation: 'historical-merge-finalize', description: '备份并收尾要合并的旧聊天记录'
+    }, async () => {
+      await assertSourceUnchanged(paths, target, candidate, binding, state, mode, { deferMeanwhile: true });
+      stopIfAsked();
+      const sourceBackupPath = await backupSource(binding, options);
+      // Opening a crashed WAL source readonly in backupSource can recover or touch -wal/-shm sidecars;
+      // capture the post-backup file state while still holding source maintenance so Phase 3 still
+      // catches external changes without false-tripping on our own backup open.
+      state.files = await runtimeDataSetFileState(binding.paths.databasePath);
+      await fault(options, 'after-source-backup');
+      const earlier = state.finalized;
+      const record: NonNullable<SourceProgress['finalized']> = state.finalized = {
+        turnIds: [...new Set([...earlier?.turnIds ?? [], ...(state.settlementWork?.turnIds ?? work.turns.map((turn) => turn.turnId))])],
+        intentIds: [...new Set([...earlier?.intentIds ?? [], ...(state.settlementWork?.intentIds ?? work.intents.map((intent) => intent.intentId))])],
+        turns: earlier?.turns ?? 0,
+        intents: earlier?.intents ?? 0,
+        ...(earlier?.settlement ? { settlement: earlier.settlement } : {}),
+        // The oldest backup holds the source from before any of its work was closed.
+        sourceBackupPath: earlier?.sourceBackupPath ?? sourceBackupPath,
+        complete: false
+      };
+      return record;
+    }), wait);
+  } catch (error) {
+    if (error instanceof SourceChangedDuringMaintenance) {
+      await settleSourceChangedAfterMaintenance(paths, target, candidate, mode, state, options.signal);
+    }
+    throw error;
+  }
+
+  // Phase 2: after releasing source maintenance, briefly take admission to record the backup before
+  // closing anything so an interrupted settlement still preserves the pre-finalization backup.
+  await rememberFinalized(paths, target, candidate, finalized, finalizedSince, wait);
+
+  // Phase 3: acquire Admission -> Maintenance(S) in canonical order so opening the offline Runtime
+  // joins the already-held Admission without lock inversion, then release Admission immediately
+  // after RuntimeDatabase.open completes while retaining Maintenance(S) for the settlement body.
+  let settlementError: unknown;
+  let failed = false;
+  await withSourceMaintenanceReleasingAdmission(paths.globalStoragePath, binding.paths, {
     operation: 'historical-merge-finalize', description: '备份并收尾要合并的旧聊天记录'
-  }, async () => {
-    await assertSourceUnchanged(paths, target, candidate, binding, state, mode);
+  }, options.signal, async ({ releaseAdmissionNow }) => {
+    await assertSourceUnchanged(paths, target, candidate, binding, state, mode, { signal: options.signal });
     stopIfAsked();
     // Work in a data set the user switched away from in this version was interrupted there, not in an earlier version.
     const reason = MERGE_FINALIZATION_REASON;
-    const sourceBackupPath = await backupSource(binding, options);
-    await fault(options, 'after-source-backup');
-    const earlier = state.finalized;
-    const finalized: NonNullable<SourceProgress['finalized']> = state.finalized = {
-      turnIds: [...new Set([...earlier?.turnIds ?? [], ...(state.settlementWork?.turnIds ?? work.turns.map((turn) => turn.turnId))])],
-      intentIds: [...new Set([...earlier?.intentIds ?? [], ...(state.settlementWork?.intentIds ?? work.intents.map((intent) => intent.intentId))])],
-      turns: earlier?.turns ?? 0,
-      intents: earlier?.intents ?? 0,
-      ...(earlier?.settlement ? { settlement: earlier.settlement } : {}),
-      // The oldest backup holds the source from before any of its work was closed.
-      sourceBackupPath: earlier?.sourceBackupPath ?? sourceBackupPath,
-      complete: false
-    };
-    // On record before anything is closed: an attempt that ends without saying so leaves it for the next.
-    const remember = (): Promise<void> => rememberFinalized(paths, candidate, finalized);
-    await remember();
     // Counted in the source afterwards, also when a transition failed: never the planned numbers.
     const counted = (closed: { turns: number; intents: number }): void => { finalized.turns = closed.turns; finalized.intents = closed.intents; };
+    const authority = createVscodeRootAuthority(candidate);
+    const baseWithHostAdmission = authority.withRuntimeHostAdmission.bind(authority);
+    let openedUnderAdmission = false;
+    authority.withRuntimeHostAdmission = async <R>(operation: () => Promise<R>): Promise<R> => {
+      if (openedUnderAdmission) {
+        throw new Error('Historical merge settlement cannot re-acquire configuration admission after handoff.');
+      }
+      openedUnderAdmission = true;
+      try {
+        return await baseWithHostAdmission(operation);
+      } finally {
+        await releaseAdmissionNow();
+      }
+    };
     try {
       if (options.settleSourceWork) {
-        const result = await options.settleSourceWork(createVscodeRootAuthority(candidate), settlementSkippedConversationIds(state));
+        const result = await options.settleSourceWork(authority, settlementSkippedConversationIds(state));
         finalized.settlement = Object.fromEntries(Object.entries(result.counts).map(([key, value]) =>
           [key, value + (finalized.settlement?.[key as keyof RelocatedWorkSettlementCounts] ?? 0)])) as unknown as RelocatedWorkSettlementCounts;
         const left = [...result.unsettled, ...result.live];
         state.unsettledConversationIds = [...new Set(left.map(item => item.conversationId))];
         if (left.some(item => !item.conversationId)) throw new Outcome({ kind: 'deferred', code: 'runtime-data-set-merge-settlement-unattributed', message: '收尾后有工作无法归属到对话，稍后重试。' });
-      } else await finalizeUnfinishedWork(createVscodeRootAuthority(candidate), work, { reason, count: finalized, onCounted: counted });
+      } else await finalizeUnfinishedWork(authority, work, { reason, count: finalized, onCounted: counted });
+      finalized.complete = !state.unsettledConversationIds?.length;
     } catch (error) {
-      await remember().catch(() => undefined);
-      throw error;
+      failed = true;
+      settlementError = error;
     }
-    finalized.complete = !state.unsettledConversationIds?.length;
-    await remember();
-  })));
+  });
+
+  // Phase 4: after releasing source maintenance, briefly take admission to persist finalization counts.
+  const phase4Wait: RuntimeClaimWaitOptions | undefined = options.signal?.aborted ? { refuseWhenHeld: true } : wait;
+  if (failed) {
+    await rememberFinalized(paths, target, candidate, finalized, finalizedSince, phase4Wait).catch(() => undefined);
+    throw settlementError;
+  }
+  await rememberFinalized(paths, target, candidate, finalized, finalizedSince, phase4Wait);
 }
 
-function rememberFinalized(paths: {globalStoragePath:string}, candidate: HistoricalMergeCandidate, finalized: NonNullable<SourceProgress['finalized']>): Promise<void> {
-  return writeRuntimeDataSetMergeFinalization(paths, {
-    candidateId: candidate.id, source: { dataSetId: candidate.dataSetId!, rootInstanceId: candidate.rootInstanceId! },
-    turnIds: finalized.turnIds, intentIds: finalized.intentIds, turns: finalized.turns, intents: finalized.intents,
-    sourceBackupPath: finalized.sourceBackupPath, complete: finalized.complete,
-    ...(finalized.settlement ? { settlement: finalized.settlement } : {})
-  });
+function mergeSettlementCounts(
+  existing: RelocatedWorkSettlementCounts | undefined,
+  incoming: RelocatedWorkSettlementCounts | undefined
+): RelocatedWorkSettlementCounts | undefined {
+  if (!existing) return incoming ? { ...incoming } : undefined;
+  if (!incoming) return { ...existing };
+  const merged = { ...existing };
+  for (const key of Object.keys(existing) as Array<keyof RelocatedWorkSettlementCounts>) {
+    merged[key] = Math.max(existing[key], incoming[key] ?? 0);
+  }
+  return merged;
+}
+
+/**
+ * Persists `finalizations/<id>.json` under configuration admission: refuses to resurrect a record
+ * when the same source incarnation was already merged into the target, and monotonically merges
+ * with any existing same-identity record (keeping the earliest backup path, union of ids, max
+ * counts, and never regressing `complete: true` to `false`).
+ */
+function rememberFinalized(
+  paths: { globalStoragePath: string },
+  target: TargetContext,
+  candidate: HistoricalMergeCandidate,
+  finalized: NonNullable<SourceProgress['finalized']>,
+  finalizedSince?: string,
+  wait?: RuntimeClaimWaitOptions
+): Promise<void> {
+  return withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
+    const sourceIdentity: RuntimeDataSetIdentity = {
+      dataSetId: candidate.dataSetId!,
+      rootInstanceId: candidate.rootInstanceId!
+    };
+    const ledgerRecord = await readRuntimeDataSetMergeLedgerRecord(paths, candidate.id).catch(() => undefined);
+    if (ledgerRecord?.state === 'merged'
+      && sameRuntimeDataSetIdentity(ledgerRecord.source, sourceIdentity)
+      && sameRuntimeDataSetIdentity(ledgerRecord.target, target.identity)) {
+      const mergedConcurrently = finalizedSince !== undefined
+        && (ledgerRecord.mergedAt >= finalizedSince || ledgerRecord.updatedAt >= finalizedSince);
+      const unchangedMerged = !isForeignCandidate(candidate)
+        && await runtimeDataSetMergeSourceUnchanged(candidate, ledgerRecord).catch(() => false);
+      if (mergedConcurrently || unchangedMerged) return;
+    }
+    const existing = await readRuntimeDataSetMergeFinalization(paths, candidate).catch(() => undefined);
+    if (existing) {
+      finalized.turnIds = [...new Set([...existing.turnIds, ...finalized.turnIds])];
+      finalized.intentIds = [...new Set([...existing.intentIds, ...finalized.intentIds])];
+      finalized.turns = Math.max(existing.turns, finalized.turns);
+      finalized.intents = Math.max(existing.intents, finalized.intents);
+      finalized.sourceBackupPath = existing.sourceBackupPath;
+      finalized.complete = existing.complete || finalized.complete;
+      const mergedSettlement = mergeSettlementCounts(existing.settlement, finalized.settlement);
+      if (mergedSettlement) finalized.settlement = mergedSettlement;
+    }
+    await writeRuntimeDataSetMergeFinalization(paths, {
+      candidateId: candidate.id, source: sourceIdentity,
+      turnIds: finalized.turnIds, intentIds: finalized.intentIds, turns: finalized.turns, intents: finalized.intents,
+      sourceBackupPath: finalized.sourceBackupPath, complete: finalized.complete,
+      ...(finalized.settlement ? { settlement: finalized.settlement } : {})
+    });
+  }, wait);
 }
 
 /**
@@ -2206,9 +2438,40 @@ function countFinalized(source: Database.Database, finalized: NonNullable<Source
 }
 
 /**
+ * Called after releasing source maintenance when a maintenance-only unchanged check saw a change:
+ * takes configuration admission to settle `mergedMeanwhile` and classify the deferral without
+ * inverting `Admission -> Maintenance`.
+ */
+async function settleSourceChangedAfterMaintenance(
+  paths: { globalStoragePath: string },
+  target: TargetContext,
+  candidate: HistoricalMergeCandidate,
+  mode: SourceMode,
+  state: SourceProgress,
+  signal?: AbortSignal
+): Promise<never> {
+  await withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
+    const meanwhile = await mergedMeanwhile(paths, target, candidate.id, mode, state, signal);
+    if (meanwhile) throw new MergedMeanwhile(meanwhile);
+    if (isForeignCandidate(candidate)) {
+      throw new Outcome({ kind: 'deferred', code: 'runtime-data-set-merge-source-changed', message: '外来历史库在核验之后又有变化，稍后重试。' });
+    }
+    throw new Outcome({
+      kind: 'deferred', code: 'runtime-data-set-merge-source-changed',
+      message: await closedByAnotherWindow(paths, candidate, state)
+        ? '另一个窗口也在合并这个库，已先把库里中断的任务收尾（库因此有了变化），这次先不合并；稍后会再试。'
+        : '来源历史库在核验之后又有变化，稍后重试。'
+    });
+  }, waitOptions(signal));
+  throw new Outcome({ kind: 'deferred', code: 'runtime-data-set-merge-source-changed', message: '来源历史库在核验之后又有变化，稍后重试。' });
+}
+
+/**
  * Under the source's claim: no Host, same identity and pointer, and exactly the files that were
  * checked. Files changed because another window merged the source into this target since this batch
- * picked it (closing its work first) are that merge, not a reason to retry.
+ * picked it (closing its work first) are that merge, not a reason to retry. When called under
+ * source maintenance alone (without configuration admission), throws SourceChangedDuringMaintenance
+ * instead of acquiring admission inside maintenance.
  */
 async function assertSourceUnchanged(
   paths: { globalStoragePath: string },
@@ -2216,13 +2479,15 @@ async function assertSourceUnchanged(
   candidate: HistoricalMergeCandidate,
   binding: HistoricalRootBinding,
   state: SourceProgress,
-  mode: SourceMode
+  mode: SourceMode,
+  checkOptions?: { deferMeanwhile?: boolean; signal?: AbortSignal }
 ): Promise<void> {
   if (isForeignCandidate(candidate)) {
     // Under its held claim: located strictly again, the same root (pointer, recorded binding, epoch
     // manifest, every Host proven gone) with exactly the database files that were verified.
     if (await candidate.hold.unchanged(candidate, state.files)) return;
-    const meanwhile = await mergedMeanwhile(paths, target, candidate.id, mode, state);
+    if (checkOptions?.deferMeanwhile) throw new SourceChangedDuringMaintenance(true);
+    const meanwhile = await mergedMeanwhile(paths, target, candidate.id, mode, state, checkOptions?.signal);
     if (meanwhile) throw new MergedMeanwhile(meanwhile);
     throw new Outcome({ kind: 'deferred', code: 'runtime-data-set-merge-source-changed', message: '外来历史库在核验之后又有变化，稍后重试。' });
   }
@@ -2232,7 +2497,11 @@ async function assertSourceUnchanged(
   if (!sameRuntimeDataSetIdentity(current as RuntimeDataSetIdentity, candidate) || (current.selected && !mode.migration)
     || pointer?.rootGeneration !== binding.rootGeneration || pointer.pointerRevision !== binding.pointerRevision
     || await runtimeDataSetFileState(binding.paths.databasePath) !== state.files) {
-    const meanwhile = await mergedMeanwhile(paths, target, candidate.id, mode, state);
+    if (checkOptions?.deferMeanwhile
+      || (!isRuntimeDataRootAdmissionHeld(paths.globalStoragePath) && isRuntimeMaintenanceHeld(binding.paths))) {
+      throw new SourceChangedDuringMaintenance(false);
+    }
+    const meanwhile = await mergedMeanwhile(paths, target, candidate.id, mode, state, checkOptions?.signal);
     if (meanwhile) throw new MergedMeanwhile(meanwhile);
     throw new Outcome({
       kind: 'deferred', code: 'runtime-data-set-merge-source-changed',
@@ -2271,7 +2540,8 @@ async function mergedMeanwhile(
   target: TargetContext,
   candidateId: string,
   mode: SourceMode,
-  state: SourceProgress
+  state: SourceProgress,
+  signal?: AbortSignal
 ): Promise<RuntimeDataSetMergeResult | undefined> {
   if (mode.pickedAt === undefined || mode.migration) return undefined;
   const record = (await readRuntimeDataSetMergeLedger(paths)).get(candidateId);
@@ -2281,7 +2551,7 @@ async function mergedMeanwhile(
     ? { id: candidateId, dataSetId: record.source.dataSetId, rootInstanceId: record.source.rootInstanceId, label: state.foreign.label }
     : await resolveVscodeRuntimeDataSet(paths, candidateId);
   return sameRuntimeDataSetIdentity(record.source, candidate)
-    ? { ...await currentResult(paths, candidate, target, state), mergedByAnotherWindow: true } : undefined;
+    ? { ...await currentResult(paths, candidate, target, state, signal), mergedByAnotherWindow: true } : undefined;
 }
 
 /**
@@ -2305,15 +2575,16 @@ async function commitSource(
   stopIfAsked: () => void
 ): Promise<SourceOutcome> {
   const done: { outcome?: SourceOutcome } = {};
+  const wait = waitOptions(options.signal);
   // A local source's own maintenance claim; a foreign root's claim, which this merge holds already
   // (nothing is ever claimed inside a foreign directory).
   const fence = <R>(body: () => Promise<R>): Promise<R> => isForeignCandidate(candidate)
-    ? candidate.hold.fence(body) : withRuntimeMaintenance(binding.paths, body);
+    ? candidate.hold.fence(body) : withRuntimeMaintenance(binding.paths, body, wait);
   try {
     return await withRuntimeDataRootAdmission(paths.globalStoragePath, () => fence(async () => {
       done.outcome = await commitLocked(paths, target, candidate, binding, plan, cas, state, options, mode, stopIfAsked);
       return done.outcome;
-    }));
+    }), wait);
   } catch (error) {
     if (!done.outcome) throw error;
     console.warn('[LimCode] 旧聊天记录的合并已完成，但之后释放锁失败。', error);
@@ -2333,7 +2604,7 @@ async function commitLocked(
   mode: SourceMode,
   stopIfAsked: () => void
 ): Promise<SourceOutcome> {
-  await assertSourceUnchanged(paths, target, candidate, binding, state, mode);
+  await assertSourceUnchanged(paths, target, candidate, binding, state, mode, { signal: options.signal });
   const previous = mode.migration ? undefined : (await readRuntimeDataSetMergeLedger(paths)).get(candidate.id);
   assertNoCommitElsewhere(previous, target);
   if ((previous?.state === 'committing' || previous?.state === 'merged' || previous?.state === 'partial') && sameRuntimeDataSetIdentity(previous.target, target.identity)) {
@@ -2343,7 +2614,7 @@ async function commitLocked(
     if ((previous.state === 'merged' || (previous.state === 'partial' && !mode.requested)) && sameRuntimeDataSetIdentity(previous.source, candidate)
       && sameRuntimeDataSetFingerprint(previous.source, state.fingerprint)) {
       // Not merged when this attempt began (settledSource): another window merged it meanwhile.
-      return { kind: 'current', result: { ...await currentResult(paths, candidate, target, state), ...(mode.migration ? {} : { mergedByAnotherWindow: true as const }) } };
+      return { kind: 'current', result: { ...await currentResult(paths, candidate, target, state, options.signal), ...(mode.migration ? {} : { mergedByAnotherWindow: true as const }) } };
     }
   }
   stopIfAsked();
@@ -2453,9 +2724,11 @@ async function commitExclusively(
   state: SourceProgress,
   mode: SourceMode,
   coordinate: NonNullable<RuntimeDataSetMergeBatchOptions['coordinateOversized']>,
-  commit: () => Promise<SourceOutcome>
+  commit: () => Promise<SourceOutcome>,
+  signal?: AbortSignal
 ): Promise<SourceOutcome> {
   const done: { outcome?: SourceOutcome } = {};
+  const wait = waitOptions(signal);
   let exclusive: RuntimeDataSetExclusiveOutcome;
   try {
     exclusive = await coordinate({
@@ -2465,7 +2738,7 @@ async function commitExclusively(
       operationKey: `${candidateId}@${fingerprintDigest(state.fingerprint!)}`,
       requested: mode.requested,
       withLocks: (body) => withRuntimeDataRootAdmission(paths.globalStoragePath,
-        () => withRuntimeMaintenance(target.binding.paths, body)),
+        () => withRuntimeMaintenance(target.binding.paths, body, wait), wait),
       isDeterministicFailure: (error) => error instanceof Outcome && error.outcome.kind !== 'deferred'
     }, async () => { done.outcome = await commit(); });
   } catch (error) {
@@ -2505,14 +2778,15 @@ async function currentResult(
   paths: { globalStoragePath: string },
   candidate: HistoricalMergeCandidate | SourceRef,
   target: TargetContext,
-  state: SourceProgress
+  state: SourceProgress,
+  signal?: AbortSignal
 ): Promise<RuntimeDataSetMergeResult> {
   const record = (await readRuntimeDataSetMergeLedger(paths)).get(candidate.id);
-  const completed = record?.state === 'merged' || record?.state === 'partial' ? await completeHistoricalMerge(paths, record, candidate) : undefined;
+  const completed = record?.state === 'merged' || record?.state === 'partial' ? await completeHistoricalMerge(paths, record, candidate, signal) : undefined;
   const outcomeRecord = completed ?? record;
   return { ...unchangedResult(candidate, target), alreadyMerged: true,
     ...(outcomeRecord?.state === 'partial' ? { excluded: outcomeRecord.excluded } : {}),
-    ...await takeFinalized(paths, candidate, state) };
+    ...await takeFinalized(paths, candidate, state, signal) };
 }
 
 type HistoricalMergeCompletion = Extract<Parameters<typeof writeRuntimeDataSetMergeLedgerRecord>[1], { state: 'merged' | 'partial' }>
@@ -2522,7 +2796,8 @@ type HistoricalMergeCompletion = Extract<Parameters<typeof writeRuntimeDataSetMe
 async function completeHistoricalMerge(
   paths: { globalStoragePath: string },
   record: HistoricalMergeCompletion,
-  candidate?: HistoricalMergeCandidate | SourceRef
+  candidate?: HistoricalMergeCandidate | SourceRef,
+  signal?: AbortSignal
 ): Promise<HistoricalMergeCompletion | undefined> {
   return withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
     const reentering = 'kind' in record;
@@ -2564,7 +2839,7 @@ async function completeHistoricalMerge(
     if (!reentering && !('kind' in record)) await writeRuntimeDataSetMergeLedgerRecord(paths, record);
     if (pending) await removeRuntimeHistoryPending(paths, record.candidateId);
     return record;
-  });
+  }, waitOptions(signal));
 }
 
 /**
@@ -2576,7 +2851,8 @@ async function completeHistoricalMerge(
 async function takeFinalized(
   paths: { globalStoragePath: string },
   candidate: HistoricalMergeCandidate | SourceRef,
-  state: SourceProgress
+  state: SourceProgress,
+  signal?: AbortSignal
 ): Promise<Pick<RuntimeDataSetMergeResult, 'finalized'>> {
   return withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
     const recorded = await readRuntimeDataSetMergeFinalization(paths, candidate);
@@ -2584,7 +2860,7 @@ async function takeFinalized(
     await removeRuntimeDataSetMergeFinalization(paths, candidate.id);
     const finalized = state.finalized ?? recorded;
     return { finalized: { turns: finalized.turns, intents: finalized.intents, sourceBackupPath: finalized.sourceBackupPath } };
-  });
+  }, waitOptions(signal));
 }
 
 /**
@@ -2679,9 +2955,10 @@ interface VerifiedSnapshot {
 async function openLocalPackedSnapshot(
   candidate: VscodeRuntimeDataSetCandidate,
   binding: HistoricalRootBinding,
-  files: string
+  files: string,
+  signal?: AbortSignal
 ): Promise<PackedCasSnapshotAccess> {
-  return withRuntimeDataRootAdmission(candidate.configurationRootPath, () => withRuntimeMaintenance(binding.paths, async () => {
+  return withRuntimeMaintenance(binding.paths, async () => {
     await assertSourceIdle(candidate);
     if (!isDeepStrictEqual(await requireCompleteRuntimeDataSet(candidate), binding)
       || await runtimeDataSetFileState(binding.paths.databasePath) !== files) throw new SnapshotRaced();
@@ -2694,7 +2971,36 @@ async function openLocalPackedSnapshot(
       await packed.close();
       throw error;
     }
-  }));
+  }, waitOptions(signal));
+}
+
+/**
+ * Copies both the local source's SQLite metadata files and its packed CAS store together under the
+ * source's own maintenance claim (outside global configuration admission), then releases the claim
+ * before the private copy is audited in a worker.
+ */
+async function copyLocalVerifiedSnapshot(
+  candidate: VscodeRuntimeDataSetCandidate,
+  binding: HistoricalRootBinding,
+  signal?: AbortSignal
+): Promise<{ copy: { databasePath: string; remove(): Promise<void> }; packed: PackedCasSnapshotAccess; files: string }> {
+  return withRuntimeMaintenance(binding.paths, async () => {
+    await assertSourceIdle(candidate);
+    if (!isDeepStrictEqual(await requireCompleteRuntimeDataSet(candidate), binding)) throw new SnapshotRaced();
+    const files = await runtimeDataSetFileState(binding.paths.databasePath);
+    const copy = await copyRuntimeDataSetDatabase(candidate, binding);
+    let packed: PackedCasSnapshotAccess | undefined;
+    try {
+      const held = await heldDatabaseFiles(candidate.configurationRootPath, { except: binding.paths.databasePath });
+      packed = await openPackedCasSnapshot(binding, candidate.configurationRootPath, held);
+      if (await runtimeDataSetFileState(binding.paths.databasePath) !== files) throw new SnapshotRaced();
+      return { copy, packed, files };
+    } catch (error) {
+      try { await packed?.close(); }
+      finally { await copy.remove(); }
+      throw error;
+    }
+  }, waitOptions(signal));
 }
 
 /** Attach a metadata-first private packed owner, without retaining source SQLite handles. */
@@ -2702,10 +3008,11 @@ async function withLocalPackedSnapshot(
   candidate: VscodeRuntimeDataSetCandidate,
   binding: HistoricalRootBinding,
   snapshot: RuntimeDataSetDatabaseSnapshot,
-  files: string
+  files: string,
+  signal?: AbortSignal
 ): Promise<HistoricalCasSnapshot> {
   let packed: PackedCasSnapshotAccess;
-  try { packed = await openLocalPackedSnapshot(candidate, binding, files); }
+  try { packed = await openLocalPackedSnapshot(candidate, binding, files, signal); }
   catch (error) { await snapshot.close(); throw error; }
   return {
     binding: snapshot.binding,
@@ -2722,10 +3029,9 @@ async function withLocalPackedSnapshot(
 /**
  * Private snapshot copy of the source, verified in a worker before this thread opens it: current
  * schema, physical fingerprint, quick_check, foreign_key_check, the unfinished-work probes and the
- * size, all on the copy (see runtimeSnapshotAudit for why this keeps the POSIX lock rule). Taken
- * without a claim, so the metadata copy counts only when the source files did not change while
- * copied. Its later private packed copy is taken under the offline source claim, after rechecking
- * the same metadata state; no live source SQLite reader escapes that claim.
+ * size, all on the copy (see runtimeSnapshotAudit for why this keeps the POSIX lock rule). Local
+ * sources copy both their SQLite metadata and packed CAS together under their own maintenance claim
+ * (outside global admission), release that claim, and then run the worker audit on the private copy.
  */
 async function takeVerifiedSnapshot(
   candidate: HistoricalMergeCandidate,
@@ -2742,30 +3048,58 @@ async function takeVerifiedSnapshot(
   // nothing of it may be carried or finalized.
   if (isForeignCandidate(candidate) && unfinishedWork !== 'finalize') throw new TypeError('A foreign history root is audited for unfinished work.');
   const fence = (isForeignCandidate(candidate) ? locatedSnapshotBinding(candidate.root) : binding) as RootBinding;
+  const auditSignal = state.foreign?.signal && options.signal && state.foreign.signal !== options.signal
+    ? AbortSignal.any([state.foreign.signal, options.signal])
+    : (state.foreign?.signal ?? options.signal);
   for (let attempt = 1; ; attempt += 1) {
-    const files = await runtimeDataSetFileState(binding.paths.databasePath);
+    if (options.signal?.aborted) throw new StopRequested();
+    let files = isForeignCandidate(candidate) ? await runtimeDataSetFileState(binding.paths.databasePath) : '';
     let audit: RuntimeSnapshotAudit | undefined;
     try {
       const beforeOpen = async (snapshotPath: string): Promise<void> => {
         await fault(options, 'after-snapshot-copy');
+        if (options.signal?.aborted) throw new StopRequested();
         if (await runtimeDataSetFileState(binding.paths.databasePath) !== files) throw new SnapshotRaced();
         state.files = files;
         state.fingerprint = undefined;
         try {
           audit = await auditRuntimeSnapshot(snapshotPath, {
             binding: fence, unfinishedWork, measure: true, contentDigest: !mode.migration
-          }, { signal: state.foreign?.signal });
+          }, auditSignal ? { signal: auditSignal } : {});
         } catch (error) {
+          if (options.signal?.aborted) throw new StopRequested();
           // A structural or integrity finding is the source's own; a crashed worker or I/O is not.
           throw error instanceof RuntimeSnapshotAuditError && !isTransientError(error)
             ? new Outcome({ kind: 'failed', code: errorCode(error), message: `这个历史库的结构或完整性核验未通过：${errorMessage(error)}` })
             : new Outcome({ kind: 'deferred', code: errorCode(error), message: `核验这个历史库时出错，稍后重试：${errorMessage(error)}` });
         }
       };
-      const snapshot = isForeignCandidate(candidate)
-        ? await candidate.hold.snapshot(candidate, { beforeOpen })
-        : await withLocalPackedSnapshot(candidate, binding,
-          await createRuntimeDataSetDatabaseSnapshot(candidate, binding, { beforeOpen }), files);
+      let snapshot: HistoricalCasSnapshot;
+      if (isForeignCandidate(candidate)) {
+        snapshot = await candidate.hold.snapshot(candidate, { beforeOpen });
+      } else {
+        const local = await copyLocalVerifiedSnapshot(candidate, binding, options.signal);
+        files = local.files;
+        try {
+          const opened = await createRuntimeDataSetDatabaseSnapshot(candidate, binding, {
+            beforeOpen,
+            copy: async () => local.copy
+          });
+          snapshot = {
+            binding: opened.binding,
+            get database() { return opened.database; },
+            packedCas: local.packed,
+            withClosedReader: (run) => opened.withClosedReader(run),
+            async close() {
+              try { await local.packed.close(); }
+              finally { await opened.close(); }
+            }
+          };
+        } catch (error) {
+          await local.packed.close().catch(() => undefined);
+          throw error;
+        }
+      }
       if (audit!.contentDigest !== undefined) {
         state.fingerprint = {
           dataSetId: binding.dataSetId, rootInstanceId: binding.rootInstanceId,
@@ -3014,8 +3348,8 @@ async function sourceCandidate(
   return state.foreign ? state.foreign.locate() : resolveVscodeRuntimeDataSet(paths, candidateId);
 }
 
-function sourceFingerprint(candidate: HistoricalMergeCandidate): Promise<RuntimeDataSetFingerprint> {
-  return isForeignCandidate(candidate) ? candidate.hold.fingerprint(candidate) : localFingerprint(candidate);
+function sourceFingerprint(candidate: HistoricalMergeCandidate, signal?: AbortSignal): Promise<RuntimeDataSetFingerprint> {
+  return isForeignCandidate(candidate) ? candidate.hold.fingerprint(candidate) : localFingerprint(candidate, signal);
 }
 
 /**
@@ -3023,9 +3357,9 @@ function sourceFingerprint(candidate: HistoricalMergeCandidate): Promise<Runtime
  * claim: every opener of it in this process (finalization, upgrade, history, another batch) holds that
  * claim, and a copy of files this process has open in SQLite would release its POSIX locks on them.
  */
-async function localFingerprint(candidate: VscodeRuntimeDataSetCandidate): Promise<RuntimeDataSetFingerprint> {
+async function localFingerprint(candidate: VscodeRuntimeDataSetCandidate, signal?: AbortSignal): Promise<RuntimeDataSetFingerprint> {
   return await cachedRuntimeDataSetFingerprint(candidate)
-    ?? withRuntimeMaintenance((await requireCompleteRuntimeDataSet(candidate)).paths, () => runtimeDataSetFingerprint(candidate));
+    ?? withRuntimeMaintenance((await requireCompleteRuntimeDataSet(candidate)).paths, () => runtimeDataSetFingerprint(candidate), waitOptions(signal));
 }
 
 /** The row plan of a source copy, leaving out what belongs to conversations deleted here since they were merged. */
@@ -4028,7 +4362,7 @@ async function ensureTargetBackup(
     // Only after this thread's connection is closed (POSIX locks: see auditRuntimeSnapshot).
     await hooks.inspect?.(temporary);
     await removeSqliteSidecars(temporary);
-    await fs.rename(temporary, destination);
+    await retryWindowsFs(() => fs.rename(temporary, destination));
     await syncDirectoryDurably(root);
     await syncDirectoryDurably(backups);
   } catch (error) {
@@ -4149,7 +4483,7 @@ async function backupSource(binding: HistoricalRootBinding, options: RuntimeData
     finally { live.close(); }
     await fs.chmod(temporary, 0o600);
     await removeSqliteSidecars(temporary);
-    await fs.rename(temporary, destination);
+    await retryWindowsFs(() => fs.rename(temporary, destination));
     await syncDirectoryDurably(root);
     await syncDirectoryDurably(backups);
   } catch (error) {
@@ -4201,25 +4535,46 @@ async function fault(options: RuntimeDataSetMergeOptions, point: RuntimeDataSetM
   await options.onFaultPoint?.(point);
 }
 
+const WINDOWS_RETRYABLE_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WINDOWS_FS_RETRY_DELAYS_MS = [10, 25, 50, 100, 150, 250];
+
+async function retryWindowsFs<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (process.platform !== 'win32'
+        || attempt >= WINDOWS_FS_RETRY_DELAYS_MS.length
+        || !WINDOWS_RETRYABLE_FS_CODES.has(String((error as NodeJS.ErrnoException)?.code))) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, WINDOWS_FS_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 async function removeSqliteSidecars(file: string): Promise<void> {
-  await Promise.all(['-wal', '-shm', '-journal'].map((suffix) => fs.rm(`${file}${suffix}`, { force: true })));
+  await Promise.all(['-wal', '-shm', '-journal'].map((suffix) => retryWindowsFs(() => fs.rm(`${file}${suffix}`, { force: true }))));
 }
 
 async function removeSqliteFiles(file: string): Promise<void> {
-  await Promise.all(['', '-wal', '-shm', '-journal'].map((suffix) => fs.rm(`${file}${suffix}`, { force: true }).catch(() => undefined)));
+  await Promise.all(['', '-wal', '-shm', '-journal'].map((suffix) => retryWindowsFs(() => fs.rm(`${file}${suffix}`, { force: true })).catch(() => undefined)));
 }
 
 async function writeDurableJson(file: string, value: unknown): Promise<void> {
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  const handle = await fs.open(temporary, 'wx', 0o600);
   try {
-    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    await handle.sync();
+    const handle = await fs.open(temporary, 'wx', 0o600);
+    try {
+      await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await retryWindowsFs(() => fs.rename(temporary, file));
   } finally {
-    await handle.close();
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
   }
-  try { await fs.rename(temporary, file); }
-  finally { await fs.rm(temporary, { force: true }); }
 }
 
 export const BACKUP_NAME = /^(\d{8}T\d{9}Z)-(\d{6,})-[0-9a-f]{8}$/;
@@ -4353,8 +4708,10 @@ export async function openRuntimeDataSetMigrationSource(
  */
 export async function isRuntimeDataSetMigrationSourceUnchanged(
   paths: { globalStoragePath: string },
-  expected: { candidateId: string; dataSetId: string; rootInstanceId: string; rootGeneration: number; pointerRevision: number; files: string }
+  expected: { candidateId: string; dataSetId: string; rootInstanceId: string; rootGeneration: number; pointerRevision: number; files: string },
+  options?: { signal?: AbortSignal }
 ): Promise<boolean> {
+  const wait = waitOptions(options?.signal);
   try {
     return await withRuntimeDataRootAdmission(paths.globalStoragePath, async () => {
       const candidate = await resolveVscodeRuntimeDataSet(paths, expected.candidateId);
@@ -4364,8 +4721,8 @@ export async function isRuntimeDataSetMigrationSourceUnchanged(
       return withRuntimeMaintenance(binding.paths, async () => {
         await assertSourceIdle(candidate);
         return await runtimeDataSetFileState(binding.paths.databasePath) === expected.files;
-      });
-    });
+      }, wait);
+    }, wait);
   } catch (error) {
     throw runtimeDataSetMergeFailure(error, {});
   }

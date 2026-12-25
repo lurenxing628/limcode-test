@@ -465,13 +465,14 @@ async function readProcessStartFingerprintNonblocking(pid: string): Promise<stri
   return readProcessStartFingerprint(pid);
 }
 
-/** The simple identity script works in built-in Windows PowerShell; no shell-version probe is needed. */
+/** Uses the same resolved PowerShell executable as the synchronous probe. */
 async function runWindowsTicksProbeAsync(pid: string, script: string): Promise<bigint | 'missing'> {
+  const executable = resolveWindowsPowerShell().executable;
   for (let attempt = 0; ; attempt += 1) {
     const timeout = WINDOWS_START_PROBE_TIMEOUTS_MS[attempt]!;
     let output: string;
     try {
-      const result = await execFileAsync('powershell.exe', [
+      const result = await execFileAsync(executable, [
         '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script
       ], { encoding: 'utf8', windowsHide: true, timeout });
       output = result.stdout.trim();
@@ -548,20 +549,21 @@ function readWindowsStartFingerprint(pidInput: string | number): string {
 
 export interface WindowsCreationTimeCheck {
   /**
+   * matched: CIM reports the pid was created within tolerance of the recorded start time.
    * reused: the pid now belongs to a process created at a clearly different time than recorded.
    * missing: CIM reports no process with this pid.
    * inconclusive: nothing proven; callers must keep failing closed.
    */
-  verdict: 'reused' | 'missing' | 'inconclusive';
+  verdict: 'matched' | 'reused' | 'missing' | 'inconclusive';
   detail: string;
 }
 
 /**
  * Secondary Windows identity check for when Get-Process cannot read StartTime — it is denied for
- * services, lsass, antivirus and other protected processes when the caller is not elevated, while
- * Win32_Process.CreationDate stays readable. The two sources agree to well under a millisecond,
- * but this check never manufactures a fingerprint: it can only prove that the pid was reused, and
- * only when the creation time differs from the recorded one by more than a generous tolerance.
+ * services, lsass, antivirus and elevated sibling windows when the caller is not elevated, while
+ * Win32_Process.CreationDate stays readable. The two sources agree to well under a millisecond, so
+ * a reading within tolerance confirms the recorded process is still alive (never dead) while a
+ * reading outside tolerance proves pid reuse.
  */
 export async function checkWindowsStartIdentityByCreationTime(
   processId: number,
@@ -588,7 +590,7 @@ export async function checkWindowsStartIdentityByCreationTime(
   if (distance > WINDOWS_CREATION_TIME_TOLERANCE_TICKS) {
     return { verdict: 'reused', detail: `CIM creation time differs from the recorded start by ${distance / 10_000n}ms` };
   }
-  return { verdict: 'inconclusive', detail: 'CIM creation time matches the recorded start within tolerance' };
+  return { verdict: 'matched', detail: 'CIM creation time matches the recorded start within tolerance' };
 }
 
 const WINDOWS_START_IDENTITY_PREFIX = 'win32-process:';
@@ -648,6 +650,14 @@ export function readLinuxStartFingerprint(pidInput: string | number): string {
   const close = stat.lastIndexOf(')');
   if (close < 0) throw new Error(`Cannot parse /proc/${pid}/stat.`);
   const fieldsFromState = stat.slice(close + 2).trim().split(/\s+/);
+  const state = fieldsFromState[0];
+  if (state === 'Z' || state === 'X') {
+    // Preserve the ENOENT missing-process contract expected by processEffects/processWrapper
+    // while explicitly flagging non-running zombie/dead tasks for claim liveness inspection.
+    const error = processInspectionMissing(pid);
+    error.message = `Process ${pid} is no longer running (Linux proc state ${state}).`;
+    throw Object.assign(error, { processNotRunning: true });
+  }
   const startTicks = fieldsFromState[19];
   if (!startTicks || !/^\d+$/.test(startTicks)) throw new Error(`Cannot read start time for process ${pid}.`);
   return `linux-proc:${pid}:${BigInt(startTicks).toString()}`;

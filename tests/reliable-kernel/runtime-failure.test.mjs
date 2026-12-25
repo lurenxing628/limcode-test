@@ -22,9 +22,24 @@ test('idle heartbeat failure notifies once and preserves the first error on late
   const failure = Object.assign(new Error('heartbeat replacement denied'), { code: 'EACCES' });
   const failures = [];
   database.onClose(error => failures.push(error));
-  t.mock.method(database, 'writeHostHeartbeat', async () => { throw failure; });
+  let shouldFail = true;
+  t.mock.method(database, 'writeHostHeartbeat', async () => { if (shouldFail) throw failure; });
+  // Up to two transient heartbeat failures must not kill the runtime, and a success resets the streak.
+  for (let i = 0; i < 2; i += 1) {
+    database.heartbeatTimer._onTimeout();
+    await database.heartbeatTask;
+  }
+  assert.deepEqual(failures, []);
+  shouldFail = false;
   database.heartbeatTimer._onTimeout();
   await database.heartbeatTask;
+  assert.deepEqual(failures, []);
+  // Three consecutive failures close the runtime once and retain the failure on later requests.
+  shouldFail = true;
+  for (let i = 0; i < 3; i += 1) {
+    database.heartbeatTimer._onTimeout();
+    await database.heartbeatTask;
+  }
   assert.deepEqual(failures, [failure]);
   await assert.rejects(database.snapshot([]), error => error === failure);
   await assert.rejects(database.withHistoryPreparation(async () => undefined), /heartbeat replacement denied/);

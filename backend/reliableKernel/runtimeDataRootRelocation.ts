@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { syncDirectoryDurably } from '../capabilities/filesystem/durableDirectorySync';
 import { isPathBelow,isPathInside,isSamePath } from '../capabilities/filesystem/pathContainment';
+import { inProcessSqliteDatabasePaths } from '../capabilities/filesystem/sqliteDatabaseFileGuard';
 import {
 DATA_ROOT_BACKUPS_DIR,DATA_ROOT_RESET_PENDING_FILE,INDEX_FILE,RECORDS_DIR,
 REGISTERED_STORAGE_ROOT_DIRS,REGISTERED_STORAGE_ROOT_FILES
@@ -24,6 +25,7 @@ import { initializeEmptyRuntimeRoot,RuntimeDatabase } from './runtimeDatabase';
 import { DATA_ROOT_RELOCATION_MARKER_FILE } from './runtimeDataRootRelocationContract';
 import type { RelocationDigestWorkerResponse,RelocationHandleStateUpdate } from './runtimeDataRootRelocationWorker';
 import {
+comparable,
 copyRuntimeDataSetIntoEmptyRoot,
 type RuntimeDataSetCopyOptions,type RuntimeDataSetCopyReceipt
 } from './runtimeDataSetBulkCopy';
@@ -51,7 +53,10 @@ import { liveForeignRuntimeHistoryViews } from './runtimeForeignHistoryViews';
 import { readRuntimeHistoryPending,readRuntimeHistoryResidual,runtimeHistoryRegistryFile,type RuntimeHistoryPending,type RuntimeHistoryResidual } from './runtimeHistoryRegistry';
 import {
 assertRuntimeHostsOffline,
+isRuntimeDataRootAdmissionHeld,
+RuntimeClaimHeldError,
 runtimeHostLivenessDirectory,
+RuntimeMaintenanceBusyError,
 withRuntimeDataRootAdmission,withRuntimeMaintenance
 } from './runtimeHostControl';
 import type { ForeignRuntimeRootLocation } from './runtimeLocatedRoot';
@@ -831,15 +836,35 @@ export async function inspectEarlierMovedWork(root: string, known?: VscodeRuntim
     const unreadable = !candidate && inspection.problems.some((problem) => problem.id === item.id
       || (problem.id === 'workspace-scopes' && item.id.startsWith('workspace:')) || (problem.id === 'default' && item.id === 'default'));
     if (!unreadable && candidate?.dataSetId !== item.dataSetId) continue;
-    const summary = candidate ? await summarizeRuntimeDataSet(candidate).catch(() => undefined) : undefined;
+    // Never copy/summarize the currently selected library or any SQLite database held open in this
+    // process (copying an open database file in-process drops POSIX fcntl locks on Linux/macOS).
+    const isLiveInProcess = candidate ? (candidate.selected || await isCandidateDatabaseInProcess(candidate)) : false;
+    const summary = candidate && !isLiveInProcess ? await summarizeRuntimeDataSet(candidate).catch(() => undefined) : undefined;
     dataSets.push({
       id: item.id, dataSetId: item.dataSetId, state: item.settlement.state,
       ...(unreadable ? { unreadable: true as const } : {}),
-      label: summary?.projectNames.length ? summary.projectNames.join('、') : item.id === 'default' ? '默认历史库' : '旧工作区历史',
+      label: summary?.projectNames.length ? summary.projectNames.join('、')
+        : candidate?.selected ? '当前历史库'
+        : item.id === 'default' ? '默认历史库' : '旧工作区历史',
       conversations: item.inventory.conversations.map((conversation) => ({ conversationId: conversation.conversationId, title: conversation.title }))
     });
   }
   return dataSets.length > 0 ? { relocationId: read.notice.relocationId, targetRootPath: read.notice.targetRootPath, dataSets } : undefined;
+}
+
+async function isCandidateDatabaseInProcess(candidate: VscodeRuntimeDataSetCandidate): Promise<boolean> {
+  const openPaths = inProcessSqliteDatabasePaths();
+  if (openPaths.length === 0) return false;
+  const candidateDbPath = createRuntimeRootPaths(candidate.runtimeDataRootPath).databasePath;
+  const resolvedCandidate = path.resolve(candidateDbPath);
+  if (openPaths.some((open) => comparable(open) === comparable(resolvedCandidate))) return true;
+  const targetStat = await fs.lstat(candidateDbPath, { bigint: true }).catch(() => undefined);
+  if (!targetStat) return false;
+  for (const open of openPaths) {
+    const openStat = await fs.stat(open, { bigint: true }).catch(() => undefined);
+    if (openStat && openStat.dev === targetStat.dev && openStat.ino === targetStat.ino) return true;
+  }
+  return false;
 }
 
 /** For people: which libraries still hold such work, why that stops a relocation, and what to do. */
@@ -1321,6 +1346,55 @@ export async function abandonStagedDataRootRelocation(
  * `publish` returned, the record is confirmed 'published' (best effort: the initiating installation
  * confirms it when it opens the new directory otherwise).
  */
+async function withDualDataRootAdmissions<T>(source: string, target: string, body: () => Promise<T>): Promise<T> {
+  const sourceHeld = isRuntimeDataRootAdmissionHeld(source);
+  const targetHeld = isRuntimeDataRootAdmissionHeld(target);
+  if (sourceHeld && targetHeld) return body();
+  if (sourceHeld) {
+    let entered = false;
+    try {
+      return await withRuntimeDataRootAdmission(target, () => {
+        entered = true;
+        return body();
+      }, { refuseWhenHeld: true });
+    } catch (error) {
+      if (!entered && (error instanceof RuntimeClaimHeldError || error instanceof RuntimeMaintenanceBusyError)) {
+        throw new DataRootRelocationError(
+          'data-root-relocation-target-busy',
+          `新数据目录 ${target} 正被另一个 LimCode 窗口占用或正在执行维护操作，请稍后再试。`,
+          error
+        );
+      }
+      throw error;
+    }
+  }
+  if (targetHeld) {
+    let entered = false;
+    try {
+      return await withRuntimeDataRootAdmission(source, () => {
+        entered = true;
+        return body();
+      }, { refuseWhenHeld: true });
+    } catch (error) {
+      if (!entered && (error instanceof RuntimeClaimHeldError || error instanceof RuntimeMaintenanceBusyError)) {
+        throw new DataRootRelocationError(
+          'data-root-relocation-source-busy',
+          `当前数据目录 ${source} 正被另一个 LimCode 窗口占用或正在执行维护操作，请稍后再试。`,
+          error
+        );
+      }
+      throw error;
+    }
+  }
+  const resolvedSource = path.resolve(source);
+  const resolvedTarget = path.resolve(target);
+  const sourceKey = process.platform === 'win32' ? resolvedSource.toLowerCase() : resolvedSource;
+  const targetKey = process.platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const sourceFirst = sourceKey === targetKey ? resolvedSource <= resolvedTarget : sourceKey < targetKey;
+  const [first, second] = sourceFirst ? [source, target] : [target, source];
+  return withRuntimeDataRootAdmission(first, () => withRuntimeDataRootAdmission(second, body));
+}
+
 export async function completeDataRootRelocation(
   staged: StagedDataRootRelocation,
   publish: (publication: DataRootRelocationPublication) => Promise<void>,
@@ -1330,7 +1404,7 @@ export async function completeDataRootRelocation(
   const source = plan.sourceRootPath;
   const target = plan.targetRootPath;
   const sourcePaths = { globalStoragePath: source };
-  return withRuntimeDataRootAdmission(source, () => withRuntimeDataRootAdmission(target, async () => {
+  return withDualDataRootAdmissions(source, target, async () => {
     const staging = await readMarker(target);
     if (staging?.state !== 'staging' || staging.relocationId !== staged.relocationId) {
       throw new DataRootRelocationError('data-root-relocation-lost', '新数据目录里的迁移准备记录不见了（可能已被另一个窗口清理），本次不迁移。');
@@ -1465,7 +1539,7 @@ export async function completeDataRootRelocation(
     await clearTargetMovedNotice(target)
       .catch((error: unknown) => console.warn('[LimCode] 清除新目录里过时的“数据已迁走”标记失败。', error));
     return { targetRootPath: target, ...outcome };
-  }));
+  });
 }
 
 /**
@@ -2642,7 +2716,8 @@ async function digestWithoutRows(candidate: VscodeRuntimeDataSetCandidate, inser
   const copy = await copyRuntimeDataSetDatabase(candidate, await requireCompleteRuntimeDataSet(candidate));
   try {
     return await new Promise<string | null>((resolve, reject) => {
-      let settled = false;
+      let response: RelocationDigestWorkerResponse | undefined;
+      let workerError: Error | undefined;
       let worker: Worker;
       try {
         worker = new Worker(path.join(__dirname, 'runtimeDataRootRelocationWorker.js'), { workerData: { databasePath: copy.databasePath, inserted, updated } });
@@ -2651,17 +2726,27 @@ async function digestWithoutRows(candidate: VscodeRuntimeDataSetCandidate, inser
         return;
       }
       worker.once('message', (message: RelocationDigestWorkerResponse) => {
-        settled = true;
-        if (message.ok) resolve(message.digest);
-        else reject(new Error(message.message));
+        response = message;
       });
-      worker.once('error', (error) => { if (!settled) { settled = true; reject(checkWorkerFailure(error)); } });
+      worker.once('error', (error) => {
+        workerError = error;
+      });
       worker.once('exit', (code) => {
-        if (!settled) { settled = true; reject(checkWorkerFailure(new Error(`核对线程没有给出结果就退出了（退出码 ${code}）`))); }
+        // Resolve only after the worker exited so its SQLite handles are closed before copy.remove().
+        if (workerError) {
+          reject(checkWorkerFailure(workerError));
+          return;
+        }
+        if (code !== 0 || !response) {
+          reject(checkWorkerFailure(new Error(`核对线程没有给出结果就退出了（退出码 ${code}）`)));
+          return;
+        }
+        if (response.ok) resolve(response.digest);
+        else reject(new Error(response.message));
       });
     });
   } finally {
-    await copy.remove();
+    await retryWindowsFs(() => copy.remove()).catch(() => undefined);
   }
 }
 
@@ -3902,7 +3987,9 @@ function isGlobalStatusName(name: string): boolean {
 
 function isClaimName(name: string): boolean {
   return name.endsWith('.runtime-maintenance') || name.includes('.runtime-maintenance.generation-')
-    || name.endsWith('.runtime-admission') || name.includes('.runtime-admission.generation-');
+    || name.endsWith('.runtime-maintenance.activity.json') || name.includes('.runtime-maintenance.activity.json.')
+    || name.endsWith('.runtime-admission') || name.includes('.runtime-admission.generation-')
+    || name.endsWith('.runtime-admission.activity.json') || name.includes('.runtime-admission.activity.json.');
 }
 
 /**
@@ -4028,6 +4115,24 @@ async function readTextIfPresent(file: string): Promise<string | undefined> {
   }
 }
 
+const WINDOWS_RETRYABLE_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WINDOWS_FS_RETRY_DELAYS_MS = [10, 25, 50, 100, 150, 250];
+
+async function retryWindowsFs<T>(operation: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (process.platform !== 'win32'
+        || attempt >= WINDOWS_FS_RETRY_DELAYS_MS.length
+        || !WINDOWS_RETRYABLE_FS_CODES.has(String((error as NodeJS.ErrnoException)?.code))) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, WINDOWS_FS_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 async function writeTextDurably(file: string, text: string): Promise<void> {
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
   try {
@@ -4038,10 +4143,10 @@ async function writeTextDurably(file: string, text: string): Promise<void> {
     } finally {
       await handle.close();
     }
-    await fs.rename(temporary, file);
+    await retryWindowsFs(() => fs.rename(temporary, file));
     await syncDirectoryDurably(path.dirname(file));
   } finally {
-    await fs.rm(temporary, { force: true });
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
   }
 }
 

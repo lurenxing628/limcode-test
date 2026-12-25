@@ -51,5 +51,88 @@ const activeView = computed<Component | null>(() => {
 </script>
 
 <template>
-  <component :is="activeView || LoadingFallback" />
+  <main v-if="!activeView && session.runtimeError" class="limcode-runtime-error-shell" role="alert" aria-live="assertive">
+    <section class="limcode-runtime-error-card" :aria-label="`${EXTENSION_BRAND} 运行连接不可用`">
+      <div class="limcode-runtime-error-eyebrow">{{ EXTENSION_BRAND }}</div>
+      <h1>运行连接已停止</h1>
+      <p class="limcode-runtime-error-message">{{ session.runtimeError }}</p>
+    </section>
+  </main>
+  <div v-else-if="activeView" class="limcode-app-shell">
+    <div v-if="session.runtimeError && !session.isChat" class="limcode-runtime-error-banner" role="alert">
+      {{ session.runtimeError }}
+    </div>
+    <div class="limcode-app-view">
+      <component :is="activeView" />
+    </div>
+  </div>
+  <component v-else :is="LoadingFallback" />
 </template>
+
+<style scoped>
+.limcode-app-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.limcode-app-view {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+}
+
+.limcode-runtime-error-shell {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px 20px;
+  box-sizing: border-box;
+  color: var(--vscode-foreground, #d4d4d4);
+  background: var(--vscode-editor-background, #1e1e1e);
+}
+
+.limcode-runtime-error-card {
+  width: min(560px, 100%);
+  padding: 20px 22px;
+  border: 1px solid var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground, #f48771));
+  border-radius: 6px;
+  background: var(--vscode-inputValidation-errorBackground, rgba(90, 29, 29, 0.25));
+}
+
+.limcode-runtime-error-eyebrow {
+  color: var(--vscode-errorForeground, #f48771);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.limcode-runtime-error-card h1 {
+  margin: 8px 0 8px;
+  font-size: 17px;
+  line-height: 1.35;
+}
+
+.limcode-runtime-error-message {
+  margin: 0;
+  color: var(--vscode-foreground, #d4d4d4);
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.limcode-runtime-error-banner {
+  flex: 0 0 auto;
+  padding: 10px 16px;
+  color: var(--vscode-errorForeground, #f48771);
+  background: var(--vscode-inputValidation-errorBackground, rgba(90, 29, 29, 0.35));
+  border-bottom: 1px solid var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground, #f48771));
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+</style>
