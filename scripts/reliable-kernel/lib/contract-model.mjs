@@ -686,7 +686,9 @@ function validateMigration(root, migration, failures) {
   const casTransferSource = readText(path.join(root, 'backend/reliableKernel/runtimeCasTransfer.ts'));
   if (!expectedMerge.foreignSourcePolicy.includes(`-free-space-for-missing-objects-plus-${backupMarginMiB}MiB-`)
     || !/if \(options\.sourceObjects && !options\.verifyOnly\) \{\s+await assertRoomForObjects\(/.test(mergeSource)
-    || !mergeSource.includes('if (await transfer.needsCopy(object)) missing += object.byte_length;')
+    || !mergeSource.includes('const neededFlags = await transfer.needsCopyBatch(objects);')
+    || !mergeSource.includes('if (neededFlags[index]) missing += objects[index].byte_length;')
+    || !casTransferSource.includes('const lengths = await this.targetPackedLengths(small);')
     || !casTransferSource.includes('if (await this.targetPackedLength(object) !== undefined) return false;')
     || !casTransferSource.includes('lstatSync(looseCasObjectLocation(this.targetCas, object).absolutePath, { throwIfNoEntry: false }) === undefined')
     || !mergeSource.includes('await casTransferPackedStorageBytes(sourceCas)')
@@ -1109,8 +1111,10 @@ function validateAuthority(authority, migration, failures) {
     || authority?.schemaPolicy?.incrementalLegacyMigrationChain !== false
     || authority?.schemaPolicy?.incompatibleRuntimeData !== 'exact-published-upgrade-else-fail-closed'
     || authority?.schemaPolicy?.exactPredecessorUpgrade
-      !== 'published-epoch-3-4-or-5-to-6-with-backup-journal'
-    || authority?.schemaPolicy?.currentEpoch !== 6
+      !== 'published-epoch-3-4-5-or-6-to-7-with-backup-journal'
+    || authority?.schemaPolicy?.currentEpoch !== 7
+    || authority?.schemaPolicy?.currentEpoch !== migration?.currentRuntimeEpoch
+    || authority?.schemaPolicy?.currentEpoch !== migration?.boundedEpochUpgrade?.toEpoch
     || authority?.schemaPolicy?.packedSmallCasAdmission !== 'epoch-6-whole-data-set-admission-fence-for-packed-small-cas; new-writes-only-loose-cas-keeps-its-bytes; no-history-body-rewrite-or-startup-packing; old-epoch-5-readers-refuse-open; live-or-unknown-old-hosts-block-upgrade'
     || authority?.schemaPolicy?.frozenToolsReferenceAdmission !== 'epoch-6-whole-data-set-admission-fence-for-frozen-tools-reference-recipes; new-writes-only-inline-recipes-keep-their-bytes; no-domain-row-or-history-body-rewrite-in-upgrade; old-epoch-5-readers-refuse-open; live-or-unknown-old-hosts-block-upgrade'
     || authority?.schemaPolicy?.catalogReferenceAdmission !== 'epoch-6-whole-data-set-admission-fence-for-compact-catalog-reference-recipes; new-writes-only-inline-recipes-keep-their-bytes; no-domain-row-or-history-body-rewrite-in-upgrade; old-epoch-5-readers-refuse-open; live-or-unknown-old-hosts-block-upgrade') {

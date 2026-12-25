@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,16 +22,20 @@ const ALL_SCENARIOS = [
   'subagent-delivery',
   'delete-compress-recovery',
   'config-authority-burst',
-  'cas-transfer-merge'
+  'cas-transfer-merge',
+  'backup-tail-latency',
+  'attachment-cold-boot'
 ];
+
+const PRODUCTION_CAS_READ_CHUNK = 250;
 
 const USAGE = [
   'Usage: node scripts/reliable-kernel/benchmark-backend-io.mjs [options]',
-  '  --scenarios=all|idle,long-conv-load,active-streaming,context-assembly,subagent-delivery,delete-compress-recovery,config-authority-burst,cas-transfer-merge',
+  `  --scenarios=all|${ALL_SCENARIOS.join(',')}`,
   '  --samples=3                  Number of measured samples per scenario (idle always runs 1 window)',
-  '  --idle-ms=5500               Idle measurement duration in ms (scenario a, covers 5s heartbeat)',
-  '  --turns=200                  Turn count for long conversation (scenarios b, d)',
-  '  --deltas=200                 Stream delta count (scenario c)',
+  '  --idle-ms=5500               Idle measurement duration in ms (covers 5s heartbeat)',
+  '  --turns=200                  Turn count for long conversation (long-conv-load, context-assembly)',
+  '  --deltas=200                 Stream delta count (active-streaming)',
   '  --compiled-root=dist/extension',
   '  --out=<path.json>            Write full JSON report',
   '  --compare=<baseline.json>    Print delta comparison table against a baseline JSON'
@@ -86,13 +91,20 @@ async function runOrchestrator() {
     process.stderr.write(`[bench-io] finished ${name} in ${Math.round(performance.now() - t0)} ms\n`);
   }
 
+  const failedScenarios = Object.entries(scenarios)
+    .filter(([, sc]) => !sc.decisionMetrics?.correctness?.allPassed)
+    .map(([name]) => name);
+
   const report = {
     kind: 'limcode-backend-io-benchmark',
+    schemaVersion: 2,
     measuredAt: new Date().toISOString(),
     node: process.version,
     platform: `${process.platform}/${process.arch}`,
     config: { samples, idleMs, turns, deltas, compiledRoot },
     totalWallMs: round(performance.now() - totalStart),
+    allCorrectnessPassed: failedScenarios.length === 0,
+    failedScenarios,
     scenarios
   };
 
@@ -108,6 +120,10 @@ async function runOrchestrator() {
   if (comparePath) {
     const baseline = JSON.parse(await fs.readFile(path.resolve(repoRoot, comparePath), 'utf8'));
     printComparisonTable(baseline, report);
+  }
+
+  if (failedScenarios.length > 0) {
+    throw new Error(`Correctness assertions failed in scenarios: ${failedScenarios.join(', ')}`);
   }
 }
 
@@ -170,29 +186,41 @@ async function runWorkerScenario(name) {
   const turns = positiveInt(option('turns') ?? '200', 'turns');
   const deltas = positiveInt(option('deltas') ?? '200', 'deltas');
 
+  // Measure cold require time before loading reliableKernel modules (used by attachment-cold-boot)
+  const tRequireStart = performance.now();
   const kernel = require(path.join(compiledRoot, 'backend/reliableKernel/index.js'));
+  const requireReliableKernelMs = round(performance.now() - tRequireStart);
+
   const { RuntimePerformanceMetricCollector } = require(path.join(compiledRoot, 'backend/reliableKernel/runtimePerformanceMetrics.js'));
   const { emptyConversationContextHandleStateStep } = require(path.join(compiledRoot, 'backend/reliableKernel/conversationContextHandleState.js'));
   const { preparedContentObjectSteps } = require(path.join(compiledRoot, 'backend/reliableKernel/contentObjectTransaction.js'));
   const { ReliableChildAgentCoordinator } = require(path.join(compiledRoot, 'backend/reliableKernel/childAgentCoordinator.js'));
+  const { childConversationModelProfiles } = require(path.join(compiledRoot, 'backend/reliableKernel/childThinkingInheritance.js'));
   const { ReliableConversationRunner } = require(path.join(compiledRoot, 'backend/application/reliableKernel/ReliableConversationRunner.js'));
   const { createRuntimeDeliveryWakeHandler } = require(path.join(compiledRoot, 'backend/application/reliableKernel/runtimeDeliveryWakeHandler.js'));
   const { stopAndDeleteConversation } = require(path.join(compiledRoot, 'backend/application/reliableKernel/conversationDeleteCommand.js'));
   const { ReliableContextTokenEstimator } = require(path.join(compiledRoot, 'backend/reliableKernel/contextTokenEstimator.js'));
+  const { scanContextSegmentModelHandles, scanContextSegmentModelHandlesBatch } = require(path.join(compiledRoot, 'backend/reliableKernel/modelHandleCatalog.js'));
+  const { AttachmentIngestService } = require(path.join(compiledRoot, 'backend/reliableKernel/attachmentIngest.js'));
   const { runAgentTool } = require(path.join(compiledRoot, 'backend/world/modules/tools/definitions/runAgent/index.js'));
   const { taskListTool } = require(path.join(compiledRoot, 'backend/world/modules/tools/definitions/taskList/index.js'));
   const Database = require('better-sqlite3');
 
   const ctx = {
     kernel,
+    requireReliableKernelMs,
     RuntimePerformanceMetricCollector,
     emptyConversationContextHandleStateStep,
     preparedContentObjectSteps,
     ReliableChildAgentCoordinator,
+    childConversationModelProfiles,
     ReliableConversationRunner,
     createRuntimeDeliveryWakeHandler,
     stopAndDeleteConversation,
     ReliableContextTokenEstimator,
+    scanContextSegmentModelHandles,
+    scanContextSegmentModelHandlesBatch,
+    AttachmentIngestService,
     runAgentTool,
     taskListTool,
     Database,
@@ -225,6 +253,12 @@ async function runWorkerScenario(name) {
     case 'cas-transfer-merge':
       result = await scenarioCasTransferMerge(ctx, { samples });
       break;
+    case 'backup-tail-latency':
+      result = await scenarioBackupTailLatency(ctx, { samples });
+      break;
+    case 'attachment-cold-boot':
+      result = await scenarioAttachmentColdBoot(ctx, { samples });
+      break;
     default:
       throw new Error(`Unsupported scenario: ${name}`);
   }
@@ -233,9 +267,74 @@ async function runWorkerScenario(name) {
 }
 
 // ===========================================================================
+// Shared VS Code Shim for Real VscodeConfigurationAuthority Scenarios
+// ===========================================================================
+function installVscodeShim() {
+  const Module = require('node:module');
+  const origLoad = Module._load;
+  const fsp = require('node:fs/promises');
+
+  class BenchUri {
+    constructor(value) {
+      this.scheme = 'file';
+      this.fsPath = path.resolve(value);
+      this.path = this.fsPath.split(path.sep).join('/');
+    }
+    static file(value) { return new BenchUri(value); }
+    static parse(value) {
+      if (value.startsWith('file://')) return new BenchUri(decodeURIComponent(value.slice(7)));
+      const parsed = new URL(value);
+      return new BenchUri(decodeURIComponent(parsed.pathname));
+    }
+    static joinPath(base, ...parts) {
+      return new BenchUri(path.join(base.fsPath, ...parts));
+    }
+    toString() { return `${this.scheme}://${this.path}`; }
+    with(changes) {
+      const next = new BenchUri(this.fsPath);
+      Object.assign(next, this, changes);
+      if (this.scheme === 'file' && typeof changes.path === 'string') next.fsPath = path.resolve(changes.path);
+      return next;
+    }
+  }
+
+  const vscodeShim = {
+    Uri: BenchUri,
+    FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
+    RelativePattern: class { constructor(baseUri, pattern) { this.baseUri = this.base = baseUri; this.pattern = pattern; } },
+    workspace: {
+      workspaceFolders: [],
+      onDidChangeWorkspaceFolders() { return { dispose() {} }; },
+      createFileSystemWatcher() { return { onDidCreate() { return { dispose() {} }; }, onDidChange() { return { dispose() {} }; }, onDidDelete() { return { dispose() {} }; }, dispose() {} }; },
+      fs: {
+        readFile: (uri) => fsp.readFile(uri.fsPath),
+        createDirectory: (uri) => fsp.mkdir(uri.fsPath, { recursive: true }),
+        async writeFile(uri, bytes) { await fsp.mkdir(path.dirname(uri.fsPath), { recursive: true }); await fsp.writeFile(uri.fsPath, bytes); },
+        delete: (uri) => fsp.rm(uri.fsPath, { recursive: true, force: true }),
+        async stat(uri) { const s = await fsp.stat(uri.fsPath); return { type: s.isDirectory() ? 2 : 1, ctime: s.ctimeMs, mtime: s.mtimeMs, size: s.size }; },
+        async readDirectory(uri) {
+          const entries = await fsp.readdir(uri.fsPath, { withFileTypes: true });
+          return entries.map((e) => [e.name, e.isDirectory() ? 2 : 1]);
+        }
+      }
+    }
+  };
+
+  Module._load = function (request, parent, isMain) {
+    return request === 'vscode' ? vscodeShim : origLoad.call(this, request, parent, isMain);
+  };
+
+  return {
+    BenchUri,
+    vscodeShim,
+    restore() { Module._load = origLoad; }
+  };
+}
+
+// ===========================================================================
 // Shared Fixture & Measurement Harness
 // ===========================================================================
-function createDeps(ctx, { provider, toolHost, holdRuntimeConvergence = false } = {}) {
+function createDeps(ctx, { provider, toolHost, dispatchSpecial, cancelTurnWaits, quiesce, holdRuntimeConvergence = false } = {}) {
   const defaultProvider = provider ?? {
     providerId: 'bench-provider',
     async sendFullRequest(_request, controls) {
@@ -332,48 +431,67 @@ function createDeps(ctx, { provider, toolHost, holdRuntimeConvergence = false } 
         async executeNoEffect(_def, input) {
           return { ok: true, output: { tool: input.toolName, ok: true, payload: 'x'.repeat(256) } };
         },
-        async cancelTurnWaits() {},
-        async quiesce() {},
+        ...(dispatchSpecial ? { dispatchSpecial } : {}),
+        async cancelTurnWaits(input) {
+          if (cancelTurnWaits) await cancelTurnWaits(input);
+        },
+        async quiesce(reason) {
+          if (quiesce) await quiesce(reason);
+        },
         async dispose() {}
       }
     })
   };
 }
 
+/**
+ * Seed a conversation with unique bodies for EVERY turn (no artificial 80-turn body recycling).
+ */
 async function seedLongConversation(ctx, app, {
   conversationId,
   turns,
   sidebarCount = 0,
   includeTaskList = true,
-  includeChildAgents = 0
+  includeChildAgents = 0,
+  uniqueBodies = true
 }) {
   const { repo, emptyConversationContextHandleStateStep, preparedContentObjectSteps } = ctx;
   const baseTs = Date.parse('2026-10-01T00:00:00.000Z');
   let tick = 0;
   const nextIso = () => new Date(baseTs + (++tick) * 1000).toISOString();
 
-  // Seed extra sidebar conversations in one batch
   if (sidebarCount > 0) {
-    const sidebarBody = await app.contentStore.prepare(
-      app.database,
-      JSON.stringify({ role: 'user', parts: [{ text: 'Sidebar conversation seed message for history listing.' }] }),
-      'application/vnd.limcode.message+json'
-    );
-    const steps = [...preparedContentObjectSteps([sidebarBody])];
+    const sidebarBodies = [];
     for (let i = 1; i <= sidebarCount; i++) {
-      const cid = `sidebar-conv-${String(i).padStart(3, '0')}`;
-      const ts = nextIso();
-      steps.push(
-        repo('Conversation').insert({ id: cid, title: `Sidebar ${i}`, status: 'active', created_at: ts, updated_at: ts }),
-        emptyConversationContextHandleStateStep(cid, ts),
-        repo('AgentConversationLink').insert({ id: `${cid}-agent`, conversation_id: cid, agent_id: 'agent-main', role: 'default', created_at: ts, updated_at: ts }),
-        repo('Message').insert({ id: `${cid}-m1`, created_at: ts, updated_at: ts, deleted_at: null }),
-        repo('MessageRevision').insert({ id: `${cid}-r1`, message_id: `${cid}-m1`, revision_seq: 1n, role: 'user', content_object_id: sidebarBody.metadata.id, created_at: ts }),
-        repo('MessageCurrentRevisionLink').insert({ id: `${cid}-c1`, message_id: `${cid}-m1`, revision_id: `${cid}-r1`, updated_at: ts }),
-        repo('MessagePartOfConversation').insert({ id: `${cid}-p1`, conversation_id: cid, message_id: `${cid}-m1`, message_seq: 1n, created_at: ts })
-      );
+      sidebarBodies.push({
+        content: JSON.stringify({
+          role: 'user',
+          parts: [{ text: `Sidebar conversation ${i} seed message for history listing. ${pseudoText(10_000 + i, 96)}` }]
+        }),
+        contentType: 'application/vnd.limcode.message+json'
+      });
     }
-    await app.database.transaction(steps);
+    const preparedSidebar = await app.contentStore.prepareBatch(app.database, sidebarBodies);
+    const SIDEBAR_CHUNK = 50;
+    for (let start = 0; start < sidebarCount; start += SIDEBAR_CHUNK) {
+      const end = Math.min(sidebarCount, start + SIDEBAR_CHUNK);
+      const steps = [...preparedContentObjectSteps(preparedSidebar.slice(start, end))];
+      for (let i = start + 1; i <= end; i++) {
+        const cid = `sidebar-conv-${String(i).padStart(4, '0')}`;
+        const ts = nextIso();
+        const body = preparedSidebar[i - 1].metadata;
+        steps.push(
+          repo('Conversation').insert({ id: cid, title: `Sidebar ${i}`, status: 'active', created_at: ts, updated_at: ts }),
+          emptyConversationContextHandleStateStep(cid, ts),
+          repo('AgentConversationLink').insert({ id: `${cid}-agent`, conversation_id: cid, agent_id: 'agent-main', role: 'default', created_at: ts, updated_at: ts }),
+          repo('Message').insert({ id: `${cid}-m1`, created_at: ts, updated_at: ts, deleted_at: null }),
+          repo('MessageRevision').insert({ id: `${cid}-r1`, message_id: `${cid}-m1`, revision_seq: 1n, role: 'user', content_object_id: body.id, created_at: ts }),
+          repo('MessageCurrentRevisionLink').insert({ id: `${cid}-c1`, message_id: `${cid}-m1`, revision_id: `${cid}-r1`, updated_at: ts }),
+          repo('MessagePartOfConversation').insert({ id: `${cid}-p1`, conversation_id: cid, message_id: `${cid}-m1`, message_seq: 1n, created_at: ts })
+        );
+      }
+      await app.database.transaction(steps);
+    }
   }
 
   const convTs = nextIso();
@@ -383,31 +501,41 @@ async function seedLongConversation(ctx, app, {
     repo('AgentConversationLink').insert({ id: `${conversationId}-agent`, conversation_id: conversationId, agent_id: 'agent-main', role: 'default', created_at: convTs, updated_at: convTs })
   ]);
 
-  // Prepare distinct synthetic bodies in batches so CAS dedup doesn't hide real read work.
-  const distinctCount = Math.min(turns, 80);
-  const userInputs = [];
-  const modelInputs = [];
-  for (let i = 0; i < distinctCount; i++) {
-    userInputs.push({
-      content: JSON.stringify({
-        role: 'user',
-        parts: [{ text: `User turn #${i + 1}: Please inspect module_${i}.ts and explain the storage query path. ${pseudoText(i * 2 + 1, 320)}` }]
-      }),
-      contentType: 'application/vnd.limcode.message+json'
-    });
-    modelInputs.push({
-      content: JSON.stringify({
-        role: 'model',
-        parts: [
-          { thought: true, text: `Reasoning for turn #${i + 1}: checking indexes and cache keys. ${pseudoText(i * 2 + 2, 240)}` },
-          { text: `Answer for turn #${i + 1}: completed analysis of module_${i}.ts. ${pseudoText(i * 2 + 3, 512)}` }
-        ]
-      }),
-      contentType: 'application/vnd.limcode.message+json'
-    });
+  // Distinct bodies for EVERY turn when uniqueBodies=true (eliminating the old 80-turn cap distortion).
+  const distinctCount = uniqueBodies ? turns : Math.min(turns, 80);
+  const preparedUsers = [];
+  const preparedModels = [];
+  const PREP_CHUNK = 100;
+  for (let start = 0; start < distinctCount; start += PREP_CHUNK) {
+    const end = Math.min(distinctCount, start + PREP_CHUNK);
+    const userInputs = [];
+    const modelInputs = [];
+    for (let i = start; i < end; i++) {
+      userInputs.push({
+        content: JSON.stringify({
+          role: 'user',
+          parts: [{ text: `User turn #${i + 1} (${conversationId}): Inspect module_${i}.ts and explain query path. ${pseudoText(i * 3 + 1, 320)}` }]
+        }),
+        contentType: 'application/vnd.limcode.message+json'
+      });
+      modelInputs.push({
+        content: JSON.stringify({
+          role: 'model',
+          parts: [
+            { thought: true, text: `Reasoning for turn #${i + 1} (${conversationId}): checking indexes and cache keys. ${pseudoText(i * 3 + 2, 240)}` },
+            { text: `Answer for turn #${i + 1} (${conversationId}): completed analysis of module_${i}.ts. ${pseudoText(i * 3 + 3, 512)}` }
+          ]
+        }),
+        contentType: 'application/vnd.limcode.message+json'
+      });
+    }
+    const uBatch = await app.contentStore.prepareBatch(app.database, userInputs);
+    const mBatch = await app.contentStore.prepareBatch(app.database, modelInputs);
+    preparedUsers.push(...uBatch);
+    preparedModels.push(...mBatch);
+    await app.database.transaction(preparedContentObjectSteps([...uBatch, ...mBatch]));
   }
-  const preparedUsers = await app.contentStore.prepareBatch(app.database, userInputs);
-  const preparedModels = await app.contentStore.prepareBatch(app.database, modelInputs);
+
   const authDoc = await app.contentStore.prepare(app.database, JSON.stringify({
     kind: 'effective-turn-authority',
     turnId: `${conversationId}-turn-${turns}`,
@@ -424,10 +552,8 @@ async function seedLongConversation(ctx, app, {
   const presetDoc = await app.contentStore.prepare(app.database, JSON.stringify({
     providerConfigId: 'bench-provider', modelId: 'bench-model'
   }), 'application/json');
+  await app.database.transaction(preparedContentObjectSteps([authDoc, presetDoc]));
 
-  await app.database.transaction(preparedContentObjectSteps([...preparedUsers, ...preparedModels, authDoc, presetDoc]));
-
-  // Insert turns, messages, and context sequence nodes in chunks of 40 turns per tx
   let msgSeq = 0n;
   let prevNodeId = null;
   let segCount = 0n;
@@ -454,19 +580,16 @@ async function seedLongConversation(ctx, app, {
       steps.push(
         repo('Turn').insert({ id: turnId, conversation_id: conversationId, status: 'terminated', created_at: ts, updated_at: ts, terminal_at: ts }),
         repo('TurnTermination').insert({ id: `${turnId}-term`, turn_id: turnId, terminal_status: 'completed', reason: 'completed', created_at: ts }),
-        // User message
         repo('Message').insert({ id: uMsgId, created_at: ts, updated_at: ts, deleted_at: null }),
         repo('MessageRevision').insert({ id: uRevId, message_id: uMsgId, revision_seq: 1n, role: 'user', content_object_id: uContent.id, created_at: ts }),
         repo('MessageCurrentRevisionLink').insert({ id: `${uMsgId}-cur`, message_id: uMsgId, revision_id: uRevId, updated_at: ts }),
         repo('MessagePartOfConversation').insert({ id: `${uMsgId}-part`, conversation_id: conversationId, message_id: uMsgId, message_seq: ++msgSeq, created_at: ts }),
         repo('MessageTurnLink').insert({ id: `${uMsgId}-tl`, message_id: uMsgId, turn_id: turnId, role: 'input', created_at: ts }),
-        // Model message
         repo('Message').insert({ id: mMsgId, created_at: ts, updated_at: ts, deleted_at: null }),
         repo('MessageRevision').insert({ id: mRevId, message_id: mMsgId, revision_seq: 1n, role: 'model', content_object_id: mContent.id, created_at: ts }),
         repo('MessageCurrentRevisionLink').insert({ id: `${mMsgId}-cur`, message_id: mMsgId, revision_id: mRevId, updated_at: ts }),
         repo('MessagePartOfConversation').insert({ id: `${mMsgId}-part`, conversation_id: conversationId, message_id: mMsgId, message_seq: ++msgSeq, created_at: ts }),
         repo('MessageTurnLink').insert({ id: `${mMsgId}-tl`, message_id: mMsgId, turn_id: turnId, role: 'output', created_at: ts }),
-        // Context segments & chain
         repo('ContextSegment').insert({ id: uSegId, content_object_id: uContent.id, segment_kind: 'message', created_at: ts }),
         repo('ContextSegmentSource').insert({ id: `${uSegId}-src`, segment_id: uSegId, source_kind: 'message_revision', source_id: uRevId, source_revision: '1', created_at: ts }),
         repo('ContextSequenceNode').insert({ id: uNodeId, parent_node_id: prevNodeId, segment_id: uSegId, created_at: ts }),
@@ -482,7 +605,6 @@ async function seedLongConversation(ctx, app, {
 
   const rootId = `${conversationId}-ctx-root-1`;
   const authId = `${conversationId}-auth-last`;
-  const presetId = `${conversationId}-preset-last`;
   const headTs = nextIso();
   const handleStateId = (await app.database.snapshot([
     repo('ConversationContextHandleState').list({ where: { conversation_id: conversationId }, limit: 1 })
@@ -638,7 +760,105 @@ async function seedLongConversation(ctx, app, {
     });
   }
 
-  return { conversationId, rootId, lastTurnId, authoritySnapshotId: authId, messageCount: Number(msgSeq), children };
+  return {
+    conversationId,
+    rootId,
+    lastTurnId,
+    authoritySnapshotId: authId,
+    messageCount: Number(msgSeq),
+    distinctBodyPairs: distinctCount,
+    children
+  };
+}
+
+/**
+ * Helper to connect a ClientFeed session and properly ACK BOTH the synchronous initial
+ * snapshot frame returned during connect() AND all subsequent frames.
+ */
+async function connectAndAckFeed(app, { activeConversationId, ackDelayMs = 0, onFrame }) {
+  const pendingInitial = [];
+  let conn = null;
+  let framesReceived = 0;
+  let framesAcked = 0;
+  const inflightAcks = new Set();
+
+  const scheduleAck = (frame) => {
+    const doAck = () => {
+      if (!conn) return;
+      try {
+        app.runtime.clientFeed.acknowledge({
+          sessionId: conn.sessionId,
+          hostBootId: conn.hostBootId,
+          messageSeq: frame.messageSeq
+        });
+        framesAcked += 1;
+      } catch {
+        // Session may have been disconnected during shutdown
+      }
+    };
+    if (ackDelayMs > 0) {
+      const p = delay(ackDelayMs).then(doAck).finally(() => inflightAcks.delete(p));
+      inflightAcks.add(p);
+    } else {
+      doAck();
+    }
+  };
+
+  conn = await app.runtime.clientFeed.connect({
+    activeConversationId,
+    send(frame) {
+      framesReceived += 1;
+      if (onFrame) onFrame(frame);
+      if (conn) scheduleAck(frame);
+      else pendingInitial.push(frame);
+    }
+  });
+
+  // Immediately ACK any initial snapshot frame sent synchronously during connect()
+  for (const frame of pendingInitial.splice(0)) {
+    scheduleAck(frame);
+  }
+
+  return {
+    conn,
+    get framesReceived() { return framesReceived; },
+    get framesAcked() { return framesAcked; },
+    async drainAcks() {
+      while (inflightAcks.size > 0) {
+        await Promise.all([...inflightAcks]);
+      }
+    },
+    disconnect() {
+      app.runtime.clientFeed.disconnect(conn.sessionId);
+    }
+  };
+}
+
+async function fileSizeOrZero(filePath) {
+  if (!filePath) return 0;
+  try {
+    const st = await fs.stat(filePath);
+    return st.size;
+  } catch {
+    return 0;
+  }
+}
+
+function createAssertionCollector() {
+  const checks = [];
+  return {
+    check(name, passed, detail = '') {
+      checks.push({ name, passed: Boolean(passed), ...(detail ? { detail } : {}) });
+      if (!passed) {
+        throw new Error(`Benchmark correctness assertion failed [${name}]${detail ? `: ${detail}` : ''}`);
+      }
+    },
+    summary() {
+      const passed = checks.filter((c) => c.passed).length;
+      const failed = checks.length - passed;
+      return { passed, failed, allPassed: failed === 0, checks };
+    }
+  };
 }
 
 async function measureWindow(ctx, { windowId, runtimeRoot, workspaceRoot = '', app, dbPath, packedCasPath, run }) {
@@ -647,25 +867,38 @@ async function measureWindow(ctx, { windowId, runtimeRoot, workspaceRoot = '', a
   const beforeInspect = app ? await app.database.inspect() : null;
   const beforeCasCache = app ? app.contentStore.inspectReadCache() : null;
 
+  let peakMem = captureMem();
+  const memTimer = setInterval(() => {
+    peakMem = maxMem(peakMem, captureMem());
+  }, 15);
+  if (typeof memTimer.unref === 'function') memTimer.unref();
+
   await globalThis.__limcodeBenchIO.startWindow(windowId, { runtimeRoot, workspaceRoot });
   const t0 = performance.now();
   let extra = {};
   let afterInspect = null;
   let afterCasCache = null;
   let postApp = app;
+  let assertions = { passed: 0, failed: 0, allPassed: true, checks: [] };
+  let throughput = null;
+  let scaleRatio = null;
   try {
+    const assert = createAssertionCollector();
     const out = await run({
-      attachApp(openedApp) {
-        postApp = openedApp;
-        if (!collector) return;
-      }
+      assert,
+      sampleMemory() { peakMem = maxMem(peakMem, captureMem()); },
+      attachApp(openedApp) { postApp = openedApp; }
     });
+    peakMem = maxMem(peakMem, captureMem());
+    assertions = assert.summary();
     if (out && typeof out === 'object') {
       extra = out.extra ?? out;
       if (out.app) postApp = out.app;
+      if (out.throughput) throughput = out.throughput;
+      if (out.scaleRatio) scaleRatio = out.scaleRatio;
     }
   } finally {
-    // Capture wallMs strictly around workload, before stopWindow overhead
+    clearInterval(memTimer);
   }
   const wallMs = performance.now() - t0;
   const rawBuckets = await globalThis.__limcodeBenchIO.stopWindow(windowId);
@@ -675,6 +908,12 @@ async function measureWindow(ctx, { windowId, runtimeRoot, workspaceRoot = '', a
   }
   detach();
   const metricEvents = collector ? collector.snapshot().events : [];
+  const resolvedDbPath = dbPath ?? postApp?.database?.binding?.paths?.databasePath ?? null;
+  const resolvedPackedPath = packedCasPath ?? (postApp?.database?.binding?.paths?.casRootPath
+    ? path.join(postApp.database.binding.paths.casRootPath, 'limcode.cas-small.sqlite')
+    : null);
+  const dbBytes = await fileSizeOrZero(resolvedDbPath);
+  const walBytes = await fileSizeOrZero(resolvedDbPath ? `${resolvedDbPath}-wal` : null);
 
   return {
     wallMs: round(wallMs),
@@ -682,10 +921,14 @@ async function measureWindow(ctx, { windowId, runtimeRoot, workspaceRoot = '', a
     metricEvents,
     inspectDelta: computeInspectDelta(beforeInspect, afterInspect),
     casCacheDelta: computeCasCacheDelta(beforeCasCache, afterCasCache),
-    dbPath: dbPath ?? postApp?.database?.binding?.paths?.databasePath ?? null,
-    packedCasPath: packedCasPath ?? (postApp?.database?.binding?.paths?.casRootPath
-      ? path.join(postApp.database.binding.paths.casRootPath, 'limcode.cas-small.sqlite')
-      : null),
+    dbPath: resolvedDbPath,
+    packedCasPath: resolvedPackedPath,
+    dbBytes,
+    walBytes,
+    peakMem,
+    assertions,
+    throughput,
+    scaleRatio,
     extra
   };
 }
@@ -708,9 +951,20 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
     verifyCalls: 0, verifyBytes: 0
   };
   const sha256 = { calls: 0, bytes: 0 };
+  const handleScan = { calls: 0, hits: 0, misses: 0, totalMs: 0 };
+  const contextTransfer = { calls: 0, segments: 0, packedBytes: 0, logicalBytes: 0, totalMs: 0 };
+  const config = {
+    lockAcquisitions: 0, lockWaitMs: 0, maxLockWaitMs: 0, lockHoldMs: 0, lockWaitSamples: [],
+    storeReads: 0, storeWrites: 0, jsonReads: 0,
+    indexWriteCount: 0, indexWriteBytes: 0, recordWriteCount: 0, recordWriteBytes: 0
+  };
+  const workerMeta = {};
   const fsMap = new Map();
 
   for (const bucket of sample.rawBuckets) {
+    if (bucket.threadMeta) {
+      workerMeta[bucket.role || `thread-${bucket.threadId}`] = bucket.threadMeta;
+    }
     for (const s of bucket.sqlite) {
       const dbTag = s.dbPath.includes('cas-small.sqlite') ? 'cas-packed' : s.dbPath.includes('limcode.sqlite') ? 'runtime' : 'other';
       const key = `${dbTag}|${s.method}|${s.sql}`;
@@ -756,6 +1010,35 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
     for (const key of Object.keys(cas)) cas[key] += bucket.cas[key] || 0;
     sha256.calls += bucket.sha256.calls || 0;
     sha256.bytes += bucket.sha256.bytes || 0;
+    if (bucket.handleScan) {
+      handleScan.calls += bucket.handleScan.calls || 0;
+      handleScan.hits += bucket.handleScan.hits || 0;
+      handleScan.misses += bucket.handleScan.misses || 0;
+      handleScan.totalMs += bucket.handleScan.totalMs || 0;
+    }
+    if (bucket.contextTransfer) {
+      contextTransfer.calls += bucket.contextTransfer.calls || 0;
+      contextTransfer.segments += bucket.contextTransfer.segments || 0;
+      contextTransfer.packedBytes += bucket.contextTransfer.packedBytes || 0;
+      contextTransfer.logicalBytes += bucket.contextTransfer.logicalBytes || 0;
+      contextTransfer.totalMs += bucket.contextTransfer.totalMs || 0;
+    }
+    if (bucket.config) {
+      config.lockAcquisitions += bucket.config.lockAcquisitions || 0;
+      config.lockWaitMs += bucket.config.lockWaitMs || 0;
+      config.maxLockWaitMs = Math.max(config.maxLockWaitMs, bucket.config.maxLockWaitMs || 0);
+      config.lockHoldMs += bucket.config.lockHoldMs || 0;
+      if (Array.isArray(bucket.config.lockWaitSamples)) {
+        config.lockWaitSamples.push(...bucket.config.lockWaitSamples);
+      }
+      config.storeReads += bucket.config.storeReads || 0;
+      config.storeWrites += bucket.config.storeWrites || 0;
+      config.jsonReads += bucket.config.jsonReads || 0;
+      config.indexWriteCount += bucket.config.indexWriteCount || 0;
+      config.indexWriteBytes += bucket.config.indexWriteBytes || 0;
+      config.recordWriteCount += bucket.config.recordWriteCount || 0;
+      config.recordWriteBytes += bucket.config.recordWriteBytes || 0;
+    }
     for (const f of bucket.fsOps) {
       const key = `${f.op}|${f.category}`;
       let cur = fsMap.get(key);
@@ -769,7 +1052,12 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
     }
   }
 
-  // Classify SQLite query plans on the real populated database
+  handleScan.totalMs = round(handleScan.totalMs);
+  contextTransfer.totalMs = round(contextTransfer.totalMs);
+  config.lockWaitMs = round(config.lockWaitMs);
+  config.maxLockWaitMs = round(config.maxLockWaitMs);
+  config.lockHoldMs = round(config.lockHoldMs);
+
   const statements = Array.from(sqlMap.values());
   annotateExplainPlans(ctx, statements, sample.dbPath, sample.packedCasPath, explainCache);
 
@@ -779,9 +1067,8 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
   let totalRowsReturned = 0;
   let totalRowsMutated = 0;
   let totalSqlExecMs = 0;
-  let fullScanExecs = 0;
-  let estimatedFullScanRows = 0;
-  const fullScans = [];
+  let authoritySnapshotReads = 0;
+  const explainDiagnosticScans = [];
 
   for (const st of statements) {
     totalSqlExecs += st.execCount;
@@ -790,11 +1077,12 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
     totalRowsReturned += st.rowsReturned;
     totalRowsMutated += st.rowsMutated;
     totalSqlExecMs += st.execMs;
-    if (st.planKind === 'FULL_SCAN') {
-      fullScanExecs += st.execCount;
+    if (st.reader && /\bauthority_snapshot\b/i.test(st.sql)) {
+      authoritySnapshotReads += st.execCount;
+    }
+    if (st.planKind === 'TABLE_SCAN') {
       const estRows = (st.scannedTableRows ?? 0) * st.execCount;
-      estimatedFullScanRows += estRows;
-      fullScans.push({
+      explainDiagnosticScans.push({
         db: st.db,
         execCount: st.execCount,
         scannedTables: st.scannedTables,
@@ -807,7 +1095,7 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
     }
   }
 
-  fullScans.sort((a, b) => b.estimatedRowsScanned - a.estimatedRowsScanned || b.execCount - a.execCount);
+  explainDiagnosticScans.sort((a, b) => b.estimatedRowsScanned - a.estimatedRowsScanned || b.execCount - a.execCount);
 
   const topSqlByExec = [...statements]
     .sort((a, b) => b.execCount - a.execCount || b.execMs - a.execMs)
@@ -847,21 +1135,42 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
   const fsTotal = fsOpsList.reduce((s, f) => s + f.count, 0);
   const fsByCategory = {};
   const fsByOp = {};
+  let fsWriteBytes = 0;
+  let fsReadBytes = 0;
   for (const f of fsOpsList) {
     fsByCategory[f.category] = (fsByCategory[f.category] ?? 0) + f.count;
     fsByOp[f.op] = (fsByOp[f.op] ?? 0) + f.count;
+    if (f.category !== 'module-load') {
+      if (f.op === 'writeFile' || f.op === 'writeFileSync' || f.op === 'fh.writeFile') fsWriteBytes += f.bytes;
+      else if (f.op === 'readFile' || f.op === 'readFileSync' || f.op === 'fh.read') fsReadBytes += f.bytes;
+    }
   }
   const fsRuntimeOps = fsTotal - (fsByCategory['module-load'] ?? 0);
 
-  // Summarize RuntimePerformanceMetricCollector events
   const finishedDb = sample.metricEvents.filter((e) => e.kind === 'database.request' && e.phase === 'finished');
+  const queueWaits = finishedDb.map((e) => e.workerQueueWaitMs).filter((v) => typeof v === 'number');
+  const roundTrips = finishedDb.map((e) => e.roundTripDurationMs).filter((v) => typeof v === 'number');
   const rootValidates = sample.metricEvents.filter((e) => e.kind === 'database.root_validate');
   const commitListeners = sample.metricEvents.filter((e) => e.kind === 'database.commit_listeners');
   const casPrepareEvents = sample.metricEvents.filter((e) => e.kind === 'cas.prepare');
   const feedSnapshots = sample.metricEvents.filter((e) => e.kind === 'client_feed.snapshot');
 
+  const dbQueueWaitDist = queueWaits.length > 0 ? distribution(queueWaits) : zeroDist();
+  const dbRoundTripDist = roundTrips.length > 0 ? distribution(roundTrips) : zeroDist();
+  const configLockWaitDist = config.lockWaitSamples.length > 0 ? distribution(config.lockWaitSamples) : zeroDist();
+
+  const peakMem = sample.peakMem ?? captureMem();
+  const throughputMetric = sample.throughput
+    ? {
+        unit: sample.throughput.unit,
+        count: sample.throughput.count,
+        perSec: sample.wallMs > 0 ? round((sample.throughput.count / sample.wallMs) * 1000) : 0
+      }
+    : null;
+
   return {
     wallMs: sample.wallMs,
+    workerMeta,
     sqlite: {
       totalExecs: totalSqlExecs,
       readExecs: totalReadExecs,
@@ -870,9 +1179,7 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
       rowsReturned: totalRowsReturned,
       rowsMutated: totalRowsMutated,
       totalExecMs: round(totalSqlExecMs),
-      fullScanExecs,
-      estimatedFullScanRows,
-      fullScans: fullScans.slice(0, 10),
+      explainDiagnosticScans: explainDiagnosticScans.slice(0, 10),
       topByExec: topSqlByExec,
       topByTime: topSqlByTime
     },
@@ -884,6 +1191,8 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
       packedCasWorkerByKind: packedIpc,
       runtimeMetrics: {
         workerQueueWaitMs: round(sumField(finishedDb, 'workerQueueWaitMs')),
+        workerQueueWaitDist: dbQueueWaitDist,
+        workerRoundTripDist: dbRoundTripDist,
         workerExecuteMs: round(sumField(finishedDb, 'workerExecuteDurationMs')),
         writeLockWaitMs: round(sumField(finishedDb, 'writeLockWaitMs')),
         writeLockHoldMs: round(sumField(finishedDb, 'writeLockHoldMs')),
@@ -901,18 +1210,69 @@ function mergeAndAnalyzeSample(ctx, sample, explainCache) {
     },
     cas,
     sha256,
+    handleScan,
+    contextTransfer,
+    config: {
+      lockAcquisitions: config.lockAcquisitions,
+      lockWaitMs: config.lockWaitMs,
+      maxLockWaitMs: config.maxLockWaitMs,
+      lockWaitDist: configLockWaitDist,
+      lockHoldMs: config.lockHoldMs,
+      storeReads: config.storeReads,
+      storeWrites: config.storeWrites,
+      jsonReads: config.jsonReads,
+      indexWriteCount: config.indexWriteCount,
+      indexWriteBytes: config.indexWriteBytes,
+      recordWriteCount: config.recordWriteCount,
+      recordWriteBytes: config.recordWriteBytes
+    },
     fs: {
       totalOps: fsTotal,
       runtimeOps: fsRuntimeOps,
+      writeBytes: fsWriteBytes,
+      readBytes: fsReadBytes,
       byCategory: fsByCategory,
       byOp: fsByOp,
       topOps: fsOpsList.slice(0, 12)
     },
+    memoryWalFs: {
+      peakRssMB: round(peakMem.rss / (1024 * 1024)),
+      peakHeapUsedMB: round(peakMem.heapUsed / (1024 * 1024)),
+      peakExternalMB: round(peakMem.external / (1024 * 1024)),
+      peakArrayBuffersMB: round(peakMem.arrayBuffers / (1024 * 1024)),
+      dbBytes: sample.dbBytes ?? 0,
+      walBytes: sample.walBytes ?? 0,
+      fsRuntimeOps,
+      fsWriteBytes,
+      fsReadBytes
+    },
+    duplicateWork: {
+      handleScanCalls: handleScan.calls,
+      handleScanHits: handleScan.hits,
+      handleScanMisses: handleScan.misses,
+      contextPackedTransferCalls: contextTransfer.calls,
+      contextPackedTransferBytes: contextTransfer.packedBytes,
+      configStoreReads: config.storeReads,
+      configIndexWriteCount: config.indexWriteCount,
+      configIndexWriteBytes: config.indexWriteBytes,
+      configLockWaitMs: config.lockWaitMs,
+      authoritySnapshotReads,
+      sha256Calls: sha256.calls,
+      sha256Bytes: sha256.bytes
+    },
+    throughput: throughputMetric,
+    scaleRatio: sample.scaleRatio ?? null,
+    assertions: sample.assertions ?? { passed: 0, failed: 0, allPassed: true, checks: [] },
     inspectDelta: sample.inspectDelta,
     casCacheDelta: sample.casCacheDelta,
     extra: sample.extra
   };
 }
+
+// Informational EXPLAIN annotation (never used as a misleading FULL_SCAN=0 gate; excludes CTE/virtual tables)
+const NON_DOMAIN_SQLITE_TABLES = new Set([
+  'CONSTANT', 'SUBQUERY', 'CHAIN', 'JSON_EACH', 'JSON_TREE', 'SQLITE_MASTER', 'SQLITE_SCHEMA', 'SQLITE_TEMP_MASTER'
+]);
 
 function annotateExplainPlans(ctx, statements, runtimeDbPath, packedCasPath, cache) {
   const handles = new Map();
@@ -973,7 +1333,6 @@ function annotateExplainPlans(ctx, statements, runtimeDbPath, packedCasPath, cac
       }
       try {
         const explainStmt = db.prepare(`EXPLAIN QUERY PLAN ${trimmed}`);
-        // Bind dummy parameters for named (@foo / :foo / $foo) or positional (?) placeholders
         const namedMatches = [...trimmed.matchAll(/[@:$]([a-zA-Z_][a-zA-Z0-9_]*)/g)];
         let rows;
         if (namedMatches.length > 0) {
@@ -981,7 +1340,6 @@ function annotateExplainPlans(ctx, statements, runtimeDbPath, packedCasPath, cac
           for (const m of namedMatches) bindObj[m[1]] = 1;
           rows = explainStmt.all(bindObj);
         } else {
-          // Strip single-quoted string literals before counting positional '?'
           const stripped = trimmed.replace(/'(?:''|[^'])*'/g, "''");
           const qCount = (stripped.match(/\?/g) || []).length;
           rows = qCount > 0 ? explainStmt.all(...Array(qCount).fill(1)) : explainStmt.all();
@@ -989,21 +1347,20 @@ function annotateExplainPlans(ctx, statements, runtimeDbPath, packedCasPath, cac
         const details = rows.map((r) => String(r.detail ?? '')).filter(Boolean);
         const planStr = details.join(' | ');
         const scanMatches = [...planStr.matchAll(/\bSCAN\s+(?:TABLE\s+)?([a-zA-Z0-9_]+)(?:\s+AS\s+[a-zA-Z0-9_]+)?(?:\s+USING\s+([A-Z\s]+))?/gi)];
-        const fullScanTables = [];
+        const scannedTables = [];
         for (const m of scanMatches) {
           const table = m[1];
           const usingClause = (m[2] || '').toUpperCase();
-          if (table.toUpperCase() === 'CONSTANT' || table.toUpperCase() === 'SUBQUERY') continue;
-          // SCAN table USING COVERING INDEX is still a full index scan; SCAN table with no index is a full table scan.
+          if (NON_DOMAIN_SQLITE_TABLES.has(table.toUpperCase())) continue;
           if (!usingClause || usingClause.includes('INDEX')) {
-            fullScanTables.push(table);
+            scannedTables.push(table);
           }
         }
         let planKind = 'INDEX_SCAN';
         let scannedTableRows = 0;
-        if (fullScanTables.length > 0) {
-          planKind = 'FULL_SCAN';
-          for (const tbl of new Set(fullScanTables)) {
+        if (scannedTables.length > 0) {
+          planKind = 'TABLE_SCAN';
+          for (const tbl of new Set(scannedTables)) {
             scannedTableRows += getTableCount(db, targetPath, tbl);
           }
         } else if (/\bUSE TEMP B-TREE\b/i.test(planStr)) {
@@ -1011,7 +1368,7 @@ function annotateExplainPlans(ctx, statements, runtimeDbPath, packedCasPath, cac
         } else if (!st.reader) {
           planKind = 'WRITE';
         }
-        const annotated = { planKind, plan: planStr, scannedTables: [...new Set(fullScanTables)], scannedTableRows };
+        const annotated = { planKind, plan: planStr, scannedTables: [...new Set(scannedTables)], scannedTableRows };
         cache.set(cacheKey, annotated);
         Object.assign(st, annotated);
       } catch (err) {
@@ -1035,21 +1392,43 @@ function annotateExplainPlans(ctx, statements, runtimeDbPath, packedCasPath, cac
 
 function summarizeScenario(name, description, analyzedSamples) {
   const walls = analyzedSamples.map((s) => s.wallMs);
-  // Pick median sample by wallMs as representative detailed breakdown
   const sortedByWall = [...analyzedSamples].sort((a, b) => a.wallMs - b.wallMs);
   const rep = sortedByWall[Math.floor(sortedByWall.length / 2)];
+  const totalPassed = analyzedSamples.reduce((s, a) => s + (a.assertions?.passed ?? 0), 0);
+  const totalFailed = analyzedSamples.reduce((s, a) => s + (a.assertions?.failed ?? 0), 0);
+
+  const wallDist = distribution(walls);
+  const decisionMetrics = {
+    latency: {
+      wallMs: wallDist,
+      dbQueueWaitMs: rep.ipc.runtimeMetrics.workerQueueWaitDist,
+      dbRoundTripMs: rep.ipc.runtimeMetrics.workerRoundTripDist
+    },
+    duplicateWork: rep.duplicateWork,
+    throughput: rep.throughput,
+    scaleRatio: rep.scaleRatio,
+    memoryWalFs: rep.memoryWalFs,
+    correctness: {
+      passed: totalPassed,
+      failed: totalFailed,
+      allPassed: totalFailed === 0,
+      representativeChecks: rep.assertions?.checks ?? []
+    }
+  };
+
   return {
     name,
     description,
     sampleCount: analyzedSamples.length,
-    wallMs: distribution(walls),
+    wallMs: wallDist,
+    decisionMetrics,
     representative: rep,
     allWallMs: walls
   };
 }
 
 // ===========================================================================
-// Scenario (a): Idle runtime for N seconds
+// Scenario 1: Idle runtime for N seconds
 // ===========================================================================
 async function scenarioIdle(ctx, { idleMs }) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'limcode-bench-idle-'));
@@ -1057,7 +1436,7 @@ async function scenarioIdle(ctx, { idleMs }) {
   const authority = new ctx.kernel.RootAuthority(() => runtimeRoot);
   await ctx.kernel.initializeEmptyRuntimeRoot(authority);
   let app;
-  let feedConn;
+  let feed;
   const explainCache = new Map();
   try {
     app = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx));
@@ -1068,38 +1447,31 @@ async function scenarioIdle(ctx, { idleMs }) {
       includeTaskList: true,
       includeChildAgents: 3
     });
-    const frames = [];
-    feedConn = await app.runtime.clientFeed.connect({
-      activeConversationId: 'idle-main',
-      send(frame) { frames.push(frame); }
-    });
-    if (frames[0]) {
-      app.runtime.clientFeed.acknowledge({
-        sessionId: feedConn.sessionId,
-        hostBootId: feedConn.hostBootId,
-        messageSeq: frames[0].messageSeq
-      });
-    }
-    // Let initial startup convergence settle before starting idle measurement
+    feed = await connectAndAckFeed(app, { activeConversationId: 'idle-main' });
     await delay(400);
 
     const raw = await measureWindow(ctx, {
       windowId: 'idle-0',
       runtimeRoot,
       app,
-      async run() {
-        const beforeFrames = frames.length;
+      async run({ assert }) {
+        const beforeFrames = feed.framesReceived;
+        assert.check('initial-feed-snapshot-acked', feed.framesAcked >= 1, `acked=${feed.framesAcked}`);
         await delay(idleMs);
-        return { idleMs, framesReceivedWhileIdle: frames.length - beforeFrames };
+        const framesWhileIdle = feed.framesReceived - beforeFrames;
+        return {
+          extra: { idleMs, framesReceivedWhileIdle: framesWhileIdle, totalFramesAcked: feed.framesAcked },
+          throughput: { unit: 'idle-sec', count: round(idleMs / 1000) }
+        };
       }
     });
     const dbPath = app.database.binding.paths.databasePath;
     const packedCasPath = path.join(app.database.binding.paths.casRootPath, 'limcode.cas-small.sqlite');
-    if (feedConn) app.runtime.clientFeed.disconnect(feedConn.sessionId);
+    feed.disconnect();
     await app.close();
     app = null;
     const analyzed = mergeAndAnalyzeSample(ctx, { ...raw, dbPath, packedCasPath }, explainCache);
-    return summarizeScenario('idle', `Idle runtime with active feed + 10 conversations + 3 settled children for ${idleMs}ms`, [analyzed]);
+    return summarizeScenario('idle', `Idle runtime with active ACKed feed + 10 convs + 3 settled children for ${idleMs}ms`, [analyzed]);
   } finally {
     if (app) await app.close().catch(() => undefined);
     await fs.rm(dir, { recursive: true, force: true });
@@ -1107,7 +1479,7 @@ async function scenarioIdle(ctx, { idleMs }) {
 }
 
 // ===========================================================================
-// Scenario (b): Long conversation (200+ turns) cold initial load & Client Feed projection
+// Scenario 2: Long conversation cold load (unique bodies + 1x vs 10x history scale ratio)
 // ===========================================================================
 async function scenarioLongConvLoad(ctx, { samples, turns }) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'limcode-bench-load-'));
@@ -1115,14 +1487,80 @@ async function scenarioLongConvLoad(ctx, { samples, turns }) {
   const authority = new ctx.kernel.RootAuthority(() => runtimeRoot);
   await ctx.kernel.initializeEmptyRuntimeRoot(authority);
 
-  // Seed once, then cold-reopen for each measured sample
+  // Also measure fixed single-conversation projection at 1x (10 unrelated convs) vs 10x (100 unrelated convs)
+  const scaleSmallDir = path.join(dir, 'scale-1x', 'runtime');
+  const scaleLargeDir = path.join(dir, 'scale-10x', 'runtime');
+  const scaleSmallAuth = new ctx.kernel.RootAuthority(() => scaleSmallDir);
+  const scaleLargeAuth = new ctx.kernel.RootAuthority(() => scaleLargeDir);
+  await ctx.kernel.initializeEmptyRuntimeRoot(scaleSmallAuth);
+  await ctx.kernel.initializeEmptyRuntimeRoot(scaleLargeAuth);
+
+  let s1 = await ctx.kernel.ReliableKernelApplication.open(scaleSmallAuth, createDeps(ctx, { holdRuntimeConvergence: true }));
+  await seedLongConversation(ctx, s1, { conversationId: 'fixed-conv', turns: 20, sidebarCount: 10, includeTaskList: true, includeChildAgents: 0 });
+  await s1.close();
+  s1 = null;
+
+  let s10 = await ctx.kernel.ReliableKernelApplication.open(scaleLargeAuth, createDeps(ctx, { holdRuntimeConvergence: true }));
+  await seedLongConversation(ctx, s10, { conversationId: 'fixed-conv', turns: 20, sidebarCount: 100, includeTaskList: true, includeChildAgents: 0 });
+  await s10.close();
+  s10 = null;
+
+  const measureFixedProbe = async (authObj, rootPath, tag) => {
+    let probeApp;
+    let probeFeed;
+    const collector = new ctx.RuntimePerformanceMetricCollector(50_000);
+    await globalThis.__limcodeBenchIO.startWindow(tag, { runtimeRoot: rootPath });
+    const t0 = performance.now();
+    let detach = () => {};
+    try {
+      probeApp = await ctx.kernel.ReliableKernelApplication.open(authObj, createDeps(ctx, { holdRuntimeConvergence: true }));
+      detach = probeApp.database.attachPerformanceMetrics(collector);
+      probeFeed = await connectAndAckFeed(probeApp, { activeConversationId: 'fixed-conv' });
+      const hist = await probeApp.database.conversationHistoryProjection({ scopeKind: 'all', pageIndex: 0, limit: 20 });
+      if (hist.conversations.length < 10) throw new Error(`Expected >=10 conversations in scale probe, got ${hist.conversations.length}`);
+    } finally {
+      const wallMs = performance.now() - t0;
+      const rawBuckets = await globalThis.__limcodeBenchIO.stopWindow(tag);
+      detach();
+      if (probeFeed) probeFeed.disconnect();
+      if (probeApp) await probeApp.close();
+      let sqlExecs = 0;
+      let rowsReturned = 0;
+      for (const b of rawBuckets) {
+        for (const st of b.sqlite) {
+          sqlExecs += st.execCount;
+          rowsReturned += st.rowsReturned;
+        }
+      }
+      return { wallMs: round(wallMs), sqlExecs, rowsReturned };
+    }
+  };
+
+  const probe1x = await measureFixedProbe(scaleSmallAuth, scaleSmallDir, 'scale-probe-1x');
+  const probe10x = await measureFixedProbe(scaleLargeAuth, scaleLargeDir, 'scale-probe-10x');
+  const scaleRatio = {
+    baseHistoryConvs: 10,
+    scaledHistoryConvs: 100,
+    baseWallMs: probe1x.wallMs,
+    scaledWallMs: probe10x.wallMs,
+    wallRatio: probe1x.wallMs > 0 ? round(probe10x.wallMs / probe1x.wallMs) : 0,
+    baseSqlExecs: probe1x.sqlExecs,
+    scaledSqlExecs: probe10x.sqlExecs,
+    sqlExecRatio: probe1x.sqlExecs > 0 ? round(probe10x.sqlExecs / probe1x.sqlExecs) : 0,
+    baseRowsReturned: probe1x.rowsReturned,
+    scaledRowsReturned: probe10x.rowsReturned,
+    rowsReturnedRatio: probe1x.rowsReturned > 0 ? round(probe10x.rowsReturned / probe1x.rowsReturned) : 0
+  };
+
+  // Seed main long-conv with 100% unique bodies (distinctCount = turns)
   let seeder = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { holdRuntimeConvergence: true }));
   const seeded = await seedLongConversation(ctx, seeder, {
     conversationId: 'long-conv',
     turns,
     sidebarCount: 50,
     includeTaskList: true,
-    includeChildAgents: 0
+    includeChildAgents: 0,
+    uniqueBodies: true
   });
   const dbPath = seeder.database.binding.paths.databasePath;
   const packedCasPath = path.join(seeder.database.binding.paths.casRootPath, 'limcode.cas-small.sqlite');
@@ -1134,8 +1572,10 @@ async function scenarioLongConvLoad(ctx, { samples, turns }) {
   try {
     for (let i = 0; i < samples; i++) {
       let app;
-      let feedConn;
+      let feed;
       const collector = new ctx.RuntimePerformanceMetricCollector(200_000);
+      const assert = createAssertionCollector();
+      let peakMem = captureMem();
       await globalThis.__limcodeBenchIO.startWindow(`load-${i}`, { runtimeRoot });
       const t0 = performance.now();
       let detach = () => {};
@@ -1143,20 +1583,18 @@ async function scenarioLongConvLoad(ctx, { samples, turns }) {
       let pageMessages = 0;
       let historyEntries = 0;
       let bodyBytesRead = 0;
+      let uniqueHydratedCount = 0;
       try {
         app = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { holdRuntimeConvergence: true }));
         detach = app.database.attachPerformanceMetrics(collector);
 
-        // 1. Connect Client Feed -> triggers initial clientProjectionSnapshot
-        const frames = [];
-        feedConn = await app.runtime.clientFeed.connect({
+        let snap = null;
+        feed = await connectAndAckFeed(app, {
           activeConversationId: seeded.conversationId,
-          send(frame) { frames.push(frame); }
+          onFrame(frame) { if (!snap) snap = frame; }
         });
-        const snap = frames[0];
         snapshotBytes = snap ? Buffer.byteLength(JSON.stringify(snap), 'utf8') : 0;
 
-        // 2. Sidebar history projection page (50 conversations)
         const history = await app.database.conversationHistoryProjection({
           scopeKind: 'all',
           pageIndex: 0,
@@ -1164,7 +1602,6 @@ async function scenarioLongConvLoad(ctx, { samples, turns }) {
         });
         historyEntries = history.conversations.length;
 
-        // 3. Backward keyset page of visible messages
         const windowMsgs = snap?.projections?.activeConversationWindow?.messages ?? [];
         const oldestMsg = windowMsgs[0];
         const olderPage = await app.database.clientVisibleMessageHistoryPage({
@@ -1175,8 +1612,8 @@ async function scenarioLongConvLoad(ctx, { samples, turns }) {
         });
         pageMessages = olderPage.records?.Message?.length ?? 0;
 
-        // 4. Hydrate message bodies for the visible window (simulating panel render)
         const contentIds = [...new Set(windowMsgs.slice(-40).map((m) => m.content_object_id).filter(Boolean))];
+        uniqueHydratedCount = contentIds.length;
         if (contentIds.length > 0) {
           const metaRows = (await app.database.snapshot(
             contentIds.map((id) => ctx.repo('ContentObject').get(id))
@@ -1184,13 +1621,22 @@ async function scenarioLongConvLoad(ctx, { samples, turns }) {
           const bufs = await app.contentStore.readMany(metaRows);
           bodyBytesRead = bufs.reduce((s, b) => s + b.byteLength, 0);
         }
+
+        peakMem = maxMem(peakMem, captureMem());
+        assert.check('unique-bodies-seeded', seeded.distinctBodyPairs === turns, `distinct=${seeded.distinctBodyPairs}, turns=${turns}`);
+        assert.check('initial-snapshot-received-and-acked', snapshotBytes > 0 && feed.framesAcked >= 1, `bytes=${snapshotBytes}, acked=${feed.framesAcked}`);
+        assert.check('sidebar-page-populated', historyEntries === 50, `historyEntries=${historyEntries}`);
+        assert.check('older-page-populated', pageMessages > 0, `pageMessages=${pageMessages}`);
+        assert.check('hydrated-bodies-unique-and-nonempty', uniqueHydratedCount >= 40 && bodyBytesRead > 0, `unique=${uniqueHydratedCount}, bytes=${bodyBytesRead}`);
       } finally {
         const wallMs = performance.now() - t0;
         const rawBuckets = await globalThis.__limcodeBenchIO.stopWindow(`load-${i}`);
         const afterInspect = app ? await app.database.inspect().catch(() => null) : null;
         const afterCasCache = app ? app.contentStore.inspectReadCache() : null;
+        const dbBytes = await fileSizeOrZero(dbPath);
+        const walBytes = await fileSizeOrZero(`${dbPath}-wal`);
         detach();
-        if (feedConn && app) app.runtime.clientFeed.disconnect(feedConn.sessionId);
+        if (feed) feed.disconnect();
         if (app) await app.close();
 
         const analyzed = mergeAndAnalyzeSample(ctx, {
@@ -1201,14 +1647,29 @@ async function scenarioLongConvLoad(ctx, { samples, turns }) {
           casCacheDelta: computeCasCacheDelta(null, afterCasCache),
           dbPath,
           packedCasPath,
-          extra: { turns, snapshotBytes, historyEntries, olderPageMessages: pageMessages, hydratedBodyBytes: bodyBytesRead }
+          dbBytes,
+          walBytes,
+          peakMem,
+          assertions: assert.summary(),
+          throughput: { unit: 'messages-projected', count: pageMessages + uniqueHydratedCount },
+          scaleRatio,
+          extra: {
+            turns,
+            distinctBodyPairs: seeded.distinctBodyPairs,
+            snapshotBytes,
+            historyEntries,
+            olderPageMessages: pageMessages,
+            uniqueHydratedCount,
+            hydratedBodyBytes: bodyBytesRead,
+            scaleRatio
+          }
         }, explainCache);
         analyzedSamples.push(analyzed);
       }
     }
     return summarizeScenario(
       'long-conv-load',
-      `Cold open + feed connect + sidebar 50 + backward page + 40-msg body hydrate (${turns} turns / ${seeded.messageCount} msgs)`,
+      `Cold open + ACKed feed + sidebar 50 + backward page + 40 unique-body hydrate (${turns} unique turns) + 1x/10x scale probe`,
       analyzedSamples
     );
   } finally {
@@ -1217,7 +1678,7 @@ async function scenarioLongConvLoad(ctx, { samples, turns }) {
 }
 
 // ===========================================================================
-// Scenario (c): Active Turn streaming (200 deltas + 5 tool calls + feed attached)
+// Scenario 3: Active Turn streaming (normal ACK + slow ACK + hidden-tab suspend/resume)
 // ===========================================================================
 async function scenarioActiveStreaming(ctx, { samples, deltas }) {
   const explainCache = new Map();
@@ -1229,13 +1690,13 @@ async function scenarioActiveStreaming(ctx, { samples, deltas }) {
     const authority = new ctx.kernel.RootAuthority(() => runtimeRoot);
     await ctx.kernel.initializeEmptyRuntimeRoot(authority);
 
-    const provider = {
+    const expectedFinalMarker = `BENCH_FINAL_MARKER_${i}`;
+    const makeProvider = () => ({
       providerId: 'bench-provider',
       async sendFullRequest(request, controls) {
         const roundNum = Number(request.recipe?.round ?? 1);
         let seq = 0;
         if (roundNum === 1) {
-          // Stream half the deltas as thought + text, then emit 5 tool calls (3 parallel readonly + 2 sequential)
           const firstHalf = Math.floor(deltas / 2);
           for (let d = 1; d <= firstHalf; d++) {
             await controls.onEvent({
@@ -1254,18 +1715,17 @@ async function scenarioActiveStreaming(ctx, { samples, deltas }) {
               parts: [
                 { thought: true, text: 'Planning 5 tool calls for benchmark.' },
                 { text: 'Running tools now.' },
-                { id: `call-r1-${i}`, functionCall: { name: 'bench_read', args: { file: 'a.ts', scheduling: 'parallel' } } },
-                { id: `call-r2-${i}`, functionCall: { name: 'bench_read', args: { file: 'b.ts', scheduling: 'parallel' } } },
-                { id: `call-r3-${i}`, functionCall: { name: 'bench_read', args: { file: 'c.ts', scheduling: 'parallel' } } },
-                { id: `call-w1-${i}`, functionCall: { name: 'bench_write', args: { note: 'step1' } } },
-                { id: `call-w2-${i}`, functionCall: { name: 'bench_write', args: { note: 'step2' } } }
+                { id: `call-r1-${i}-${seq}`, functionCall: { name: 'bench_read', args: { file: 'a.ts', scheduling: 'parallel' } } },
+                { id: `call-r2-${i}-${seq}`, functionCall: { name: 'bench_read', args: { file: 'b.ts', scheduling: 'parallel' } } },
+                { id: `call-r3-${i}-${seq}`, functionCall: { name: 'bench_read', args: { file: 'c.ts', scheduling: 'parallel' } } },
+                { id: `call-w1-${i}-${seq}`, functionCall: { name: 'bench_write', args: { note: 'step1' } } },
+                { id: `call-w2-${i}-${seq}`, functionCall: { name: 'bench_write', args: { note: 'step2' } } }
               ]
             },
             usage: { input_tokens: 1500, output_tokens: 400, total_tokens: 1900 }
           });
           return;
         }
-        // Round 2: stream remaining deltas and finish
         const secondHalf = deltas - Math.floor(deltas / 2);
         let finalText = '';
         for (let d = 1; d <= secondHalf; d++) {
@@ -1277,6 +1737,7 @@ async function scenarioActiveStreaming(ctx, { samples, deltas }) {
             content: { type: 'text_delta', text: chunk }
           });
         }
+        finalText += expectedFinalMarker;
         await controls.onEvent({
           kind: 'completed',
           streamSeq: String(++seq),
@@ -1284,65 +1745,248 @@ async function scenarioActiveStreaming(ctx, { samples, deltas }) {
           usage: { input_tokens: 2200, output_tokens: 600, total_tokens: 2800 }
         });
       }
-    };
+    });
 
     let app;
-    let feed1;
-    let feed2;
     try {
-      app = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { provider, holdRuntimeConvergence: true }));
-      const convId = `stream-conv-${i}`;
+      app = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { provider: makeProvider(), holdRuntimeConvergence: true }));
+      const convNormal = `stream-normal-${i}`;
+      const convSlow = `stream-slow-${i}`;
+      const convHidden = `stream-hidden-${i}`;
       const now = new Date().toISOString();
-      await app.database.transaction([
-        ctx.repo('Conversation').insert({ id: convId, title: 'Stream bench', status: 'active', created_at: now, updated_at: now }),
-        ctx.emptyConversationContextHandleStateStep(convId, now),
-        ctx.repo('AgentConversationLink').insert({ id: `${convId}-agent`, conversation_id: convId, agent_id: 'agent-main', role: 'default', created_at: now, updated_at: now })
-      ]);
+      const seedSteps = [];
+      for (const cid of [convNormal, convSlow, convHidden]) {
+        seedSteps.push(
+          ctx.repo('Conversation').insert({ id: cid, title: `Stream ${cid}`, status: 'active', created_at: now, updated_at: now }),
+          ctx.emptyConversationContextHandleStateStep(cid, now),
+          ctx.repo('AgentConversationLink').insert({ id: `${cid}-agent`, conversation_id: cid, agent_id: 'agent-main', role: 'default', created_at: now, updated_at: now })
+        );
+      }
+      await app.database.transaction(seedSteps);
 
-      // Attach 2 Client Feed subscribers (simulating main panel + sidebar/secondary)
-      let feedFrames = 0;
-      const onFrame = (connRef) => (frame) => {
-        feedFrames += 1;
-        if (connRef.current) {
-          app.runtime.clientFeed.acknowledge({
-            sessionId: connRef.current.sessionId,
-            hostBootId: connRef.current.hostBootId,
-            messageSeq: frame.messageSeq
-          });
+      // Mode A: Normal ACK (2 feed subscribers, initial snapshot properly ACKed)
+      let normalDeliveredFrames = 0;
+      let normalLastCommitSeq = 0n;
+      const feed1 = await connectAndAckFeed(app, {
+        activeConversationId: convNormal,
+        onFrame(frame) {
+          normalDeliveredFrames += 1;
+          const rawSeq = frame.snapshotCommitSeq ?? frame.commitSeq;
+          if (rawSeq !== undefined) normalLastCommitSeq = BigInt(rawSeq);
+        }
+      });
+      const feed2 = await connectAndAckFeed(app, {
+        activeConversationId: null,
+        onFrame() { normalDeliveredFrames += 1; }
+      });
+
+      // Mode B: Slow ACK subscriber (15ms simulated webview delay)
+      let slowDeliveredFrames = 0;
+      let slowSnapshots = 0;
+      const slowFeed = await connectAndAckFeed(app, {
+        activeConversationId: convSlow,
+        ackDelayMs: 15,
+        onFrame(frame) {
+          slowDeliveredFrames += 1;
+          if (frame.type === 'reliable-kernel.snapshot') slowSnapshots += 1;
+        }
+      });
+
+      // Mode C: Hidden-tab suspend/resume via real ReliableKernelWebviewFeedBridge
+      // Handles BOTH full-snapshot resume AND incremental delta (reliable-kernel.changes) resume.
+      const hiddenMessages = [];
+      let hiddenFeedFramesWhileHidden = 0;
+      let hiddenResuming = false;
+      let hiddenResumeMode = null;
+      let hiddenResumeFrames = 0;
+      let hiddenCommitSeq = 0n;
+      const hiddenContentIds = new Set();
+      let hiddenTabVisible = true;
+      let hiddenClientId = null;
+      const mockWebview = {
+        async postMessage(msg) {
+          hiddenMessages.push(msg);
+          if (msg && (msg.type === 'reliable-kernel.snapshot' || msg.type === 'reliable-kernel.changes')) {
+            if (!hiddenTabVisible) {
+              hiddenFeedFramesWhileHidden += 1;
+            } else {
+              if (hiddenResuming) {
+                hiddenResumeFrames += 1;
+                if (msg.type === 'reliable-kernel.snapshot') hiddenResumeMode = 'snapshot';
+                else if (!hiddenResumeMode) hiddenResumeMode = 'delta';
+              }
+              const rawCommitSeq = msg.snapshotCommitSeq ?? msg.commitSeq;
+              if (rawCommitSeq !== undefined) {
+                const seqVal = BigInt(rawCommitSeq);
+                if (seqVal > hiddenCommitSeq) hiddenCommitSeq = seqVal;
+              }
+              if (msg.type === 'reliable-kernel.snapshot') {
+                hiddenContentIds.clear();
+                for (const m of msg.projections?.activeConversationWindow?.messages ?? []) {
+                  if (m?.content_object_id) hiddenContentIds.add(String(m.content_object_id));
+                }
+                for (const r of msg.records?.MessageRevision ?? []) {
+                  if (r?.content_object_id) hiddenContentIds.add(String(r.content_object_id));
+                }
+              } else if (msg.type === 'reliable-kernel.changes') {
+                for (const ch of msg.changes ?? []) {
+                  if ((ch?.type === 'Message' || ch?.type === 'MessageRevision') && ch.operation === 'upsert' && ch.record?.content_object_id) {
+                    hiddenContentIds.add(String(ch.record.content_object_id));
+                  }
+                }
+              }
+            }
+            if (hiddenClientId && msg.messageSeq && msg.sessionId && msg.hostBootId) {
+              await app.webviewFeed.handleControl(hiddenClientId, {
+                type: 'reliable-kernel.ack',
+                sessionId: msg.sessionId,
+                hostBootId: msg.hostBootId,
+                messageSeq: msg.messageSeq
+              });
+            }
+          }
+          return true;
         }
       };
-      const ref1 = { current: null };
-      const ref2 = { current: null };
-      feed1 = await app.runtime.clientFeed.connect({ activeConversationId: convId, send: onFrame(ref1) });
-      ref1.current = feed1;
-      feed2 = await app.runtime.clientFeed.connect({ activeConversationId: null, send: onFrame(ref2) });
-      ref2.current = feed2;
+      hiddenClientId = app.webviewFeed.attach(mockWebview, { kind: 'mainPanel', conversationId: convHidden });
+      app.webviewFeed.reconnect(hiddenClientId, convHidden);
+      await delay(50);
 
       const raw = await measureWindow(ctx, {
         windowId: `stream-${i}`,
         runtimeRoot,
         app,
-        async run() {
-          const framesBefore = feedFrames;
-          const outcome = await app.agentLoop.runInput({
-            source: { kind: 'command', key: `stream-input-${i}` },
-            conversationId: convId,
-            leaseOwnerId: `stream-owner-${i}`,
+        async run({ assert }) {
+          // 1. Normal ACK turn
+          const normalBefore = normalDeliveredFrames;
+          const tNormal0 = performance.now();
+          const outNormal = await app.agentLoop.runInput({
+            source: { kind: 'command', key: `stream-normal-input-${i}` },
+            conversationId: convNormal,
+            leaseOwnerId: `stream-owner-normal-${i}`,
             hostBootId: app.database.hostBootId,
             leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
-            content: 'Execute multi-tool streaming turn.'
+            content: 'Execute normal-ACK streaming turn.'
           });
-          if (outcome.terminalStatus !== 'completed') {
-            throw new Error(`Streaming turn ended with ${outcome.terminalStatus}`);
+          const normalMs = round(performance.now() - tNormal0);
+          await feed1.drainAcks();
+          await feed2.drainAcks();
+          const normalConsumed = normalDeliveredFrames - normalBefore;
+
+          // Verify final model message persisted with expected marker
+          const normalSnap = await app.database.clientProjectionSnapshot(convNormal);
+          const normalMsgs = normalSnap.snapshot.activeConversationWindow?.messages ?? [];
+          const normalLastMsg = normalMsgs[normalMsgs.length - 1];
+          const normalBodyRow = normalLastMsg ? (await app.database.snapshot([ctx.repo('ContentObject').get(normalLastMsg.content_object_id)])).snapshot[0] : null;
+          const normalBodyText = normalBodyRow ? (await app.contentStore.read(normalBodyRow)).toString('utf8') : '';
+
+          assert.check('normal-turn-completed', outNormal.terminalStatus === 'completed', `status=${outNormal.terminalStatus}`);
+          assert.check('normal-feed-frames-consumed', normalConsumed > 0 && feed1.framesAcked > 1, `consumed=${normalConsumed}, acked1=${feed1.framesAcked}`);
+          assert.check('normal-expected-content-delivered', normalBodyText.includes(expectedFinalMarker), `markerFound=${normalBodyText.includes(expectedFinalMarker)}`);
+
+          // 2. Slow ACK turn (15ms simulated webview ACK delay)
+          const slowBefore = slowDeliveredFrames;
+          const tSlow0 = performance.now();
+          const outSlow = await app.agentLoop.runInput({
+            source: { kind: 'command', key: `stream-slow-input-${i}` },
+            conversationId: convSlow,
+            leaseOwnerId: `stream-owner-slow-${i}`,
+            hostBootId: app.database.hostBootId,
+            leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+            content: 'Execute slow-ACK streaming turn.'
+          });
+          const slowMs = round(performance.now() - tSlow0);
+          await slowFeed.drainAcks();
+          await delay(40);
+          await slowFeed.drainAcks();
+          const slowConsumed = slowDeliveredFrames - slowBefore;
+
+          assert.check('slow-turn-completed', outSlow.terminalStatus === 'completed', `status=${outSlow.terminalStatus}`);
+          assert.check('slow-feed-frames-consumed', slowConsumed > 0 && slowFeed.framesAcked > 1, `consumed=${slowConsumed}, acked=${slowFeed.framesAcked}`);
+
+          // 3. Hidden-tab suspend/resume turn
+          hiddenTabVisible = false;
+          hiddenResuming = false;
+          hiddenResumeMode = null;
+          hiddenResumeFrames = 0;
+          app.webviewFeed.setVisible(hiddenClientId, false);
+          hiddenFeedFramesWhileHidden = 0;
+
+          const tHidden0 = performance.now();
+          const outHidden = await app.agentLoop.runInput({
+            source: { kind: 'command', key: `stream-hidden-input-${i}` },
+            conversationId: convHidden,
+            leaseOwnerId: `stream-owner-hidden-${i}`,
+            hostBootId: app.database.hostBootId,
+            leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+            content: 'Execute hidden-tab streaming turn.'
+          });
+
+          // Read exact committed target commitSeq & final message content_object_id before resuming
+          const hiddenExpectedSnap = await app.database.clientProjectionSnapshot(convHidden);
+          const hiddenTargetCommitSeq = BigInt(hiddenExpectedSnap.snapshotCommitSeq);
+          const hiddenExpectedMsgs = hiddenExpectedSnap.snapshot.activeConversationWindow?.messages ?? [];
+          const hiddenExpectedFinalContentId = hiddenExpectedMsgs[hiddenExpectedMsgs.length - 1]?.content_object_id
+            ? String(hiddenExpectedMsgs[hiddenExpectedMsgs.length - 1].content_object_id)
+            : null;
+
+          // Resume tab visibility and measure recovery (delta or snapshot) until caught up
+          const tResume0 = performance.now();
+          hiddenTabVisible = true;
+          hiddenResuming = true;
+          app.webviewFeed.setVisible(hiddenClientId, true);
+          const resumeDeadline = Date.now() + 3000;
+          while (
+            (hiddenCommitSeq < hiddenTargetCommitSeq
+              || (hiddenExpectedFinalContentId && !hiddenContentIds.has(hiddenExpectedFinalContentId)))
+            && Date.now() < resumeDeadline
+          ) {
+            await delay(5);
           }
-          return { deltas, toolCalls: 5, feedFramesSent: feedFrames - framesBefore };
+          const hiddenResumeMs = round(performance.now() - tResume0);
+          const hiddenTotalMs = round(performance.now() - tHidden0);
+
+          const resumedBodyRow = hiddenExpectedFinalContentId && hiddenContentIds.has(hiddenExpectedFinalContentId)
+            ? (await app.database.snapshot([ctx.repo('ContentObject').get(hiddenExpectedFinalContentId)])).snapshot[0]
+            : null;
+          const resumedBodyText = resumedBodyRow ? (await app.contentStore.read(resumedBodyRow)).toString('utf8') : '';
+
+          assert.check('hidden-turn-completed', outHidden.terminalStatus === 'completed', `status=${outHidden.terminalStatus}`);
+          assert.check('hidden-tab-zero-frames-while-hidden', hiddenFeedFramesWhileHidden === 0, `framesWhileHidden=${hiddenFeedFramesWhileHidden}`);
+          assert.check(
+            'hidden-tab-resume-delivered',
+            Boolean(hiddenResumeMode)
+              && hiddenCommitSeq >= hiddenTargetCommitSeq
+              && resumedBodyText.includes(expectedFinalMarker),
+            `resumeMode=${hiddenResumeMode}, commitSeq=${hiddenCommitSeq}/${hiddenTargetCommitSeq}, deliveredIds=${hiddenContentIds.size}, markerFound=${resumedBodyText.includes(expectedFinalMarker)}`
+          );
+
+          return {
+            extra: {
+              deltasPerTurn: deltas,
+              toolCallsPerTurn: 5,
+              normalAck: { ms: normalMs, feedFramesConsumed: normalConsumed, feed1Acked: feed1.framesAcked, feed2Acked: feed2.framesAcked, lastCommitSeq: normalLastCommitSeq.toString() },
+              slowAck: { ms: slowMs, ackDelayMs: 15, feedFramesConsumed: slowConsumed, feedAcked: slowFeed.framesAcked, snapshots: slowSnapshots },
+              hiddenTab: {
+                totalMs: hiddenTotalMs,
+                resumeMs: hiddenResumeMs,
+                resumeMode: hiddenResumeMode,
+                resumeFrames: hiddenResumeFrames,
+                framesWhileHidden: hiddenFeedFramesWhileHidden,
+                deliveredContentIds: hiddenContentIds.size
+              }
+            },
+            throughput: { unit: 'stream-deltas', count: deltas * 3 }
+          };
         }
       });
 
       const dbPath = app.database.binding.paths.databasePath;
       const packedCasPath = path.join(app.database.binding.paths.casRootPath, 'limcode.cas-small.sqlite');
-      app.runtime.clientFeed.disconnect(feed1.sessionId);
-      app.runtime.clientFeed.disconnect(feed2.sessionId);
+      feed1.disconnect();
+      feed2.disconnect();
+      slowFeed.disconnect();
+      app.webviewFeed.detach(hiddenClientId);
       await app.close();
       app = null;
 
@@ -1355,13 +1999,13 @@ async function scenarioActiveStreaming(ctx, { samples, deltas }) {
 
   return summarizeScenario(
     'active-streaming',
-    `Active Turn: ${deltas} text/thought deltas + 5 tool calls (3 parallel + 2 seq) with 2 feed subscribers`,
+    `Active Turn (${deltas} deltas + 5 tools) across normal-ACK, slow-ACK (15ms), and hidden-tab suspend/resume`,
     analyzedSamples
   );
 }
 
 // ===========================================================================
-// Scenario (d): Multi-turn context assembly & model request preparation
+// Scenario 4: Multi-turn context assembly + packed.set transfer bytes + 2,049-seg handle-cache cliff
 // ===========================================================================
 async function scenarioContextAssembly(ctx, { samples, turns }) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'limcode-bench-ctx-'));
@@ -1393,18 +2037,72 @@ async function scenarioContextAssembly(ctx, { samples, turns }) {
       turns,
       sidebarCount: 0,
       includeTaskList: true,
-      includeChildAgents: 0
+      includeChildAgents: 0,
+      uniqueBodies: true
     });
     const estimator = new ctx.ReliableContextTokenEstimator(app.database, app.contentStore);
+
+    // Pre-build 2,049 distinct synthetic segments for the handle-cache sequential scan cliff probe
+    const cliffSegments = Array.from({ length: 2049 }, (_, idx) => ({
+      segmentId: `cliff-seg-${idx + 1}`,
+      contentObjectId: `cliff-obj-${idx + 1}`,
+      content: JSON.stringify({
+        role: idx % 2 === 0 ? 'user' : 'model',
+        parts: [{ text: `Segment ${idx + 1}: checking file /workspace/src/mod_${idx}.ts and ref P${(idx % 50) + 1} with payload ${pseudoText(50_000 + idx, 160)}` }]
+      })
+    }));
+
+    const measureSequentialHandleScan = (count) => {
+      const scope = {};
+      const slice = cliffSegments.slice(0, count);
+      const tP1 = performance.now();
+      let firstRefs;
+      if (typeof ctx.scanContextSegmentModelHandlesBatch === 'function') {
+        firstRefs = ctx.scanContextSegmentModelHandlesBatch(scope, slice);
+      } else {
+        firstRefs = new Array(count);
+        for (let k = 0; k < count; k++) {
+          const s = slice[k];
+          firstRefs[k] = ctx.scanContextSegmentModelHandles(scope, s.segmentId, s.contentObjectId, s.content);
+        }
+      }
+      const pass1Ms = round(performance.now() - tP1);
+
+      const tP2 = performance.now();
+      let secondRefs;
+      if (typeof ctx.scanContextSegmentModelHandlesBatch === 'function') {
+        secondRefs = ctx.scanContextSegmentModelHandlesBatch(scope, slice);
+      } else {
+        secondRefs = new Array(count);
+        for (let k = 0; k < count; k++) {
+          const s = slice[k];
+          secondRefs[k] = ctx.scanContextSegmentModelHandles(scope, s.segmentId, s.contentObjectId, s.content);
+        }
+      }
+      let pass2Hits = 0;
+      let pass2Misses = 0;
+      for (let k = 0; k < count; k++) {
+        if (secondRefs[k] === firstRefs[k]) pass2Hits += 1;
+        else pass2Misses += 1;
+      }
+      const pass2Ms = round(performance.now() - tP2);
+      return {
+        segments: count,
+        mode: typeof ctx.scanContextSegmentModelHandlesBatch === 'function' ? 'batch' : 'sequential',
+        pass1Ms,
+        pass2Ms,
+        pass2Hits,
+        pass2Misses,
+        pass2HitRatePct: round((pass2Hits / count) * 100)
+      };
+    };
 
     for (let i = 0; i < samples; i++) {
       const raw = await measureWindow(ctx, {
         windowId: `ctx-${i}`,
         runtimeRoot,
         app,
-        async run() {
-          // Run 5 consecutive turns on the 200-turn conversation (exercises full context assembly,
-          // token estimation, model request recipe creation, CAS reuse, and context head updates).
+        async run({ assert }) {
           const rounds = 5;
           let lastTurnId;
           for (let r = 1; r <= rounds; r++) {
@@ -1414,14 +2112,11 @@ async function scenarioContextAssembly(ctx, { samples, turns }) {
               leaseOwnerId: `ctx-owner-${i}`,
               hostBootId: app.database.hostBootId,
               leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
-              content: `Follow-up question sample ${i} round ${r}: verify context reuse.`
+              content: `Follow-up question sample ${i} round ${r}: verify context reuse and packed transfer.`
             });
-            if (outcome.terminalStatus !== 'completed') {
-              throw new Error(`Context assembly turn failed: ${outcome.terminalStatus}`);
-            }
+            assert.check(`turn-${r}-completed`, outcome.terminalStatus === 'completed', `status=${outcome.terminalStatus}`);
             lastTurnId = outcome.turnId;
           }
-          // Also explicitly exercise token estimation prefix anchor & resumeRequestSequence
           const headRootId = await app.context.currentHeadRootId(seeded.conversationId);
           const materialized = await app.database.materializeContext(headRootId);
           const anchor = await estimator.findObservedPrefix(
@@ -1429,12 +2124,29 @@ async function scenarioContextAssembly(ctx, { samples, turns }) {
             materialized.snapshot.records.map((rec) => ({ segmentId: rec.segment.id }))
           );
           const nextSeq = await app.agentLoop.resumeRequestSequence(lastTurnId);
+
+          // Catch the 2048 -> 2049 handle-cache LRU sequential scan cliff directly
+          const scan2048 = measureSequentialHandleScan(2048);
+          const scan2049 = measureSequentialHandleScan(2049);
+
+          assert.check('unique-bodies-seeded', seeded.distinctBodyPairs === turns, `distinct=${seeded.distinctBodyPairs}`);
+          assert.check('handle-scan-2048-full-hit', scan2048.pass2Hits === 2048, `hits=${scan2048.pass2Hits}`);
+          assert.check('handle-scan-2049-completed', scan2049.pass2Hits + scan2049.pass2Misses === 2049, `sum=${scan2049.pass2Hits + scan2049.pass2Misses}`);
+
           return {
-            baseTurns: turns,
-            roundsRun: rounds,
-            segmentsInHead: materialized.snapshot.records.length,
-            anchorFound: Boolean(anchor),
-            nextSeq: nextSeq.toString()
+            extra: {
+              baseTurns: turns,
+              distinctBodyPairs: seeded.distinctBodyPairs,
+              roundsRun: rounds,
+              segmentsInHead: materialized.snapshot.records.length,
+              anchorFound: Boolean(anchor),
+              nextSeq: nextSeq.toString(),
+              handleCacheCliff: {
+                scan2048,
+                scan2049
+              }
+            },
+            throughput: { unit: 'turns', count: rounds }
           };
         }
       });
@@ -1448,7 +2160,7 @@ async function scenarioContextAssembly(ctx, { samples, turns }) {
 
     return summarizeScenario(
       'context-assembly',
-      `5 consecutive turns + context materialization + token prefix anchor on ${turns}-turn conversation`,
+      `5 unique-body turns (${turns} turns) + packed.set transfer bytes + 2048/2049 handle-cache sequential scan`,
       analyzedSamples
     );
   } finally {
@@ -1458,173 +2170,336 @@ async function scenarioContextAssembly(ctx, { samples, turns }) {
 }
 
 // ===========================================================================
-// Scenario (e): Subagent / delivery fan-out & task list updates
+// Scenario 5: Real childAgentCoordinator spawn + modelProfiles.initializeConversation (1 & 6 concurrent)
 // ===========================================================================
 async function scenarioSubagentDelivery(ctx, { samples }) {
+  const shim = installVscodeShim();
   const explainCache = new Map();
   const analyzedSamples = [];
 
-  for (let i = 0; i < samples; i++) {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), `limcode-bench-subagent-${i}-`));
-    const runtimeRoot = path.join(dir, 'runtime');
-    const authority = new ctx.kernel.RootAuthority(() => runtimeRoot);
-    await ctx.kernel.initializeEmptyRuntimeRoot(authority);
+  try {
+    const { createVscodeStoragePaths } = require(path.join(compiledRoot, 'backend/capabilities/vscodeStorage/paths.js'));
+    const { VscodeConfigurationAuthority } = require(path.join(compiledRoot, 'backend/reliableKernel/vscodeConfigurationAuthority.js'));
+    const { createDefaultLlmProviderConfig } = require(path.join(compiledRoot, 'backend/capabilities/vscodeStorage/llmProviderConfigs.js'));
+    const { saveRecordStore } = require(path.join(compiledRoot, 'backend/capabilities/vscodeStorage/recordStore.js'));
 
-    let app;
-    let feedConn;
-    try {
-      app = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { holdRuntimeConvergence: true }));
-      const convId = `subagent-parent-${i}`;
-      const now = new Date().toISOString();
-      await app.database.transaction([
-        ctx.repo('Conversation').insert({ id: convId, title: 'Subagent parent', status: 'active', created_at: now, updated_at: now }),
-        ctx.emptyConversationContextHandleStateStep(convId, now),
-        ctx.repo('AgentConversationLink').insert({ id: `${convId}-agent`, conversation_id: convId, agent_id: 'agent-main', role: 'default', created_at: now, updated_at: now })
-      ]);
+    for (let i = 0; i < samples; i++) {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), `limcode-bench-subagent-${i}-`));
+      const runtimeRoot = path.join(dir, 'runtime');
+      const configRoot = path.join(dir, 'config-root');
+      await fs.mkdir(configRoot, { recursive: true });
+      const authority = new ctx.kernel.RootAuthority(() => runtimeRoot);
+      await ctx.kernel.initializeEmptyRuntimeRoot(authority);
 
-      const parentTurn = await app.turns.input({
-        source: { kind: 'command', key: `subagent-parent-turn-${i}` },
-        conversationId: convId,
-        leaseOwnerId: `subagent-owner-${i}`,
-        hostBootId: app.database.hostBootId,
-        leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
-        content: 'Coordinate 6 subagents and 10 task updates.'
+      // Seed realistic VscodeConfigurationAuthority (with 100 existing conversation model profiles
+      // so index.json write amplification and lock contention are realistically measured!)
+      const storagePaths = createVscodeStoragePaths(shim.BenchUri.file(configRoot));
+      const configAuthority = new VscodeConfigurationAuthority(() => storagePaths, undefined, []);
+      const saveGlobal = async (section, settings) => {
+        const current = await configAuthority.loadGlobalSettings(section);
+        return configAuthority.saveGlobalSettings(section, settings, current.revision);
+      };
+      await saveGlobal('llmProviderConfigs', {
+        configs: [{
+          ...createDefaultLlmProviderConfig({ name: 'bench-provider' }),
+          id: 'bench-provider',
+          provider: 'openai-compatible',
+          model: 'bench-model',
+          models: [{ id: 'bench-model', name: 'bench-model' }],
+          modelConfigs: [],
+          generationConfig: { thinkingConfig: { thinkingLevel: 'low' } }
+        }]
       });
+      await saveGlobal('llm', { activeProviderConfigId: 'bench-provider' });
 
-      const frames = [];
-      feedConn = await app.runtime.clientFeed.connect({
-        activeConversationId: convId,
-        send(frame) {
-          frames.push(frame);
-          if (feedConn) {
-            app.runtime.clientFeed.acknowledge({
-              sessionId: feedConn.sessionId,
-              hostBootId: feedConn.hostBootId,
-              messageSeq: frame.messageSeq
-            });
-          }
-        }
-      });
-      if (frames[0]) {
-        app.runtime.clientFeed.acknowledge({
-          sessionId: feedConn.sessionId,
-          hostBootId: feedConn.hostBootId,
-          messageSeq: frames[0].messageSeq
+      const preProfiles = [];
+      const preLinks = [];
+      const nowMs = Date.now();
+      for (let c = 1; c <= 100; c++) {
+        const cid = `pre-conv-${String(c).padStart(3, '0')}`;
+        const pid = `model-profile:conversation:${cid}`;
+        preProfiles.push({
+          id: pid,
+          name: `Model Profile (conversation:${cid})`,
+          providerConfigId: 'bench-provider',
+          provider: 'openai-compatible',
+          model: 'bench-model',
+          createdAt: nowMs,
+          updatedAt: nowMs
+        });
+        preLinks.push({
+          id: `model-profile-link:conversation:${cid}`,
+          scopeKind: 'conversation',
+          scopeId: cid,
+          modelProfileId: pid,
+          role: 'active',
+          createdAt: nowMs,
+          updatedAt: nowMs
         });
       }
+      await saveRecordStore(storagePaths.modelProfilesRootUri, storagePaths.modelProfilesIndexUri, preProfiles, 'modelProfile', (r) => r.name, { pruneMissing: true });
+      await saveRecordStore(storagePaths.modelProfileScopeLinksRootUri, storagePaths.modelProfileScopeLinksIndexUri, preLinks, 'link', (r) => r.id, { pruneMissing: true });
 
-      const raw = await measureWindow(ctx, {
-        windowId: `subagent-${i}`,
-        runtimeRoot,
-        app,
-        async run() {
-          const childCount = 6;
-          const spawnedChildren = [];
-          // 1. Spawn 6 background children + record receipts + reconcile
-          for (let c = 1; c <= childCount; c++) {
-            const tcId = `sub-spawn-tc-${i}-${c}`;
-            await app.runtime.effects.createToolCall({
-              source: { kind: 'internal', key: `create:${tcId}` },
-              toolCallId: tcId,
-              turnId: parentTurn.turnId,
-              toolName: 'run_agent',
-              arguments: { operation: 'spawn', taskName: `worker-${c}`, prompt: `Investigate shard ${c}` }
+      // Track first model dispatch timestamps per child conversation!
+      const childDispatchTimestamps = new Map();
+      let activeSpawnPhase = 'idle';
+      let parent1SpawnStartMs = 0;
+      let parent6SpawnStartMs = 0;
+
+      const provider = {
+        providerId: 'bench-provider',
+        async sendFullRequest(request, controls) {
+          const convId = request.conversationId;
+          const roundNum = Number(request.recipe?.round ?? 1);
+          if (convId === `subagent-parent-1-${i}` && roundNum === 1) {
+            parent1SpawnStartMs = performance.now();
+            await controls.onEvent({
+              kind: 'completed',
+              streamSeq: '1',
+              content: {
+                role: 'model',
+                parts: [
+                  { text: 'Spawning 1 background worker.' },
+                  {
+                    id: `spawn-single-${i}`,
+                    functionCall: {
+                      name: 'run_agent',
+                      args: {
+                        operation: 'spawn',
+                        taskName: 'single-worker-1',
+                        prompt: 'Complete single worker task.',
+                        waitMs: 0,
+                        scheduling: 'parallel'
+                      }
+                    }
+                  }
+                ]
+              },
+              usage: { input_tokens: 300, output_tokens: 80, total_tokens: 380 }
             });
-            const spawned = await app.runtime.children.spawn({
-              sourceToolCallId: tcId,
-              childAgentId: 'agent-main',
-              modelFallback: { providerConfigId: 'bench-provider', model: 'bench-model' },
-              title: `worker-${c}`,
-              prompt: `Investigate shard ${c}`,
-              completionPolicy: 'background',
-              sourceSettlement: 'child_handle',
-              leaseOwnerId: `child-owner-${i}-${c}`,
-              leaseExpiresAt: new Date(Date.now() + 300_000).toISOString()
-            });
-            await app.runtime.children.claimSpawnDispatch(spawned.effectIntentId);
-            const receipt = await app.runtime.children.recordSpawnReceipt({
-              sourceKey: `spawn-rcpt-${i}-${c}`,
-              attemptId: spawned.attemptId,
-              outcome: 'succeeded',
-              detail: { adapter: 'bench' }
-            });
-            await app.runtime.children.reconcileSpawnReceipt(receipt.effectReceiptId);
-            await app.database.transaction([
-              ctx.repo('ToolCall').update(tcId, { status: 'terminal', updated_at: new Date().toISOString() })
-            ]);
-            spawnedChildren.push(spawned);
+            return;
           }
+          if (convId === `subagent-parent-6-${i}` && roundNum === 1) {
+            parent6SpawnStartMs = performance.now();
+            const calls = Array.from({ length: 6 }, (_, idx) => ({
+              id: `spawn-conc6-${i}-${idx + 1}`,
+              functionCall: {
+                name: 'run_agent',
+                args: {
+                  operation: 'spawn',
+                  taskName: `conc-worker-${idx + 1}`,
+                  prompt: `Complete concurrent shard ${idx + 1}.`,
+                  waitMs: 0,
+                  scheduling: 'parallel'
+                }
+              }
+            }));
+            await controls.onEvent({
+              kind: 'completed',
+              streamSeq: '1',
+              content: {
+                role: 'model',
+                parts: [{ text: 'Spawning 6 concurrent background workers.' }, ...calls]
+              },
+              usage: { input_tokens: 500, output_tokens: 180, total_tokens: 680 }
+            });
+            return;
+          }
+          // Record first model dispatch latency for child conversations
+          if (!convId.startsWith('subagent-parent-') && !childDispatchTimestamps.has(convId)) {
+            const origin = activeSpawnPhase === 'single' ? parent1SpawnStartMs : parent6SpawnStartMs;
+            childDispatchTimestamps.set(convId, {
+              phase: activeSpawnPhase,
+              timeToFirstDispatchMs: round(performance.now() - origin)
+            });
+          }
+          await controls.onEvent({
+            kind: 'completed',
+            streamSeq: '1',
+            content: { role: 'model', parts: [{ text: `Completed work for ${convId}` }] },
+            usage: { input_tokens: 200, output_tokens: 40, total_tokens: 240 }
+          });
+        }
+      };
 
-          // 2. Complete all 6 children & observe turn terminal -> routes answer/delivery
-          for (let c = 0; c < spawnedChildren.length; c++) {
-            const ch = spawnedChildren[c];
+      let app;
+      let coordinator;
+      let feed;
+      try {
+        app = await ctx.kernel.ReliableKernelApplication.open(
+          authority,
+          createDeps(ctx, {
+            provider,
+            holdRuntimeConvergence: true,
+            dispatchSpecial: async (_def, input, frozenAuthority, signal, admission) => {
+              return coordinator?.dispatch(input, signal, frozenAuthority, admission);
+            },
+            cancelTurnWaits: async (input) => { await coordinator?.cancelParentWaits(input); },
+            quiesce: async (reason) => { await coordinator?.quiesce(reason); }
+          })
+        );
+
+        coordinator = new ctx.ReliableChildAgentCoordinator({
+          database: app.database,
+          ...app.runtime,
+          turns: app.turns,
+          modelProvider: app.modelProvider,
+          agentLoop: app.agentLoop,
+          agents: { async resolve() { return { agentId: 'agent-main', agentType: 'worker' }; } },
+          modelProfiles: ctx.childConversationModelProfiles(configAuthority.mutations),
+          deliveryWakeups: app.processDeliveries,
+          ownedProcessCleanup: app.childOwnedProcessCleanup,
+          deadHostEffects: app.phaseDRecovery
+        });
+
+        const convSingle = `subagent-parent-1-${i}`;
+        const convConc6 = `subagent-parent-6-${i}`;
+        const now = new Date().toISOString();
+        await app.database.transaction([
+          ctx.repo('Conversation').insert({ id: convSingle, title: 'Subagent 1x parent', status: 'active', created_at: now, updated_at: now }),
+          ctx.emptyConversationContextHandleStateStep(convSingle, now),
+          ctx.repo('AgentConversationLink').insert({ id: `${convSingle}-agent`, conversation_id: convSingle, agent_id: 'agent-main', role: 'default', created_at: now, updated_at: now }),
+          ctx.repo('Conversation').insert({ id: convConc6, title: 'Subagent 6x parent', status: 'active', created_at: now, updated_at: now }),
+          ctx.emptyConversationContextHandleStateStep(convConc6, now),
+          ctx.repo('AgentConversationLink').insert({ id: `${convConc6}-agent`, conversation_id: convConc6, agent_id: 'agent-main', role: 'default', created_at: now, updated_at: now })
+        ]);
+
+        feed = await connectAndAckFeed(app, { activeConversationId: convConc6 });
+
+        const raw = await measureWindow(ctx, {
+          windowId: `subagent-${i}`,
+          runtimeRoot,
+          workspaceRoot: configRoot,
+          app,
+          async run({ assert }) {
+            // Phase 1: 1 real spawn through ReliableChildAgentCoordinator + VscodeConfigurationAuthority
+            activeSpawnPhase = 'single';
+            const t1Start = performance.now();
+            const out1 = await app.agentLoop.runInput({
+              source: { kind: 'command', key: `sub-1-input-${i}` },
+              conversationId: convSingle,
+              leaseOwnerId: `sub-1-owner-${i}`,
+              hostBootId: app.database.hostBootId,
+              leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+              content: 'Spawn 1 child agent.'
+            });
+            await coordinator.waitForIdle();
+            const singleWallMs = round(performance.now() - t1Start);
+
+            // Phase 2: 6 concurrent real spawns through ReliableChildAgentCoordinator + VscodeConfigurationAuthority
+            activeSpawnPhase = 'concurrent6';
+            const t6Start = performance.now();
+            const out6 = await app.agentLoop.runInput({
+              source: { kind: 'command', key: `sub-6-input-${i}` },
+              conversationId: convConc6,
+              leaseOwnerId: `sub-6-owner-${i}`,
+              hostBootId: app.database.hostBootId,
+              leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+              content: 'Spawn 6 concurrent child agents.'
+            });
+            await coordinator.waitForIdle();
+            const conc6WallMs = round(performance.now() - t6Start);
+
+            // Phase 3: Read parent status card + perform 10 task list updates on an active turn
+            const statusCard = await app.agentLoop.readRuntimeStatusCard(out6.turnId);
+            const taskTurn = await app.turns.input({
+              source: { kind: 'command', key: `sub-task-turn-${i}` },
+              conversationId: convConc6,
+              leaseOwnerId: `sub-task-owner-${i}`,
+              hostBootId: app.database.hostBootId,
+              leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+              content: 'Record 10 task list progress updates.'
+            });
+            for (let t = 1; t <= 10; t++) {
+              const tcId = `sub-task-${i}-${t}`;
+              const mode = t === 1 || t === 6 ? 'rewrite' : 'update';
+              const op = {
+                mode,
+                items: Array.from({ length: 6 }, (_, idx) => ({
+                  title: `Shard ${idx + 1}`,
+                  status: idx < t ? 'completed' : idx === t ? 'in_progress' : 'pending'
+                }))
+              };
+              await app.runtime.effects.createToolCall({
+                source: { kind: 'internal', key: `task-create:${tcId}` },
+                toolCallId: tcId,
+                turnId: taskTurn.turnId,
+                toolName: 'update_task_list',
+                arguments: op
+              });
+              await app.runtime.effects.settleWithoutEffect({
+                source: { kind: 'internal', key: `task-settle:${tcId}` },
+                toolCallId: tcId,
+                status: 'succeeded',
+                detail: { kind: 'task-list', operation: op }
+              });
+            }
             await app.turns.terminal({
-              source: { kind: 'internal', key: `child-done-${i}-${c}` },
-              turnId: ch.childTurnId,
+              source: { kind: 'internal', key: `sub-task-turn-done-${i}` },
+              turnId: taskTurn.turnId,
               terminalStatus: 'completed',
               reason: 'completed'
             });
-            await app.runtime.children.observeTurnTerminal(ch.childExecutionId, ch.childTurnId);
-          }
+            const finalSnap = await app.database.clientProjectionSnapshot(convConc6);
 
-          // 3. Read parent runtime status card + perform 10 task list updates + project client task list
-          const statusCard = await app.agentLoop.readRuntimeStatusCard(parentTurn.turnId);
-          for (let t = 1; t <= 10; t++) {
-            const tcId = `sub-task-${i}-${t}`;
-            const mode = t === 1 || t === 6 ? 'rewrite' : 'update';
-            const op = {
-              mode,
-              items: Array.from({ length: 6 }, (_, idx) => ({
-                title: `Shard ${idx + 1}`,
-                status: idx < t ? 'completed' : idx === t ? 'in_progress' : 'pending'
-              }))
+            const singleDispatches = [...childDispatchTimestamps.values()].filter((v) => v.phase === 'single').map((v) => v.timeToFirstDispatchMs);
+            const conc6Dispatches = [...childDispatchTimestamps.values()].filter((v) => v.phase === 'concurrent6').map((v) => v.timeToFirstDispatchMs);
+
+            assert.check('single-parent-completed', out1.terminalStatus === 'completed', `status=${out1.terminalStatus}`);
+            assert.check('conc6-parent-completed', out6.terminalStatus === 'completed', `status=${out6.terminalStatus}`);
+            assert.check('single-child-dispatched-to-model', singleDispatches.length === 1, `dispatches=${singleDispatches.length}`);
+            assert.check('conc6-children-dispatched-to-model', conc6Dispatches.length === 6, `dispatches=${conc6Dispatches.length}`);
+            assert.check('status-card-tracks-6-children', statusCard.statusCard.totalChildCount === 6, `count=${statusCard.statusCard.totalChildCount}`);
+
+            return {
+              extra: {
+                singleSpawn: {
+                  wallMs: singleWallMs,
+                  dispatchedChildren: singleDispatches.length,
+                  timeToFirstModelDispatchMs: singleDispatches.length > 0 ? distribution(singleDispatches) : zeroDist()
+                },
+                concurrent6Spawns: {
+                  wallMs: conc6WallMs,
+                  dispatchedChildren: conc6Dispatches.length,
+                  timeToFirstModelDispatchMs: conc6Dispatches.length > 0 ? distribution(conc6Dispatches) : zeroDist()
+                },
+                statusCardChildren: statusCard.statusCard.totalChildCount,
+                taskUpdates: 10,
+                currentTaskCount: finalSnap.snapshot.activeConversationWindow?.currentTaskList?.items?.length ?? 0
+              },
+              throughput: { unit: 'child-spawns', count: singleDispatches.length + conc6Dispatches.length }
             };
-            await app.runtime.effects.createToolCall({
-              source: { kind: 'internal', key: `task-create:${tcId}` },
-              toolCallId: tcId,
-              turnId: parentTurn.turnId,
-              toolName: 'update_task_list',
-              arguments: op
-            });
-            await app.runtime.effects.settleWithoutEffect({
-              source: { kind: 'internal', key: `task-settle:${tcId}` },
-              toolCallId: tcId,
-              status: 'succeeded',
-              detail: { kind: 'task-list', operation: op }
-            });
           }
-          const finalSnap = await app.database.clientProjectionSnapshot(convId);
-          return {
-            childrenSpawned: childCount,
-            statusCardChildren: statusCard.statusCard.totalChildCount,
-            taskUpdates: 10,
-            currentTaskCount: finalSnap.snapshot.activeConversationWindow?.currentTaskList?.items?.length ?? 0
-          };
-        }
-      });
+        });
 
-      const dbPath = app.database.binding.paths.databasePath;
-      const packedCasPath = path.join(app.database.binding.paths.casRootPath, 'limcode.cas-small.sqlite');
-      app.runtime.clientFeed.disconnect(feedConn.sessionId);
-      await app.close();
-      app = null;
+        const dbPath = app.database.binding.paths.databasePath;
+        const packedCasPath = path.join(app.database.binding.paths.casRootPath, 'limcode.cas-small.sqlite');
+        feed.disconnect();
+        await coordinator.dispose();
+        coordinator = null;
+        await app.close();
+        app = null;
 
-      analyzedSamples.push(mergeAndAnalyzeSample(ctx, { ...raw, dbPath, packedCasPath }, explainCache));
-    } finally {
-      if (app) await app.close().catch(() => undefined);
-      await fs.rm(dir, { recursive: true, force: true });
+        analyzedSamples.push(mergeAndAnalyzeSample(ctx, { ...raw, dbPath, packedCasPath }, explainCache));
+      } finally {
+        if (coordinator) await coordinator.dispose().catch(() => undefined);
+        if (app) await app.close().catch(() => undefined);
+        await fs.rm(dir, { recursive: true, force: true });
+      }
     }
-  }
 
-  return summarizeScenario(
-    'subagent-delivery',
-    '6 background subagents spawn/settle/delivery + parent status card + 10 task-list updates with feed connected',
-    analyzedSamples
-  );
+    return summarizeScenario(
+      'subagent-delivery',
+      'Real ReliableChildAgentCoordinator + VscodeConfigurationAuthority (1x and 6x concurrent spawns) + status card + 10 task updates',
+      analyzedSamples
+    );
+  } finally {
+    shim.restore();
+  }
 }
 
 // ===========================================================================
-// Scenario (f): Conversation delete / compression / recovery scan
+// Scenario 6: Conversation delete / compression / recovery scan
 // ===========================================================================
 async function scenarioDeleteCompressRecovery(ctx, { samples }) {
   const explainCache = new Map();
@@ -1636,23 +2511,23 @@ async function scenarioDeleteCompressRecovery(ctx, { samples }) {
     const authority = new ctx.kernel.RootAuthority(() => runtimeRoot);
     await ctx.kernel.initializeEmptyRuntimeRoot(authority);
 
-    // Seed: 50 sidebar conversations + 1 compress target (100 turns) + 1 delete target (50 turns + 4 children) + 2 interrupted active turns
     let seeder = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { holdRuntimeConvergence: true }));
     const compSeed = await seedLongConversation(ctx, seeder, {
       conversationId: `compress-target-${i}`,
       turns: 100,
       sidebarCount: 50,
       includeTaskList: false,
-      includeChildAgents: 0
+      includeChildAgents: 0,
+      uniqueBodies: true
     });
     const delSeed = await seedLongConversation(ctx, seeder, {
       conversationId: `delete-target-${i}`,
       turns: 25,
       sidebarCount: 0,
       includeTaskList: true,
-      includeChildAgents: 4
+      includeChildAgents: 4,
+      uniqueBodies: true
     });
-    // Create 2 active (interrupted) turns for recovery scan
     for (let k = 1; k <= 2; k++) {
       const cid = `interrupted-conv-${i}-${k}`;
       const ts = new Date().toISOString();
@@ -1679,12 +2554,13 @@ async function scenarioDeleteCompressRecovery(ctx, { samples }) {
     let runner;
     try {
       const collector = new ctx.RuntimePerformanceMetricCollector(200_000);
+      const assert = createAssertionCollector();
+      let peakMem = captureMem();
       await globalThis.__limcodeBenchIO.startWindow(`dcr-${i}`, { runtimeRoot });
       const t0 = performance.now();
       let detach = () => {};
       let subTimings = {};
       try {
-        // (f1) Cold reopen + full recovery scan
         const tRec0 = performance.now();
         app = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { holdRuntimeConvergence: true }));
         detach = app.database.attachPerformanceMetrics(collector);
@@ -1693,7 +2569,6 @@ async function scenarioDeleteCompressRecovery(ctx, { samples }) {
         subTimings.phaseDCount = recReport.phaseD.length;
         subTimings.phaseFCount = recReport.phaseF.length;
 
-        // (f2) Context compression commit on 100-turn conversation (compress first 160 of 200 segments)
         const tComp0 = performance.now();
         const headRootId = await app.context.currentHeadRootId(compSeed.conversationId);
         const compRes = await app.compression.create({
@@ -1715,7 +2590,6 @@ async function scenarioDeleteCompressRecovery(ctx, { samples }) {
         subTimings.compressionMs = round(performance.now() - tComp0);
         subTimings.compressedRootId = compRes.rootId;
 
-        // (f3) Stop & delete parent conversation + 4 child conversations + 50+ messages
         const tDel0 = performance.now();
         runner = new ctx.ReliableConversationRunner(app, `bench-del:${app.database.hostBootId}`, () => {});
         const coordinator = new ctx.ReliableChildAgentCoordinator({
@@ -1737,13 +2611,20 @@ async function scenarioDeleteCompressRecovery(ctx, { samples }) {
           pollMs: 0,
           timeoutMs: 5000
         }, { conversationId: delSeed.conversationId });
+        await coordinator.dispose();
         subTimings.deleteMs = round(performance.now() - tDel0);
         subTimings.deletedConversations = delResult.deletedConversationIds.length;
+        peakMem = maxMem(peakMem, captureMem());
+
+        assert.check('compression-created-root', Boolean(compRes.rootId), `rootId=${compRes.rootId}`);
+        assert.check('subtree-deleted-all-5-convs', delResult.deletedConversationIds.length === 5, `deleted=${delResult.deletedConversationIds.length}`);
       } finally {
         const wallMs = performance.now() - t0;
         const rawBuckets = await globalThis.__limcodeBenchIO.stopWindow(`dcr-${i}`);
         const afterInspect = app ? await app.database.inspect().catch(() => null) : null;
         const afterCasCache = app ? app.contentStore.inspectReadCache() : null;
+        const dbBytes = await fileSizeOrZero(dbPath);
+        const walBytes = await fileSizeOrZero(`${dbPath}-wal`);
         detach();
         if (runner) await runner.close?.().catch(() => undefined);
         if (app) await app.close();
@@ -1757,6 +2638,11 @@ async function scenarioDeleteCompressRecovery(ctx, { samples }) {
           casCacheDelta: computeCasCacheDelta(null, afterCasCache),
           dbPath,
           packedCasPath,
+          dbBytes,
+          walBytes,
+          peakMem,
+          assertions: assert.summary(),
+          throughput: { unit: 'maintenance-ops', count: 3 },
           extra: subTimings
         }, explainCache));
       }
@@ -1768,69 +2654,16 @@ async function scenarioDeleteCompressRecovery(ctx, { samples }) {
 
   return summarizeScenario(
     'delete-compress-recovery',
-    'Cold recovery scan (50 convs + 2 interrupted) + 160-seg compression commit + subtree delete (parent + 4 children + 50 msgs)',
+    'Cold recovery scan (50 convs + 2 interrupted) + 160-seg compression + subtree delete (parent + 4 children)',
     analyzedSamples
   );
 }
 
 // ===========================================================================
-// Scenario (g): Config Authority Burst (200 conv links, 20 read bursts + 10 scoped writes)
+// Scenario 7: Config Authority Burst (200 conv links, 20 read bursts + 10 scoped writes + same-value writes)
 // ===========================================================================
 async function scenarioConfigAuthorityBurst(ctx, { samples }) {
-  const Module = require('node:module');
-  const origLoad = Module._load;
-  const fsp = require('node:fs/promises');
-
-  class BenchUri {
-    constructor(value) {
-      this.scheme = 'file';
-      this.fsPath = path.resolve(value);
-      this.path = this.fsPath.split(path.sep).join('/');
-    }
-    static file(value) { return new BenchUri(value); }
-    static parse(value) {
-      if (value.startsWith('file://')) return new BenchUri(decodeURIComponent(value.slice(7)));
-      const parsed = new URL(value);
-      return new BenchUri(decodeURIComponent(parsed.pathname));
-    }
-    static joinPath(base, ...parts) {
-      return new BenchUri(path.join(base.fsPath, ...parts));
-    }
-    toString() { return `${this.scheme}://${this.path}`; }
-    with(changes) {
-      const next = new BenchUri(this.fsPath);
-      Object.assign(next, this, changes);
-      if (this.scheme === 'file' && typeof changes.path === 'string') next.fsPath = path.resolve(changes.path);
-      return next;
-    }
-  }
-
-  const vscodeShim = {
-    Uri: BenchUri,
-    FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
-    RelativePattern: class { constructor(baseUri, pattern) { this.baseUri = this.base = baseUri; this.pattern = pattern; } },
-    workspace: {
-      workspaceFolders: [],
-      onDidChangeWorkspaceFolders() { return { dispose() {} }; },
-      createFileSystemWatcher() { return { onDidCreate() { return { dispose() {} }; }, onDidChange() { return { dispose() {} }; }, onDidDelete() { return { dispose() {} }; }, dispose() {} }; },
-      fs: {
-        readFile: (uri) => fsp.readFile(uri.fsPath),
-        createDirectory: (uri) => fsp.mkdir(uri.fsPath, { recursive: true }),
-        async writeFile(uri, bytes) { await fsp.mkdir(path.dirname(uri.fsPath), { recursive: true }); await fsp.writeFile(uri.fsPath, bytes); },
-        delete: (uri) => fsp.rm(uri.fsPath, { recursive: true, force: true }),
-        async stat(uri) { const s = await fsp.stat(uri.fsPath); return { type: s.isDirectory() ? 2 : 1, ctime: s.ctimeMs, mtime: s.mtimeMs, size: s.size }; },
-        async readDirectory(uri) {
-          const entries = await fsp.readdir(uri.fsPath, { withFileTypes: true });
-          return entries.map((e) => [e.name, e.isDirectory() ? 2 : 1]);
-        }
-      }
-    }
-  };
-
-  Module._load = function (request, parent, isMain) {
-    return request === 'vscode' ? vscodeShim : origLoad.call(this, request, parent, isMain);
-  };
-
+  const shim = installVscodeShim();
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'limcode-bench-config-'));
   const workspaceDir = path.join(dir, 'workspace');
   await fs.mkdir(workspaceDir, { recursive: true });
@@ -1845,7 +2678,7 @@ async function scenarioConfigAuthorityBurst(ctx, { samples }) {
 
     const configRoot = path.join(dir, 'config-root');
     await fs.mkdir(configRoot, { recursive: true });
-    const paths = createVscodeStoragePaths(BenchUri.file(configRoot));
+    const paths = createVscodeStoragePaths(shim.BenchUri.file(configRoot));
     const authority = new VscodeConfigurationAuthority(() => paths, undefined, []);
 
     const saveGlobal = async (section, settings) => {
@@ -1853,7 +2686,6 @@ async function scenarioConfigAuthorityBurst(ctx, { samples }) {
       return authority.saveGlobalSettings(section, settings, current.revision);
     };
 
-    // Seed 3 provider configs, 2 compression configs, 2 MCP servers, 1 work environment
     const providers = [1, 2, 3].map((idx) => ({
       ...createDefaultLlmProviderConfig({ name: `bench-provider-${idx}` }),
       id: `bench-provider-${idx}`,
@@ -1884,14 +2716,13 @@ async function scenarioConfigAuthorityBurst(ctx, { samples }) {
       kind: 'localFolder',
       source: 'user',
       available: true,
-      uri: BenchUri.file(workspaceDir).toString(),
+      uri: shim.BenchUri.file(workspaceDir).toString(),
       rootPath: workspaceDir,
       displayPath: workspaceDir,
       createdAt: 1,
       updatedAt: 1
     });
 
-    // Seed 200 conversation modelProfileScopeLinks + modelProfiles + conversationWorkEnvironmentLinks
     const convCount = 200;
     const nowMs = Date.now();
     const modelProfiles = [];
@@ -1927,15 +2758,9 @@ async function scenarioConfigAuthorityBurst(ctx, { samples }) {
         updatedAt: nowMs
       });
     }
-    await saveRecordStore(
-      paths.modelProfilesRootUri, paths.modelProfilesIndexUri, modelProfiles, 'modelProfile', (r) => r.name, { pruneMissing: true }
-    );
-    await saveRecordStore(
-      paths.modelProfileScopeLinksRootUri, paths.modelProfileScopeLinksIndexUri, modelProfileLinks, 'link', (r) => r.id, { pruneMissing: true }
-    );
-    await saveRecordStore(
-      paths.conversationWorkEnvironmentLinksRootUri, paths.conversationWorkEnvironmentLinksIndexUri, workEnvLinks, 'link', (r) => r.id, { pruneMissing: true }
-    );
+    await saveRecordStore(paths.modelProfilesRootUri, paths.modelProfilesIndexUri, modelProfiles, 'modelProfile', (r) => r.name, { pruneMissing: true });
+    await saveRecordStore(paths.modelProfileScopeLinksRootUri, paths.modelProfileScopeLinksIndexUri, modelProfileLinks, 'link', (r) => r.id, { pruneMissing: true });
+    await saveRecordStore(paths.conversationWorkEnvironmentLinksRootUri, paths.conversationWorkEnvironmentLinksIndexUri, workEnvLinks, 'link', (r) => r.id, { pruneMissing: true });
 
     const targetModel = { providerConfigId: 'bench-provider-1', provider: 'openai-compatible', model: 'gpt-4o' };
     const capture = authority.mutations.captureModelProfileRoot();
@@ -1946,12 +2771,12 @@ async function scenarioConfigAuthorityBurst(ctx, { samples }) {
         runtimeRoot: configRoot,
         workspaceRoot: workspaceDir,
         app: null,
-        async run() {
-          // 20 consecutive read bursts
+        async run({ assert }) {
           for (let r = 1; r <= 20; r++) {
             const cid = `cfg-conv-${String((r % convCount) + 1).padStart(3, '0')}`;
-            await authority.loadRequestGenerationSettings(targetModel, cid);
-            await authority.loadRequestCompressionSettings(targetModel);
+            const gen = await authority.loadRequestGenerationSettings(targetModel, cid);
+            const comp = await authority.loadRequestCompressionSettings(targetModel);
+            assert.check(`read-burst-${r}-valid`, Boolean(gen) && Boolean(comp));
             await authority.previewWorkEnvironment({
               conversationId: cid,
               executorAgentId: 'agent-main',
@@ -1963,7 +2788,7 @@ async function scenarioConfigAuthorityBurst(ctx, { samples }) {
               () => authority.effectiveConversationModel(cid, 'agent-main')
             );
           }
-          // 10 scoped config writes (5 model profiles + 5 work environment links)
+          // 10 scoped config writes (5 model profile updates + 5 same-value workEnv selects)
           for (let w = 1; w <= 5; w++) {
             const cid = `cfg-conv-${String(w).padStart(3, '0')}`;
             await authority.mutations.setModelProfile({
@@ -1975,7 +2800,10 @@ async function scenarioConfigAuthorityBurst(ctx, { samples }) {
             });
             await authority.mutations.selectConversationWorkEnvironment(cid, workEnv.id);
           }
-          return { seededConversations: convCount, readBursts: 20, scopedWrites: 10 };
+          return {
+            extra: { seededConversations: convCount, readBursts: 20, scopedWrites: 10 },
+            throughput: { unit: 'config-ops', count: 30 }
+          };
         }
       });
       analyzedSamples.push(mergeAndAnalyzeSample(ctx, raw, explainCache));
@@ -1987,13 +2815,13 @@ async function scenarioConfigAuthorityBurst(ctx, { samples }) {
       analyzedSamples
     );
   } finally {
-    Module._load = origLoad;
+    shim.restore();
     await fs.rm(dir, { recursive: true, force: true });
   }
 }
 
 // ===========================================================================
-// Scenario (h): CAS Transfer / Merge (100 small <=4KB + 10 medium 32KB objects)
+// Scenario 8: CAS Transfer / Merge (production needsCopyBatch + transferBatch, READ_CHUNK = 250)
 // ===========================================================================
 async function scenarioCasTransferMerge(ctx, { samples }) {
   const { LocalCasTransferSession } = require(path.join(compiledRoot, 'backend/reliableKernel/runtimeCasTransfer.js'));
@@ -2016,17 +2844,20 @@ async function scenarioCasTransferMerge(ctx, { samples }) {
       dstDb = await ctx.kernel.RuntimeDatabase.open(dstAuth, { hostBootId: `xfer-dst-${i}` });
       const srcStore = ctx.kernel.ContentAddressedStore.forDatabase(srcAuth, srcDb);
 
-      // Seed 100 small (2KB–4KB -> packed CAS) + 10 medium (32KB -> loose CAS) distinct objects
+      // 260 small (2KB-4KB -> packed CAS) + 20 medium (32KB -> loose CAS) = 280 distinct objects
+      // Crosses production READ_CHUNK = 250 boundary (2 chunks: 250 + 30).
+      const smallCount = 260;
+      const mediumCount = 20;
       const inputs = [];
-      for (let s = 0; s < 100; s++) {
+      for (let s = 0; s < smallCount; s++) {
         inputs.push({
-          content: pseudoText(i * 1000 + s + 1, 2048 + (s % 5) * 512),
+          content: pseudoText(i * 10_000 + s + 1, 2048 + (s % 5) * 512),
           contentType: 'application/vnd.limcode.message+json'
         });
       }
-      for (let m = 0; m < 10; m++) {
+      for (let m = 0; m < mediumCount; m++) {
         inputs.push({
-          content: pseudoText(i * 1000 + 500 + m, 32 * 1024),
+          content: pseudoText(i * 10_000 + 5000 + m, 32 * 1024),
           contentType: 'text/plain'
         });
       }
@@ -2043,27 +2874,50 @@ async function scenarioCasTransferMerge(ctx, { samples }) {
         app: null,
         dbPath: dstDbPath,
         packedCasPath: dstPackedPath,
-        async run() {
+        async run({ assert }) {
           const session = await LocalCasTransferSession.open(srcDb.binding, dstDb.binding, {
             verified: new Map(),
             sourceAccess: srcDb.casAccess,
             targetAccess: dstDb.casAccess
           });
           let needCopyCount = 0;
+          let chunksProcessed = 0;
           const outcomes = {};
           try {
-            for (const obj of objects) {
-              if (await session.needsCopy(obj)) needCopyCount += 1;
+            // Production path 1: needsCopyBatch in READ_CHUNK=250 chunks
+            for (let offset = 0; offset < objects.length; offset += PRODUCTION_CAS_READ_CHUNK) {
+              const chunk = objects.slice(offset, offset + PRODUCTION_CAS_READ_CHUNK);
+              const flags = await session.needsCopyBatch(chunk);
+              for (const needed of flags) if (needed) needCopyCount += 1;
             }
-            for (const obj of objects) {
-              const res = await session.transfer(obj);
-              outcomes[res] = (outcomes[res] ?? 0) + 1;
+            // Production path 2: transferBatch in READ_CHUNK=250 chunks
+            for (let offset = 0; offset < objects.length; offset += PRODUCTION_CAS_READ_CHUNK) {
+              const chunk = objects.slice(offset, offset + PRODUCTION_CAS_READ_CHUNK);
+              const results = await session.transferBatch(chunk);
+              chunksProcessed += 1;
+              for (const res of results) outcomes[res] = (outcomes[res] ?? 0) + 1;
             }
             await session.finish();
           } finally {
             await session.close();
           }
-          return { smallObjects: 100, mediumObjects: 10, needCopyCount, outcomes };
+
+          const totalTransferred = (outcomes.copied ?? 0) + (outcomes.linked ?? 0);
+          assert.check('all-objects-needed-copy', needCopyCount === objects.length, `needCopy=${needCopyCount}, expected=${objects.length}`);
+          assert.check('all-objects-transferred', totalTransferred === objects.length, `transferred=${totalTransferred}, outcomes=${JSON.stringify(outcomes)}`);
+          assert.check('crossed-read-chunk-250', chunksProcessed === 2, `chunks=${chunksProcessed}`);
+
+          return {
+            extra: {
+              readChunk: PRODUCTION_CAS_READ_CHUNK,
+              chunksProcessed,
+              smallObjects: smallCount,
+              mediumObjects: mediumCount,
+              needCopyCount,
+              outcomes
+            },
+            throughput: { unit: 'cas-objects', count: objects.length }
+          };
         }
       });
 
@@ -2082,69 +2936,381 @@ async function scenarioCasTransferMerge(ctx, { samples }) {
 
   return summarizeScenario(
     'cas-transfer-merge',
-    'LocalCasTransferSession needsCopy + transfer + finish for 100 small (<=4KB) + 10 medium (32KB) CAS objects',
+    `Production LocalCasTransferSession needsCopyBatch + transferBatch (READ_CHUNK=${PRODUCTION_CAS_READ_CHUNK}) for 260 small + 20 medium CAS objects`,
     analyzedSamples
   );
 }
 
 // ===========================================================================
-// Formatting & Comparison Tables
+// Scenario 9 (NEW): Online backupTo during concurrent read/stop tail-latency
+// ===========================================================================
+async function scenarioBackupTailLatency(ctx, { samples }) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'limcode-bench-backup-'));
+  const runtimeRoot = path.join(dir, 'runtime');
+  const authority = new ctx.kernel.RootAuthority(() => runtimeRoot);
+  await ctx.kernel.initializeEmptyRuntimeRoot(authority);
+
+  // Seed a sizable DB (~1,200 turns across 3 conversations -> multi-MB SQLite pages)
+  // so online backupTo exercises real Backup API page copying and exposes head-of-line queue blocking.
+  let seeder = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { holdRuntimeConvergence: true }));
+  for (let c = 1; c <= 3; c++) {
+    await seedLongConversation(ctx, seeder, {
+      conversationId: `backup-conv-${c}`,
+      turns: 400,
+      sidebarCount: c === 1 ? 40 : 0,
+      includeTaskList: false,
+      includeChildAgents: 0,
+      uniqueBodies: true
+    });
+  }
+  // Force a checkpoint so pages live in main DB file for consistent backup measurement
+  const dbPath = seeder.database.binding.paths.databasePath;
+  const packedCasPath = path.join(seeder.database.binding.paths.casRootPath, 'limcode.cas-small.sqlite');
+  await seeder.close();
+  seeder = null;
+
+  const explainCache = new Map();
+  const analyzedSamples = [];
+  let app;
+  try {
+    app = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { holdRuntimeConvergence: true }));
+
+    // Create one active turn so we can also fire concurrent stop-style/lease-renewal probes
+    const activeTurn = await app.turns.input({
+      source: { kind: 'command', key: 'backup-active-turn' },
+      conversationId: 'backup-conv-1',
+      leaseOwnerId: 'backup-bench-owner',
+      hostBootId: app.database.hostBootId,
+      leaseExpiresAt: new Date(Date.now() + 300_000).toISOString(),
+      content: 'Active turn for concurrent backup tail-latency probe'
+    });
+    const leaseRow = (await app.database.snapshot([
+      ctx.repo('ExecutionLease').list({ where: { turn_id: activeTurn.turnId }, limit: 1 })
+    ])).snapshot[0][0];
+    const activeFence = {
+      id: leaseRow.id,
+      conversationId: 'backup-conv-1',
+      turnId: activeTurn.turnId,
+      ownerId: leaseRow.owner_id,
+      hostBootId: leaseRow.host_boot_id,
+      generation: leaseRow.generation
+    };
+
+    for (let i = 0; i < samples; i++) {
+      const backupDest = path.join(path.dirname(app.database.binding.paths.dataRootPath), `bench-online-backup-${i}.sqlite`);
+      const raw = await measureWindow(ctx, {
+        windowId: `backup-${i}`,
+        runtimeRoot,
+        app,
+        async run({ assert }) {
+          const probeLatencies = [];
+          let probeCount = 0;
+          let backupDone = false;
+          let backupDurationMs = 0;
+
+          // Fire backupTo and concurrently issue rapid interactive read + lease-renewal/stop-check probes
+          const backupPromise = (async () => {
+            const tb0 = performance.now();
+            await app.database.backupTo(backupDest);
+            backupDurationMs = round(performance.now() - tb0);
+            backupDone = true;
+          })();
+
+          const probeLoop = (async () => {
+            // Fire staggered concurrent interactive requests (every 1ms) while backup is in flight
+            // so multiple reads & lease renewals genuinely queue behind backupTo on the worker thread.
+            const inflightProbes = [];
+            while (!backupDone || probeCount < 24) {
+              const idx = ++probeCount;
+              const p = (async () => {
+                const tp0 = performance.now();
+                if (idx % 3 === 0) {
+                  const renewed = await app.turns.renewExecutionLease({
+                    fence: activeFence,
+                    leaseExpiresAt: new Date(Date.now() + 300_000).toISOString()
+                  });
+                  if (!renewed) throw new Error('Concurrent renewExecutionLease returned false.');
+                } else {
+                  await app.database.snapshot([
+                    ctx.repo('Conversation').get('backup-conv-1'),
+                    ctx.repo('Turn').get(activeTurn.turnId)
+                  ]);
+                }
+                probeLatencies.push(round(performance.now() - tp0));
+              })();
+              inflightProbes.push(p);
+              if (probeCount >= 60 && backupDone) break;
+              await delay(1);
+            }
+            await Promise.all(inflightProbes);
+          })();
+
+          await Promise.all([backupPromise, probeLoop]);
+
+          // Verify backup integrity via PRAGMA quick_check
+          const verifyDb = new ctx.Database(backupDest, { readonly: true, fileMustExist: true });
+          let quickCheck = 'failed';
+          try {
+            const row = verifyDb.prepare('PRAGMA quick_check').get();
+            quickCheck = String(row?.quick_check ?? '');
+          } finally {
+            verifyDb.close();
+          }
+          const backupSizeBytes = await fileSizeOrZero(backupDest);
+          await fs.rm(backupDest, { force: true });
+
+          assert.check('backup-quick-check-ok', quickCheck === 'ok', `quick_check=${quickCheck}`);
+          assert.check('backup-size-nonzero', backupSizeBytes > 0, `backupSizeBytes=${backupSizeBytes}`);
+          assert.check('concurrent-probes-executed', probeLatencies.length >= 20, `probes=${probeLatencies.length}`);
+
+          return {
+            extra: {
+              backupDurationMs,
+              backupSizeMB: round(backupSizeBytes / (1024 * 1024)),
+              concurrentProbeCount: probeLatencies.length,
+              concurrentProbeLatencyMs: distribution(probeLatencies),
+              quickCheck
+            },
+            throughput: { unit: 'concurrent-probes', count: probeLatencies.length }
+          };
+        }
+      });
+
+      analyzedSamples.push(mergeAndAnalyzeSample(ctx, { ...raw, dbPath, packedCasPath }, explainCache));
+    }
+
+    await app.close();
+    app = null;
+
+    return summarizeScenario(
+      'backup-tail-latency',
+      'Online database.backupTo on multi-MB DB during concurrent interactive reads & lease renewals (tail queueWaitMs)',
+      analyzedSamples
+    );
+  } finally {
+    if (app) await app.close().catch(() => undefined);
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// ===========================================================================
+// Scenario 10 (NEW): Large-attachment base64 RSS/heap + cold worker boot breakdown
+// ===========================================================================
+async function scenarioAttachmentColdBoot(ctx, { samples }) {
+  const explainCache = new Map();
+  const analyzedSamples = [];
+  const attachmentBytesSize = 8 * 1024 * 1024; // 8 MiB binary payload (~10.67 MiB base64)
+
+  for (let i = 0; i < samples; i++) {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), `limcode-bench-attach-boot-${i}-`));
+    const runtimeRoot = path.join(dir, 'runtime');
+    const authority = new ctx.kernel.RootAuthority(() => runtimeRoot);
+    await ctx.kernel.initializeEmptyRuntimeRoot(authority);
+
+    let app;
+    let dbOnly;
+    try {
+      const collector = new ctx.RuntimePerformanceMetricCollector(100_000);
+      const assert = createAssertionCollector();
+      let peakMem = captureMem();
+
+      await globalThis.__limcodeBenchIO.startWindow(`attach-boot-${i}`, { runtimeRoot });
+      const t0 = performance.now();
+      let detach = () => {};
+      let bootBreakdown = {};
+      let attachmentMetrics = {};
+      let dbPath = null;
+      let packedCasPath = null;
+
+      try {
+        // Part 1: Cold worker boot breakdown (RuntimeDatabase.open vs ReliableKernelApplication.open)
+        const tDbOpen0 = performance.now();
+        dbOnly = await ctx.kernel.RuntimeDatabase.open(authority, { hostBootId: `boot-probe-${i}` });
+        const runtimeDatabaseOpenMs = round(performance.now() - tDbOpen0);
+        // Trigger packed CAS worker boot explicitly via a small prepare
+        const tPacked0 = performance.now();
+        const bootStore = ctx.kernel.ContentAddressedStore.forDatabase(authority, dbOnly);
+        const tiny = await bootStore.prepare(dbOnly, `boot-probe-${i}`, 'text/plain');
+        const packedCasFirstWriteMs = round(performance.now() - tPacked0);
+        await dbOnly.close();
+        dbOnly = null;
+
+        const tAppOpen0 = performance.now();
+        app = await ctx.kernel.ReliableKernelApplication.open(authority, createDeps(ctx, { holdRuntimeConvergence: true }));
+        const applicationOpenMs = round(performance.now() - tAppOpen0);
+        detach = app.database.attachPerformanceMetrics(collector);
+        dbPath = app.database.binding.paths.databasePath;
+        packedCasPath = path.join(app.database.binding.paths.casRootPath, 'limcode.cas-small.sqlite');
+
+        bootBreakdown = {
+          requireReliableKernelMs: ctx.requireReliableKernelMs,
+          runtimeDatabaseOpenMs,
+          packedCasFirstWriteMs,
+          applicationOpenMs,
+          tinyContentId: tiny.metadata.id
+        };
+
+        // Part 2: Large-attachment (8 MiB binary -> ~10.7 MiB base64) ingest + resolveInlineData RSS/heap peak
+        const memBefore = captureMem();
+        const rawBytes = crypto.randomBytes(attachmentBytesSize);
+        const expectedSha = crypto.createHash('sha256').update(rawBytes).digest('hex');
+        const base64Payload = rawBytes.toString('base64');
+        const messageJson = JSON.stringify({
+          role: 'user',
+          parts: [
+            { text: 'Analyze this large binary attachment.' },
+            {
+              inlineData: {
+                mimeType: 'application/pdf',
+                name: `large-doc-${i}.pdf`,
+                data: base64Payload
+              }
+            }
+          ]
+        });
+        const memAfterBuild = captureMem();
+        peakMem = maxMem(peakMem, memAfterBuild);
+
+        const ingestService = new ctx.AttachmentIngestService(app.database, app.contentStore, {
+          async loadGlobalSettings() {
+            return { section: 'attachments', settings: { maxStoredInlineFileMb: 25 }, filePath: 'unused' };
+          }
+        });
+
+        const tIngest0 = performance.now();
+        const prepared = await ingestService.prepareMessageContent({
+          content: messageJson,
+          contentType: 'application/vnd.limcode.message+json'
+        });
+        await app.database.transaction(prepared.storageSteps);
+        const ingestMs = round(performance.now() - tIngest0);
+        const memAfterIngest = captureMem();
+        peakMem = maxMem(peakMem, memAfterIngest);
+
+        const attachmentId = prepared.attachments[0]?.attachmentId;
+        const tResolve0 = performance.now();
+        const resolved = await ingestService.resolveInlineData(attachmentId);
+        const resolveMs = round(performance.now() - tResolve0);
+        const memAfterResolve = captureMem();
+        peakMem = maxMem(peakMem, memAfterResolve);
+
+        const roundTrippedBuf = Buffer.from(resolved.inlineData.data, 'base64');
+        const roundTrippedSha = crypto.createHash('sha256').update(roundTrippedBuf).digest('hex');
+
+        assert.check('attachment-prepared', prepared.attachments.length === 1 && Boolean(attachmentId), `count=${prepared.attachments.length}`);
+        assert.check('attachment-size-exact', roundTrippedBuf.byteLength === attachmentBytesSize, `got=${roundTrippedBuf.byteLength}`);
+        assert.check('attachment-sha256-exact', roundTrippedSha === expectedSha, `match=${roundTrippedSha === expectedSha}`);
+
+        attachmentMetrics = {
+          rawBytes: attachmentBytesSize,
+          base64Chars: base64Payload.length,
+          ingestMs,
+          resolveMs,
+          beforeRssMB: round(memBefore.rss / (1024 * 1024)),
+          peakRssMB: round(peakMem.rss / (1024 * 1024)),
+          deltaRssMB: round((peakMem.rss - memBefore.rss) / (1024 * 1024)),
+          beforeHeapUsedMB: round(memBefore.heapUsed / (1024 * 1024)),
+          peakHeapUsedMB: round(peakMem.heapUsed / (1024 * 1024)),
+          deltaHeapUsedMB: round((peakMem.heapUsed - memBefore.heapUsed) / (1024 * 1024)),
+          peakExternalMB: round(peakMem.external / (1024 * 1024)),
+          peakArrayBuffersMB: round(peakMem.arrayBuffers / (1024 * 1024))
+        };
+      } finally {
+        const wallMs = performance.now() - t0;
+        const rawBuckets = await globalThis.__limcodeBenchIO.stopWindow(`attach-boot-${i}`);
+        const afterInspect = app ? await app.database.inspect().catch(() => null) : null;
+        const afterCasCache = app ? app.contentStore.inspectReadCache() : null;
+        const dbBytes = await fileSizeOrZero(dbPath);
+        const walBytes = await fileSizeOrZero(dbPath ? `${dbPath}-wal` : null);
+        detach();
+        if (dbOnly) await dbOnly.close().catch(() => undefined);
+        if (app) await app.close().catch(() => undefined);
+        app = null;
+
+        const dbWorkerMeta = rawBuckets.find((b) => b.role === 'db-worker')?.threadMeta ?? null;
+        bootBreakdown.dbWorkerJsModuleLoads = dbWorkerMeta?.jsModuleLoads ?? 0;
+        bootBreakdown.dbWorkerReadFileToolLoaded = Boolean(dbWorkerMeta?.readFileToolLoaded);
+        bootBreakdown.dbWorkerPdfLibLoaded = Boolean(dbWorkerMeta?.pdfLibLoaded);
+
+        analyzedSamples.push(mergeAndAnalyzeSample(ctx, {
+          wallMs: round(wallMs),
+          rawBuckets,
+          metricEvents: collector.snapshot().events,
+          inspectDelta: computeInspectDelta(null, afterInspect),
+          casCacheDelta: computeCasCacheDelta(null, afterCasCache),
+          dbPath,
+          packedCasPath,
+          dbBytes,
+          walBytes,
+          peakMem,
+          assertions: assert.summary(),
+          throughput: { unit: 'MiB-roundtrip', count: round((attachmentBytesSize * 2) / (1024 * 1024)) },
+          extra: {
+            bootBreakdown,
+            attachmentMetrics
+          }
+        }, explainCache));
+      }
+    } finally {
+      if (dbOnly) await dbOnly.close().catch(() => undefined);
+      if (app) await app.close().catch(() => undefined);
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  return summarizeScenario(
+    'attachment-cold-boot',
+    'Cold worker boot breakdown (incl. pdf-lib detection) + 8MiB attachment base64 ingest/resolve RSS & heap peak',
+    analyzedSamples
+  );
+}
+
+// ===========================================================================
+// Formatting & 6-Decision-Metric Comparison Tables
 // ===========================================================================
 function printSummaryTable(report) {
   const lines = [];
-  lines.push(`\n## Backend IO & Performance Benchmark (${report.node}, ${report.platform})`);
-  lines.push(`Total benchmark wall time: ${(report.totalWallMs / 1000).toFixed(1)}s | Samples: ${report.config.samples}\n`);
-  lines.push('| Scenario | Wall p50 / p95 (ms) | SQL Stmts (R/W) | Rows Ret/Mut | FULL_SCAN (est rows) | DB IPC | CAS-P IPC | CAS Read/Write (KB) | SHA256 (KB) | FS Ops |');
-  lines.push('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|');
+  lines.push(`\n## Backend IO & Performance Benchmark — 6 Decision Metrics (${report.node}, ${report.platform})`);
+  lines.push(`Total wall time: ${(report.totalWallMs / 1000).toFixed(1)}s | Samples: ${report.config.samples} | All Correctness Passed: ${report.allCorrectnessPassed}\n`);
+  lines.push('| Scenario | Wall p50/p95/p99/max (ms) | DB QueueWait p95/max (ms) | Throughput | Duplicate Work (Handle/CtxMB/CfgIdxKB/Auth) | Mem/WAL/FS (RSS MB / WAL KB / FS W KB) | Assert |');
+  lines.push('|---|---:|---:|---:|---|---|---|');
 
   for (const [name, sc] of Object.entries(report.scenarios)) {
-    const r = sc.representative;
-    const casReadCalls = r.cas.physicalLooseReads + r.cas.physicalPackedReadHits;
-    const casReadKB = round((r.cas.physicalLooseReadBytes + r.cas.physicalPackedReadBytes) / 1024);
-    const casWriteCalls = r.cas.physicalLooseWrites + r.cas.physicalPackedWriteEntries;
-    const casWriteKB = round((r.cas.physicalLooseWriteBytes + r.cas.physicalPackedWriteBytes) / 1024);
-    const shaKB = round(r.sha256.bytes / 1024);
+    const dm = sc.decisionMetrics;
+    const w = dm.latency.wallMs;
+    const q = dm.latency.dbQueueWaitMs;
+    const d = dm.duplicateWork;
+    const m = dm.memoryWalFs;
+    const tp = dm.throughput ? `${dm.throughput.perSec} ${dm.throughput.unit}/s` : '-';
+    const dupStr = `h=${d.handleScanHits}/${d.handleScanCalls} ctx=${round(d.contextPackedTransferBytes / (1024 * 1024))}MB idx=${round(d.configIndexWriteBytes / 1024)}KB auth=${d.authoritySnapshotReads}`;
+    const memStr = `${m.peakRssMB}MB / ${round(m.walBytes / 1024)}KB / ${round(m.fsWriteBytes / 1024)}KB`;
+    const okStr = dm.correctness.allPassed ? `PASS (${dm.correctness.passed})` : `FAIL (${dm.correctness.failed})`;
     lines.push(
-      `| ${name} | ${sc.wallMs.p50} / ${sc.wallMs.p95} | ${r.sqlite.totalExecs} (${r.sqlite.readExecs}/${r.sqlite.writeExecs}) | ${r.sqlite.rowsReturned}/${r.sqlite.rowsMutated} | ${r.sqlite.fullScanExecs} (${r.sqlite.estimatedFullScanRows}) | ${r.ipc.dbWorkerTotal} | ${r.ipc.packedCasWorkerTotal} | ${casReadCalls}r/${casWriteCalls}w (${casReadKB}/${casWriteKB}) | ${r.sha256.calls} (${shaKB}) | ${r.fs.runtimeOps} (${r.fs.totalOps} tot) |`
+      `| ${name} | ${w.p50}/${w.p95}/${w.p99}/${w.max} | ${q.p95}/${q.max} | ${tp} | ${dupStr} | ${memStr} | ${okStr} |`
     );
   }
 
   lines.push('\n### Per-Scenario Hotspots (Representative Median Sample)');
   for (const [name, sc] of Object.entries(report.scenarios)) {
     const r = sc.representative;
+    const dm = sc.decisionMetrics;
     lines.push(`\n#### ${name} — ${sc.description}`);
-    lines.push(`- **Wall**: min=${sc.wallMs.min}ms p50=${sc.wallMs.p50}ms p95=${sc.wallMs.p95}ms max=${sc.wallMs.max}ms | **Extra**: ${JSON.stringify(r.extra)}`);
-    lines.push(`- **DB IPC (${r.ipc.dbWorkerTotal})**: ${formatTopCounts(r.ipc.dbWorkerByKind, 8)}`);
-    const topDomains = Object.entries(r.ipc.dbWorkerDomains || {})
-      .sort((a, b) => b[1].count - a[1].count)
-      .slice(0, 8)
-      .map(([k, v]) => v.sampleCaller ? `${k}:${v.count}[${v.sampleCaller}]` : `${k}:${v.count}`);
-    if (topDomains.length > 0) {
-      lines.push(`- **Top DB IPC Domains**: ${topDomains.join(', ')}`);
+    lines.push(`- **Latency**: wall min=${sc.wallMs.min} p50=${sc.wallMs.p50} p95=${sc.wallMs.p95} p99=${sc.wallMs.p99} max=${sc.wallMs.max}ms | dbQueueWait p50=${dm.latency.dbQueueWaitMs.p50} p95=${dm.latency.dbQueueWaitMs.p95} p99=${dm.latency.dbQueueWaitMs.p99} max=${dm.latency.dbQueueWaitMs.max}ms`);
+    lines.push(`- **SQL / IPC**: sqlExecs=${r.sqlite.totalExecs} (R=${r.sqlite.readExecs}/W=${r.sqlite.writeExecs}, ret=${r.sqlite.rowsReturned}, mut=${r.sqlite.rowsMutated}) | dbIPC=${r.ipc.dbWorkerTotal} | packedCasIPC=${r.ipc.packedCasWorkerTotal}`);
+    lines.push(`- **Duplicate Work**: handleScan=${r.handleScan.hits}h/${r.handleScan.misses}m | ctxPacked=${r.contextTransfer.calls}x (${round(r.contextTransfer.packedBytes / 1024)}KB) | configReads=${r.config.storeReads} idxWrites=${r.config.indexWriteCount}(${round(r.config.indexWriteBytes / 1024)}KB) lockWait=${r.config.lockWaitMs}ms(max=${r.config.maxLockWaitMs}ms) | authReads=${dm.duplicateWork.authoritySnapshotReads} | sha256=${r.sha256.calls}(${round(r.sha256.bytes / 1024)}KB)`);
+    lines.push(`- **Memory / WAL / FS**: peakRSS=${r.memoryWalFs.peakRssMB}MB heap=${r.memoryWalFs.peakHeapUsedMB}MB ext=${r.memoryWalFs.peakExternalMB}MB | db=${round(r.memoryWalFs.dbBytes / 1024)}KB wal=${round(r.memoryWalFs.walBytes / 1024)}KB | fsRuntimeOps=${r.fs.runtimeOps} (W=${round(r.fs.writeBytes / 1024)}KB, R=${round(r.fs.readBytes / 1024)}KB)`);
+    if (dm.scaleRatio) {
+      lines.push(`- **Scale Ratio (1x vs 10x unrelated history)**: wall=${dm.scaleRatio.wallRatio}x (${dm.scaleRatio.baseWallMs}→${dm.scaleRatio.scaledWallMs}ms) | sqlExecs=${dm.scaleRatio.sqlExecRatio}x | rowsReturned=${dm.scaleRatio.rowsReturnedRatio}x`);
     }
-    lines.push(`- **Runtime Timings**: workerExec=${r.ipc.runtimeMetrics.workerExecuteMs}ms queueWait=${r.ipc.runtimeMetrics.workerQueueWaitMs}ms writeLockHold=${r.ipc.runtimeMetrics.writeLockHoldMs}ms rootValidate=${r.ipc.runtimeMetrics.rootValidateCount} (${r.ipc.runtimeMetrics.rootValidateMs}ms) commitListeners=${r.ipc.runtimeMetrics.commitListenerCount} (${r.ipc.runtimeMetrics.commitListenerMs}ms)`);
-    lines.push(`- **CAS**: logicalReads=${r.cas.logicalReadCalls} (${r.cas.logicalReadObjects} objs, ${round(r.cas.logicalReadBytes / 1024)}KB) | physicalLoose=${r.cas.physicalLooseReads}r/${r.cas.physicalLooseWrites}w | physicalPacked=${r.cas.physicalPackedReads}r(${r.cas.physicalPackedReadHits} hits)/${r.cas.physicalPackedWriteEntries}w | verify=${r.cas.verifyCalls} | cacheHits/Misses=${r.casCacheDelta?.hits ?? '-'}/${r.casCacheDelta?.misses ?? '-'}`);
-    lines.push(`- **FS Ops (${r.fs.runtimeOps} runtime / ${r.fs.totalOps} total)**: byCategory=${JSON.stringify(r.fs.byCategory)} | byOp=${JSON.stringify(r.fs.byOp)}`);
-    if (r.sqlite.fullScans.length > 0) {
-      lines.push(`- **FULL_SCAN Offenders (${r.sqlite.fullScanExecs} execs, ~${r.sqlite.estimatedFullScanRows} rows)**:`);
-      for (const fsItem of r.sqlite.fullScans.slice(0, 8)) {
-        lines.push(`  - [${fsItem.db}] x${fsItem.execCount} (tblRows=${fsItem.scannedTableRows}, est=${fsItem.estimatedRowsScanned}, ${fsItem.execMs}ms) \`${fsItem.sql}\` | plan: ${fsItem.plan}`);
-      }
-    } else {
-      lines.push(`- **FULL_SCAN Offenders**: none`);
-    }
-    lines.push(`- **Top SQL by Exec Count**:`);
-    for (const st of r.sqlite.topByExec.slice(0, 5)) {
-      lines.push(`  - [${st.db}/${st.method}/${st.planKind}] x${st.execCount} (ret=${st.rowsReturned}, mut=${st.rowsMutated}, ${st.execMs}ms) \`${st.sql}\``);
-    }
+    lines.push(`- **Extra**: ${JSON.stringify(r.extra)}`);
   }
   process.stdout.write(`${lines.join('\n')}\n`);
 }
 
 function printComparisonTable(baseline, current) {
   const lines = [];
-  lines.push('\n## Comparison vs Baseline');
-  lines.push('| Scenario | Wall p50 | SQL Stmts | FULL_SCANs | DB IPC | CAS-P IPC | CAS Phys R+W | SHA256 | FS Ops |');
+  lines.push('\n## Comparison vs Baseline (6 Decision Metrics)');
+  lines.push('| Scenario | Wall p50 | DB QueueWait max | SQL Stmts | DB IPC | Ctx Packed KB | Cfg Idx W KB | Handle Misses | Peak RSS MB |');
   lines.push('|---|---:|---:|---:|---:|---:|---:|---:|---:|');
   for (const name of Object.keys(current.scenarios)) {
     const b = baseline.scenarios?.[name];
@@ -2152,10 +3318,14 @@ function printComparisonTable(baseline, current) {
     if (!b) continue;
     const br = b.representative;
     const cr = c.representative;
-    const bCas = br.cas.physicalLooseReads + br.cas.physicalPackedReadHits + br.cas.physicalLooseWrites + br.cas.physicalPackedWriteEntries;
-    const cCas = cr.cas.physicalLooseReads + cr.cas.physicalPackedReadHits + cr.cas.physicalLooseWrites + cr.cas.physicalPackedWriteEntries;
+    const bQueueMax = b.decisionMetrics?.latency?.dbQueueWaitMs?.max ?? 0;
+    const cQueueMax = c.decisionMetrics?.latency?.dbQueueWaitMs?.max ?? 0;
+    const bCtxKB = round((br.contextTransfer?.packedBytes ?? 0) / 1024);
+    const cCtxKB = round((cr.contextTransfer?.packedBytes ?? 0) / 1024);
+    const bIdxKB = round((br.config?.indexWriteBytes ?? 0) / 1024);
+    const cIdxKB = round((cr.config?.indexWriteBytes ?? 0) / 1024);
     lines.push(
-      `| ${name} | ${fmtDelta(b.wallMs.p50, c.wallMs.p50, 'ms')} | ${fmtDelta(br.sqlite.totalExecs, cr.sqlite.totalExecs)} | ${fmtDelta(br.sqlite.fullScanExecs, cr.sqlite.fullScanExecs)} | ${fmtDelta(br.ipc.dbWorkerTotal, cr.ipc.dbWorkerTotal)} | ${fmtDelta(br.ipc.packedCasWorkerTotal, cr.ipc.packedCasWorkerTotal)} | ${fmtDelta(bCas, cCas)} | ${fmtDelta(br.sha256.calls, cr.sha256.calls)} | ${fmtDelta(br.fs.runtimeOps ?? br.fs.totalOps, cr.fs.runtimeOps ?? cr.fs.totalOps)} |`
+      `| ${name} | ${fmtDelta(b.wallMs.p50, c.wallMs.p50, 'ms')} | ${fmtDelta(bQueueMax, cQueueMax, 'ms')} | ${fmtDelta(br.sqlite.totalExecs, cr.sqlite.totalExecs)} | ${fmtDelta(br.ipc.dbWorkerTotal, cr.ipc.dbWorkerTotal)} | ${fmtDelta(bCtxKB, cCtxKB)} | ${fmtDelta(bIdxKB, cIdxKB)} | ${fmtDelta(br.handleScan?.misses ?? 0, cr.handleScan?.misses ?? 0)} | ${fmtDelta(br.memoryWalFs?.peakRssMB ?? 0, cr.memoryWalFs?.peakRssMB ?? 0)} |`
     );
   }
   process.stdout.write(`${lines.join('\n')}\n`);
@@ -2169,17 +3339,27 @@ function fmtDelta(before, after, unit = '') {
   return `${before}→${after}${unit} (${sign}${pct.toFixed(1)}%)`;
 }
 
-function formatTopCounts(obj, limit) {
-  return Object.entries(obj)
-    .sort((a, b) => b[1].count - a[1].count)
-    .slice(0, limit)
-    .map(([k, v]) => `${k}:${v.count}(${v.totalMs}ms)`)
-    .join(', ') || 'none';
-}
-
 // ===========================================================================
 // Small utilities
 // ===========================================================================
+function captureMem() {
+  const m = process.memoryUsage();
+  return { rss: m.rss, heapUsed: m.heapUsed, external: m.external, arrayBuffers: m.arrayBuffers };
+}
+
+function maxMem(a, b) {
+  return {
+    rss: Math.max(a.rss, b.rss),
+    heapUsed: Math.max(a.heapUsed, b.heapUsed),
+    external: Math.max(a.external, b.external),
+    arrayBuffers: Math.max(a.arrayBuffers, b.arrayBuffers)
+  };
+}
+
+function zeroDist() {
+  return { min: 0, p50: 0, p95: 0, p99: 0, max: 0 };
+}
+
 function computeInspectDelta(before, after) {
   if (!after) return null;
   const sub = (a, b) => (typeof a === 'number' && typeof b === 'number') ? a - b : a;
@@ -2227,12 +3407,14 @@ function pseudoText(seed, length) {
 }
 
 function distribution(values) {
+  if (!values || values.length === 0) return zeroDist();
   const sorted = [...values].sort((a, b) => a - b);
   const pick = (r) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * r) - 1))];
   return {
     min: round(sorted[0]),
     p50: round(pick(0.5)),
     p95: round(pick(0.95)),
+    p99: round(pick(0.99)),
     max: round(sorted[sorted.length - 1])
   };
 }

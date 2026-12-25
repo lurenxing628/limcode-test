@@ -13,7 +13,22 @@ const { isMainThread, threadId, BroadcastChannel } = require('node:worker_thread
 
 const compiledRoot = path.resolve(process.env.LIMCODE_COMPILED_ROOT || 'dist/extension');
 const runtimeDir = path.join(compiledRoot, 'backend/reliableKernel');
+const storageDir = path.join(compiledRoot, 'backend/capabilities/vscodeStorage');
 const CHANNEL_NAME = process.env.LIMCODE_BENCH_CHANNEL || 'limcode-bench-io-v1';
+
+// Track loaded modules per thread (e.g., detect readFile/pdf-lib loaded inside databaseWorker)
+const threadLoadedMeta = {
+  jsModuleLoads: 0,
+  readFileToolLoaded: false,
+  pdfLibLoaded: false,
+  pdfLibPath: null
+};
+const seenHandleScanFacts = new WeakSet();
+// Set true when unbundled module files are hooked directly; when esbuild bundles workers
+// into a single file, fallback SQL/FS derivation populates identical CAS metrics without double-counting.
+let packedCasStoreHooked = false;
+let syncLooseCasHooked = false;
+const LOOSE_CAS_OBJECT_PATH_RE = /[\\/]cas[\\/]sha256[\\/][0-9a-f]{2}[\\/][0-9a-f]{64}$/i;
 
 // Save unhooked fs primitives if ever needed internally.
 const rawFs = {
@@ -63,6 +78,33 @@ function createEmptyBucket() {
       calls: 0,
       bytes: 0
     },
+    handleScan: {
+      calls: 0,
+      hits: 0,
+      misses: 0,
+      totalMs: 0
+    },
+    contextTransfer: {
+      calls: 0,
+      segments: 0,
+      packedBytes: 0,
+      logicalBytes: 0,
+      totalMs: 0
+    },
+    config: {
+      lockAcquisitions: 0,
+      lockWaitMs: 0,
+      maxLockWaitMs: 0,
+      lockHoldMs: 0,
+      lockWaitSamples: [],
+      storeReads: 0,
+      storeWrites: 0,
+      jsonReads: 0,
+      indexWriteCount: 0,
+      indexWriteBytes: 0,
+      recordWriteCount: 0,
+      recordWriteBytes: 0
+    },
     fsOps: new Map() // `${op}|${category}` -> { op, category, count, bytes, totalMs }
   };
 }
@@ -77,6 +119,7 @@ function serializeBucket(bucket) {
   return {
     threadId: bucket.threadId,
     role: threadRole,
+    threadMeta: { ...threadLoadedMeta },
     sqlite: Array.from(bucket.sqlite.values()),
     ipc: {
       dbWorker: Object.fromEntries(bucket.ipc.dbWorker.entries()),
@@ -85,6 +128,12 @@ function serializeBucket(bucket) {
     },
     cas: { ...bucket.cas },
     sha256: { ...bucket.sha256 },
+    handleScan: { ...bucket.handleScan },
+    contextTransfer: { ...bucket.contextTransfer },
+    config: {
+      ...bucket.config,
+      lockWaitSamples: bucket.config.lockWaitSamples.slice(0, 2000)
+    },
     fsOps: Array.from(bucket.fsOps.values())
   };
 }
@@ -193,13 +242,64 @@ try {
   const Database = workerReq('better-sqlite3');
   const probe = new Database(':memory:');
   const StatementProto = Object.getPrototypeOf(probe.prepare('SELECT 1'));
+  const DatabaseProto = Database.prototype;
+
+  let inImmediatePackedWriteTx = 0;
+
+  if (typeof DatabaseProto?.transaction === 'function') {
+    const origTransaction = DatabaseProto.transaction;
+    DatabaseProto.transaction = function patchedTransaction(fn) {
+      const tx = origTransaction.call(this, fn);
+      const dbName = String(this?.name || '');
+      if (!dbName.includes('cas-small.sqlite')) return tx;
+      const wrapped = function patchedPackedTx(...args) {
+        return tx.apply(this, args);
+      };
+      if (typeof tx.deferred === 'function') wrapped.deferred = tx.deferred.bind(tx);
+      if (typeof tx.exclusive === 'function') wrapped.exclusive = tx.exclusive.bind(tx);
+      if (typeof tx.immediate === 'function') {
+        const origImmediate = tx.immediate.bind(tx);
+        wrapped.immediate = function patchedPackedImmediate(...args) {
+          if (activeWindowId && !packedCasStoreHooked) {
+            currentBucket.cas.physicalPackedWrites += 1;
+          }
+          inImmediatePackedWriteTx += 1;
+          try {
+            return origImmediate(...args);
+          } finally {
+            inImmediatePackedWriteTx -= 1;
+          }
+        };
+      }
+      return wrapped;
+    };
+  }
 
   const origGet = StatementProto.get;
   StatementProto.get = function patchedGet(...args) {
     if (!activeWindowId) return origGet.apply(this, args);
     const t0 = performance.now();
     const res = origGet.apply(this, args);
-    recordSqlite(this.database?.name || ':memory:', 'get', this.reader, this.source, res === undefined ? 0 : 1, 0, performance.now() - t0);
+    const dbName = this.database?.name || ':memory:';
+    recordSqlite(dbName, 'get', this.reader, this.source, res === undefined ? 0 : 1, 0, performance.now() - t0);
+    if (!packedCasStoreHooked && dbName.includes('cas-small.sqlite')) {
+      const src = this.source || '';
+      if (src.includes('FROM cas_body WHERE digest = ?')) {
+        if (src.includes('AS body_type')) {
+          currentBucket.cas.physicalPackedInspects += 1;
+        } else if (inImmediatePackedWriteTx === 0 && src.includes('AS body ')) {
+          currentBucket.cas.physicalPackedReads += 1;
+          if (res && Buffer.isBuffer(res.body)) {
+            currentBucket.cas.physicalPackedReadHits += 1;
+            currentBucket.cas.physicalPackedReadBytes += res.body.byteLength;
+            if (!syncLooseCasHooked) {
+              currentBucket.cas.verifyCalls += 1;
+              currentBucket.cas.verifyBytes += res.body.byteLength;
+            }
+          }
+        }
+      }
+    }
     return res;
   };
 
@@ -217,7 +317,12 @@ try {
     if (!activeWindowId) return origRun.apply(this, args);
     const t0 = performance.now();
     const res = origRun.apply(this, args);
-    recordSqlite(this.database?.name || ':memory:', 'run', this.reader, this.source, 0, Number(res?.changes ?? 0), performance.now() - t0);
+    const dbName = this.database?.name || ':memory:';
+    recordSqlite(dbName, 'run', this.reader, this.source, 0, Number(res?.changes ?? 0), performance.now() - t0);
+    if (!packedCasStoreHooked && dbName.includes('cas-small.sqlite') && (this.source || '').includes('INSERT INTO cas_body')) {
+      currentBucket.cas.physicalPackedWriteEntries += 1;
+      currentBucket.cas.physicalPackedWriteBytes += byteSizeOf(args[1]);
+    }
     return res;
   };
 
@@ -303,7 +408,18 @@ function wrapSyncFs(name, pathArgIndex, dataArgIndex, returnsBytes) {
     let bytes = 0;
     if (dataArgIndex !== null) bytes = byteSizeOf(args[dataArgIndex]);
     else if (returnsBytes) bytes = byteSizeOf(res);
-    recordFsOp(name, pathArgIndex !== null ? args[pathArgIndex] : null, performance.now() - t0, bytes);
+    const targetPath = pathArgIndex !== null ? args[pathArgIndex] : null;
+    recordFsOp(name, targetPath, performance.now() - t0, bytes);
+    if (!isMainThread && !syncLooseCasHooked && typeof targetPath === 'string' && LOOSE_CAS_OBJECT_PATH_RE.test(targetPath)) {
+      if (name === 'readFileSync') {
+        currentBucket.cas.physicalLooseReads += 1;
+        currentBucket.cas.physicalLooseReadBytes += bytes;
+        currentBucket.cas.verifyCalls += 1;
+        currentBucket.cas.verifyBytes += bytes;
+      } else if (name === 'statSync') {
+        currentBucket.cas.physicalLooseInspects += 1;
+      }
+    }
     return res;
   };
 }
@@ -410,17 +526,181 @@ wrapAsyncFs('chmod', 0, null, false);
 // ---------------------------------------------------------------------------
 const originalJs = Module._extensions['.js'];
 Module._extensions['.js'] = function patchedJsExtension(mod, filename) {
+  threadLoadedMeta.jsModuleLoads += 1;
+  if (!threadLoadedMeta.readFileToolLoaded && /[\\/]tools[\\/]definitions[\\/]readFile[\\/]index\.js$/.test(filename)) {
+    threadLoadedMeta.readFileToolLoaded = true;
+  }
+  if (!threadLoadedMeta.pdfLibLoaded && /[\\/]pdf-lib[\\/]/.test(filename)) {
+    threadLoadedMeta.pdfLibLoaded = true;
+    threadLoadedMeta.pdfLibPath = filename;
+  }
   if (!isMainThread) {
     const base = path.basename(filename);
     if (base === 'databaseWorker.js') threadRole = 'db-worker';
     else if (base === 'packedCasWorker.js') threadRole = 'packed-cas-worker';
+    else if (base === 'runtimeBackupWorker.js') threadRole = 'backup-worker';
   }
   originalJs(mod, filename);
+  if (filename.startsWith(storageDir)) {
+    const base = path.basename(filename);
+    if (base === 'recordStore.js') {
+      if (typeof mod.exports?.withRecordStoreTransaction === 'function') {
+        const origTx = mod.exports.withRecordStoreTransaction;
+        mod.exports.withRecordStoreTransaction = function patchedWithRecordStoreTransaction(lockUri, action) {
+          if (!activeWindowId) return origTx.call(this, lockUri, action);
+          const requestedAt = performance.now();
+          let acquiredAt = requestedAt;
+          return origTx.call(this, lockUri, async () => {
+            acquiredAt = performance.now();
+            const waitMs = acquiredAt - requestedAt;
+            if (activeWindowId) {
+              currentBucket.config.lockAcquisitions += 1;
+              currentBucket.config.lockWaitMs += waitMs;
+              if (waitMs > currentBucket.config.maxLockWaitMs) currentBucket.config.maxLockWaitMs = waitMs;
+              if (currentBucket.config.lockWaitSamples.length < 2000) currentBucket.config.lockWaitSamples.push(waitMs);
+            }
+            try {
+              return await action();
+            } finally {
+              if (activeWindowId) {
+                currentBucket.config.lockHoldMs += performance.now() - acquiredAt;
+              }
+            }
+          });
+        };
+      }
+      for (const readMethod of ['loadRecordStore', 'loadRecordStoreSnapshot', 'loadRecordStoreByIds', 'loadRecordStoreMatchingIndexIds']) {
+        if (typeof mod.exports?.[readMethod] !== 'function') continue;
+        const orig = mod.exports[readMethod];
+        mod.exports[readMethod] = function patchedStoreRead(...args) {
+          if (activeWindowId) currentBucket.config.storeReads += 1;
+          return orig.apply(this, args);
+        };
+      }
+      for (const writeMethod of ['commitRecordStoreSnapshot', 'upsertRecord', 'saveRecordStore', 'removeRecordStoreRecord']) {
+        if (typeof mod.exports?.[writeMethod] !== 'function') continue;
+        const orig = mod.exports[writeMethod];
+        mod.exports[writeMethod] = function patchedStoreWrite(...args) {
+          if (activeWindowId) currentBucket.config.storeWrites += 1;
+          return orig.apply(this, args);
+        };
+      }
+    } else if (base === 'json.js') {
+      if (typeof mod.exports?.writeJson === 'function') {
+        const origWriteJson = mod.exports.writeJson;
+        mod.exports.writeJson = function patchedWriteJson(uri, data, ...rest) {
+          if (activeWindowId) {
+            const fsPath = String(uri?.fsPath || uri?.path || uri || '');
+            let bytes = 0;
+            try { bytes = Buffer.byteLength(`${JSON.stringify(data, null, 2)}\n`, 'utf8'); } catch { bytes = 0; }
+            if (path.basename(fsPath) === 'index.json') {
+              currentBucket.config.indexWriteCount += 1;
+              currentBucket.config.indexWriteBytes += bytes;
+            } else {
+              currentBucket.config.recordWriteCount += 1;
+              currentBucket.config.recordWriteBytes += bytes;
+            }
+          }
+          return origWriteJson.call(this, uri, data, ...rest);
+        };
+      }
+      for (const readMethod of ['readJson', 'readJsonStrict']) {
+        if (typeof mod.exports?.[readMethod] !== 'function') continue;
+        const orig = mod.exports[readMethod];
+        mod.exports[readMethod] = function patchedReadJson(...args) {
+          if (activeWindowId) currentBucket.config.jsonReads += 1;
+          return orig.apply(this, args);
+        };
+      }
+    }
+    return;
+  }
   if (!filename.startsWith(runtimeDir)) return;
   const base = path.basename(filename);
 
+  if (base === 'modelHandleCatalog.js') {
+    if (typeof mod.exports?.scanContextSegmentModelHandles === 'function') {
+      const origScan = mod.exports.scanContextSegmentModelHandles;
+      mod.exports.scanContextSegmentModelHandles = function patchedScanContextSegmentModelHandles(scope, segmentId, contentObjectId, content) {
+        const t0 = activeWindowId ? performance.now() : 0;
+        const result = origScan.call(this, scope, segmentId, contentObjectId, content);
+        const wasHit = result !== null && typeof result === 'object' && seenHandleScanFacts.has(result);
+        if (!wasHit && result !== null && typeof result === 'object') {
+          seenHandleScanFacts.add(result);
+        }
+        if (activeWindowId) {
+          currentBucket.handleScan.calls += 1;
+          if (wasHit) currentBucket.handleScan.hits += 1;
+          else currentBucket.handleScan.misses += 1;
+          currentBucket.handleScan.totalMs += performance.now() - t0;
+        }
+        return result;
+      };
+    }
+    if (typeof mod.exports?.scanContextSegmentModelHandlesBatch === 'function') {
+      const origBatch = mod.exports.scanContextSegmentModelHandlesBatch;
+      mod.exports.scanContextSegmentModelHandlesBatch = function patchedScanContextSegmentModelHandlesBatch(scope, items) {
+        const t0 = activeWindowId ? performance.now() : 0;
+        const results = origBatch.call(this, scope, items);
+        const elapsed = activeWindowId ? performance.now() - t0 : 0;
+        if (Array.isArray(results)) {
+          let hits = 0;
+          let misses = 0;
+          for (const result of results) {
+            const wasHit = result !== null && typeof result === 'object' && seenHandleScanFacts.has(result);
+            if (!wasHit && result !== null && typeof result === 'object') {
+              seenHandleScanFacts.add(result);
+            }
+            if (wasHit) hits += 1;
+            else misses += 1;
+          }
+          if (activeWindowId) {
+            currentBucket.handleScan.calls += results.length;
+            currentBucket.handleScan.hits += hits;
+            currentBucket.handleScan.misses += misses;
+            currentBucket.handleScan.totalMs += elapsed;
+          }
+        }
+        return results;
+      };
+    }
+    return;
+  }
+
   if (base === 'runtimeDatabase.js' && mod.exports?.RuntimeDatabase?.prototype) {
     const proto = mod.exports.RuntimeDatabase.prototype;
+    if (typeof proto.materializeContextContent === 'function') {
+      const origMatContent = proto.materializeContextContent;
+      proto.materializeContextContent = function patchedMaterializeContextContent(...args) {
+        if (!activeWindowId) return origMatContent.apply(this, args);
+        const t0 = performance.now();
+        return origMatContent.apply(this, args).then((res) => {
+          if (activeWindowId) {
+            const elapsed = performance.now() - t0;
+            const records = res?.snapshot?.records || [];
+            const seenBuffers = new Set();
+            let packedBytes = 0;
+            let logicalBytes = 0;
+            for (const rec of records) {
+              const content = rec?.content;
+              if (content && ArrayBuffer.isView(content)) {
+                logicalBytes += content.byteLength;
+                if (content.buffer && !seenBuffers.has(content.buffer)) {
+                  seenBuffers.add(content.buffer);
+                  packedBytes += content.buffer.byteLength;
+                }
+              }
+            }
+            currentBucket.contextTransfer.calls += 1;
+            currentBucket.contextTransfer.segments += records.length;
+            currentBucket.contextTransfer.packedBytes += packedBytes;
+            currentBucket.contextTransfer.logicalBytes += logicalBytes;
+            currentBucket.contextTransfer.totalMs += elapsed;
+          }
+          return res;
+        });
+      };
+    }
     if (typeof proto.sendRequest === 'function') {
       const origSend = proto.sendRequest;
       const captureCaller = () => {
@@ -555,6 +835,7 @@ Module._extensions['.js'] = function patchedJsExtension(mod, filename) {
     }
     const syncProto = mod.exports?.LocalSynchronousCasByteAccess?.prototype;
     if (syncProto) {
+      syncLooseCasHooked = true;
       const origSyncRead = syncProto.readBytes;
       syncProto.readBytes = function patchedSyncLooseRead(obj) {
         const buf = origSyncRead.call(this, obj);
@@ -582,6 +863,7 @@ Module._extensions['.js'] = function patchedJsExtension(mod, filename) {
       return origPub.call(this, casRoot, inputs, recordMetric);
     };
   } else if (base === 'packedCasStore.js' && mod.exports?.PackedCasStore?.prototype) {
+    packedCasStoreHooked = true;
     const proto = mod.exports.PackedCasStore.prototype;
     const origRead = proto.readBytes;
     proto.readBytes = function patchedPackedRead(obj) {
