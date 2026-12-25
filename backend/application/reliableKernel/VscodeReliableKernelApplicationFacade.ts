@@ -182,6 +182,9 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       () => product.application.database.externalDataVersion(),
       () => this.refreshConversationHistory(),
       {
+        ...(typeof product.application.database.subscribeExternalDataVersion === 'function'
+          ? { subscribe: (listener, options) => product.application.database.subscribeExternalDataVersion(listener, options) }
+          : {}),
         onError: (error) => {
           console.error('[LimCode] Cross-host conversation history refresh failed.', error);
         }

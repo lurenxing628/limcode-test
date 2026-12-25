@@ -40,6 +40,18 @@ interface ContinuationWaitOwner {
   turnIntentId?: string;
 }
 
+const SNAPSHOT_BATCH_PAGE_SIZE = 1000;
+
+interface PhaseFRunAllPrefetch {
+  activeTurnLinks: DomainRow[];
+  waitingOperations: DomainRow[];
+  availableInbox: DomainRow[];
+  pendingDeliveries: DomainRow[];
+  waitingToolExecutions: DomainRow[];
+  interruptingChildren: DomainRow[];
+  interruptedEmptyBridges: DomainRow[];
+}
+
 interface PhaseFScanContext {
   conversationId?: string;
   gate: ConversationOwnershipGate;
@@ -91,22 +103,93 @@ export class PhaseFRecoveryScanner {
     const context: PhaseFScanContext = { ...(conversationId === undefined ? {} : { conversationId }), gate };
     try {
       await this.reconcileChildConversationOrigins(signal, context);
+      // Batch all independent candidate queries at one consistent SQLite read snapshot. If a step
+      // finds any work to inspect or mutate, later steps drop the prefetch and read fresh rows.
+      let prefetched: PhaseFRunAllPrefetch | undefined = await this.readRunAllPrefetch();
+      let ranAnyWork = false;
       // A Host may die after the child Turn commits terminal but before the process-local
       // coordinator clears ChildExecutionActiveTurnLink. Reconcile that durable half-transition
       // before the registered scans so history/runtime state cannot remain falsely active forever.
-      await this.reconcileTerminalChildActiveTurns(signal, context);
-      await this.settleInterruptedTaskWaits(signal, context);
-      const results = [
-        await this.scanAnswerInboxInvariant(signal, false, context),
-        await this.runWithGate(PHASE_F_RECOVERY_DELIVERY_PENDING, signal, context),
-        await this.runWithGate(PHASE_F_RECOVERY_FOREGROUND_WAIT_EXPIRED, signal, context),
-        await this.runWithGate(PHASE_F_RECOVERY_INTERRUPTED_SUBTREE_INCOMPLETE, signal, context)
-      ];
-      await this.reconcileTerminalChildActiveTurns(signal, context);
+      if (await this.reconcileTerminalChildActiveTurns(signal, context, prefetched?.activeTurnLinks)) {
+        prefetched = undefined;
+        ranAnyWork = true;
+      }
+      if (await this.settleInterruptedTaskWaits(signal, context, prefetched?.waitingOperations)) {
+        prefetched = undefined;
+        ranAnyWork = true;
+      }
+      const inboxResult = await this.scanAnswerInboxInvariant(signal, false, context, prefetched?.availableInbox);
+      if (inboxResult.scanned > 0 || (prefetched?.availableInbox.some((row) => row.source_kind === 'answer_submission') ?? false)) {
+        prefetched = undefined;
+        ranAnyWork = true;
+      }
+      const deliveryResult = await this.scanPendingDeliveries(signal, context, prefetched?.pendingDeliveries);
+      if (deliveryResult.scanned > 0 || (prefetched?.pendingDeliveries.length ?? 0) > 0) {
+        prefetched = undefined;
+        ranAnyWork = true;
+      }
+      const foregroundResult = await this.scanExpiredForegroundWaits(
+        signal,
+        context,
+        prefetched
+          ? { executions: prefetched.waitingToolExecutions, waitingOperations: prefetched.waitingOperations }
+          : undefined
+      );
+      if (foregroundResult.scanned > 0 || (prefetched?.waitingToolExecutions.length ?? 0) > 0) {
+        prefetched = undefined;
+        ranAnyWork = true;
+      }
+      const interruptedResult = await this.scanIncompleteInterruptedSubtrees(
+        signal,
+        context,
+        prefetched
+          ? {
+              roots: prefetched.interruptingChildren,
+              waitingOperations: prefetched.waitingOperations,
+              interruptedBridges: prefetched.interruptedEmptyBridges
+            }
+          : undefined
+      );
+      if (interruptedResult.scanned > 0 || interruptedResult.reconciled > 0) {
+        ranAnyWork = true;
+      }
+      const results = [inboxResult, deliveryResult, foregroundResult, interruptedResult];
+      if (ranAnyWork) {
+        await this.reconcileTerminalChildActiveTurns(signal, context);
+      }
       return results;
     } finally {
       await gate.releaseClaimed();
     }
+  }
+
+  private async readRunAllPrefetch(): Promise<PhaseFRunAllPrefetch> {
+    const [
+      activeTurnLinks,
+      waitingOperations,
+      availableInbox,
+      pendingDeliveries,
+      waitingToolExecutions,
+      interruptingChildren,
+      interruptedEmptyBridges
+    ] = await batchListAll(this.database, [
+      { domain: 'ChildExecutionActiveTurnLink' },
+      { domain: 'Operation', where: { status: 'waiting_answer' } },
+      { domain: 'RuntimeInboxItem', where: { state: 'available' } },
+      { domain: 'RuntimeDelivery', where: { state: 'pending' } },
+      { domain: 'ToolExecution', where: { status: 'waiting_answer' } },
+      { domain: 'ChildExecution', where: { status: 'interrupting' } },
+      { domain: 'AnswerBridge', where: { status: 'interrupted', current_submission_id: null } }
+    ]);
+    return {
+      activeTurnLinks,
+      waitingOperations,
+      availableInbox,
+      pendingDeliveries,
+      waitingToolExecutions,
+      interruptingChildren,
+      interruptedEmptyBridges
+    };
   }
 
   /** Local/peer commits converge only live child waits whose parent this Host already serves. */
@@ -115,18 +198,23 @@ export class PhaseFRecoveryScanner {
     await this.settleInterruptedTaskWaits(signal, { gate });
   }
 
-  private async settleInterruptedTaskWaits(signal: AbortSignal | undefined, context: PhaseFScanContext): Promise<void> {
+  private async settleInterruptedTaskWaits(
+    signal: AbortSignal | undefined,
+    context: PhaseFScanContext,
+    prefetchedWaitingOperations?: DomainRow[]
+  ): Promise<boolean> {
     const taskWaitOwnerKinds = new Set([
       'child_execution',
       CHILD_INTENT_ANSWER_WAIT_OWNER_KIND,
       CHILD_TURN_ANSWER_WAIT_OWNER_KIND,
       LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND
     ]);
-    const operations = (await listAllDomainRows(this.database, 'Operation', {
-      status: 'waiting_answer'
-    })).filter((operation) =>
+    const waitingOperations = prefetchedWaitingOperations
+      ?? (await batchListAll(this.database, [{ domain: 'Operation', where: { status: 'waiting_answer' } }]))[0];
+    const operations = waitingOperations.filter((operation) =>
       operation.tool_call_id !== null && taskWaitOwnerKinds.has(String(operation.owner_kind))
     );
+    if (operations.length === 0) return false;
     const toolCallIds = [...new Set(operations.map(operation => String(operation.tool_call_id)))];
     const conversations = await this.conversationByToolCallId(toolCallIds);
     for (const toolCallId of toolCallIds) {
@@ -135,6 +223,7 @@ export class PhaseFRecoveryScanner {
       if (!conversationId || (context.conversationId !== undefined && context.conversationId !== conversationId)) continue;
       await context.gate.run(conversationId, () => this.children.settleInterruptedForegroundWait(toolCallId, signal));
     }
+    return true;
   }
 
   private async runWithGate(
@@ -152,25 +241,36 @@ export class PhaseFRecoveryScanner {
   private async reconcileChildConversationOrigins(signal: AbortSignal | undefined, context: PhaseFScanContext): Promise<void> {
     signal?.throwIfAborted();
     const candidates = await this.database.childConversationOriginCandidates();
-    for (const candidate of candidates) {
+    if (candidates.length === 0) return;
+    let scopedCandidates = candidates;
+    if (context.conversationId !== undefined) {
+      const childSnapshot = (await this.database.snapshot(candidates.map((candidate) =>
+        DOMAIN_REPOSITORIES.domain('ChildExecution').get(candidate.childExecutionId)
+      ))).snapshot;
+      scopedCandidates = candidates.filter((_, index) => {
+        const child = childSnapshot[index];
+        return Boolean(child && !Array.isArray(child) && String(child.child_conversation_id) === context.conversationId);
+      });
+    }
+    for (const candidate of scopedCandidates) {
       signal?.throwIfAborted();
-      if (context.conversationId !== undefined) {
-        const child = await this.maybeGetRow('ChildExecution', candidate.childExecutionId);
-        if (!child || String(child.child_conversation_id) !== context.conversationId) continue;
-      }
       // The origin fact is immutable and idempotent; any Host may materialize the missing fact.
       await this.children.ensureConversationOrigin(candidate.childExecutionId);
     }
   }
 
   /** Deterministic DB-only closure; it adds no fifth registered recovery policy. */
-  private async reconcileTerminalChildActiveTurns(signal: AbortSignal | undefined, context: PhaseFScanContext): Promise<void> {
-    const links = await listAllDomainRows(this.database, 'ChildExecutionActiveTurnLink');
-    const turns = links.length === 0
-      ? []
-      : (await this.database.snapshot(links.map((link) =>
-          DOMAIN_REPOSITORIES.domain('Turn').get(String(link.turn_id))
-        ))).snapshot;
+  private async reconcileTerminalChildActiveTurns(
+    signal: AbortSignal | undefined,
+    context: PhaseFScanContext,
+    prefetchedLinks?: DomainRow[]
+  ): Promise<boolean> {
+    const links = prefetchedLinks
+      ?? (await batchListAll(this.database, [{ domain: 'ChildExecutionActiveTurnLink' }]))[0];
+    if (links.length === 0) return false;
+    const turns = (await this.database.snapshot(links.map((link) =>
+      DOMAIN_REPOSITORIES.domain('Turn').get(String(link.turn_id))
+    ))).snapshot;
     for (const [index, link] of links.entries()) {
       signal?.throwIfAborted();
       const turnId = String(link.turn_id);
@@ -179,7 +279,9 @@ export class PhaseFRecoveryScanner {
       const turnConversationId = String(turn.conversation_id);
       if (context.conversationId !== undefined && turnConversationId !== context.conversationId) continue;
       const ran = await context.gate.run(turnConversationId, async () => {
-        const terminations = await listAllDomainRows(this.database, 'TurnTermination', { turn_id: turnId });
+        const [terminations] = await batchListAll(this.database, [
+          { domain: 'TurnTermination', where: { turn_id: turnId } }
+        ]);
         if (terminations.length !== 1) {
           throw new Error(`Terminal child Turn ${turnId} must have exactly one TurnTermination.`);
         }
@@ -205,33 +307,49 @@ export class PhaseFRecoveryScanner {
       // A foreign live owner reconciles its own terminal child Turns.
       if (!ran.ran) continue;
     }
+    return true;
   }
 
   private async scanAnswerInboxInvariant(
     signal: AbortSignal | undefined,
     includeMissingInboxAudit: boolean,
-    context: PhaseFScanContext
+    context: PhaseFScanContext,
+    prefetchedAvailableInbox?: DomainRow[]
   ): Promise<PhaseFRecoveryResult> {
-    const availableInbox = (await listAllDomainRows(this.database, 'RuntimeInboxItem', {
-      state: 'available'
-    })).filter((row) => row.source_kind === 'answer_submission');
-    const auditSubmissionIds = includeMissingInboxAudit
-      ? [
-          ...await listAllDomainRows(this.database, 'AnswerBridge', { status: 'submitted' }),
-          ...await listAllDomainRows(this.database, 'AnswerBridge', { status: 'interrupted' })
-        ].flatMap((bridge) => bridge.current_submission_id === null
-          ? []
-          : [String(bridge.current_submission_id)])
-      : [];
+    let availableInboxRows: DomainRow[];
+    let auditSubmissionIds: string[];
+    if (includeMissingInboxAudit) {
+      const [inboxRows, submittedBridges, interruptedBridges] = await batchListAll(this.database, [
+        { domain: 'RuntimeInboxItem', where: { state: 'available' } },
+        { domain: 'AnswerBridge', where: { status: 'submitted' } },
+        { domain: 'AnswerBridge', where: { status: 'interrupted' } }
+      ]);
+      availableInboxRows = inboxRows;
+      auditSubmissionIds = [...submittedBridges, ...interruptedBridges].flatMap((bridge) =>
+        bridge.current_submission_id === null ? [] : [String(bridge.current_submission_id)]
+      );
+    } else {
+      availableInboxRows = prefetchedAvailableInbox
+        ?? (await batchListAll(this.database, [{ domain: 'RuntimeInboxItem', where: { state: 'available' } }]))[0];
+      auditSubmissionIds = [];
+    }
+    const availableInbox = availableInboxRows.filter((row) => row.source_kind === 'answer_submission');
     const submissionIds = [...new Set([
       ...availableInbox.map((row) => String(row.source_id)),
       ...auditSubmissionIds
     ])];
-    const submissionSnapshot = submissionIds.length === 0
-      ? []
-      : (await this.database.snapshot(submissionIds.map((submissionId) =>
-          DOMAIN_REPOSITORIES.domain('AnswerSubmission').get(submissionId)
-        ))).snapshot;
+    if (submissionIds.length === 0) {
+      return {
+        id: PHASE_F_RECOVERY_ANSWER_INBOX_INVARIANT,
+        scanned: 0,
+        reconciled: 0,
+        unchanged: 0,
+        affectedIds: []
+      };
+    }
+    const submissionSnapshot = (await this.database.snapshot(submissionIds.map((submissionId) =>
+      DOMAIN_REPOSITORIES.domain('AnswerSubmission').get(submissionId)
+    ))).snapshot;
     const submissions = submissionIds
       .map((submissionId, index) => requireRow(
         submissionSnapshot[index],
@@ -250,6 +368,10 @@ export class PhaseFRecoveryScanner {
       requireRow(bridgeSnapshot[index], `AnswerBridge ${bridgeId}`)
     ]));
     const parentConversationCache = new Map<string, string>();
+    await this.resolveParentConversationsForChildren(
+      [...new Set([...bridgeById.values()].map((bridge) => String(bridge.child_execution_id)))],
+      parentConversationCache
+    );
     const scoped: Array<{ submission: DomainRow; parentConversationId: string }> = [];
     for (const submission of submissions) {
       signal?.throwIfAborted();
@@ -365,13 +487,27 @@ export class PhaseFRecoveryScanner {
     }
   }
 
-  private async scanPendingDeliveries(signal: AbortSignal | undefined, context: PhaseFScanContext): Promise<PhaseFRecoveryResult> {
-    const pending = await orderRuntimeDeliveriesForInjection(this.database,
-      (await listAllDomainRows(this.database, 'RuntimeDelivery', { state: 'pending' }))
+  private async scanPendingDeliveries(
+    signal: AbortSignal | undefined,
+    context: PhaseFScanContext,
+    prefetchedPendingDeliveries?: DomainRow[]
+  ): Promise<PhaseFRecoveryResult> {
+    const rawPending = (prefetchedPendingDeliveries
+      ?? (await batchListAll(this.database, [{ domain: 'RuntimeDelivery', where: { state: 'pending' } }]))[0])
       .filter((delivery) =>
         context.conversationId === undefined
         || String(delivery.target_conversation_id) === context.conversationId
-      ));
+      );
+    if (rawPending.length === 0) {
+      return {
+        id: PHASE_F_RECOVERY_DELIVERY_PENDING,
+        scanned: 0,
+        reconciled: 0,
+        unchanged: 0,
+        affectedIds: []
+      };
+    }
+    const pending = await orderRuntimeDeliveriesForInjection(this.database, rawPending);
     const affectedIds: string[] = [];
     let unchanged = 0;
     for (const delivery of pending) {
@@ -398,37 +534,51 @@ export class PhaseFRecoveryScanner {
     };
   }
 
-  private async scanExpiredForegroundWaits(signal: AbortSignal | undefined, context: PhaseFScanContext): Promise<PhaseFRecoveryResult> {
+  private async scanExpiredForegroundWaits(
+    signal: AbortSignal | undefined,
+    context: PhaseFScanContext,
+    prefetched?: { executions: DomainRow[]; waitingOperations: DomainRow[] }
+  ): Promise<PhaseFRecoveryResult> {
     const now = this.timestamp();
-    const executions = await listAllDomainRows(this.database, 'ToolExecution', {
-      status: 'waiting_answer'
-    });
-    const conversationByToolCall = await this.conversationByToolCallId(
-      [...new Set(executions.map((execution) => String(execution.tool_call_id)))]
-    );
-    const links = (await Promise.all(executions.map((execution) =>
-      listAllDomainRows(this.database, 'ChildExecutionParentLink', {
-        source_tool_call_id: execution.tool_call_id
-      })
-    ))).flat();
+    const executions = prefetched?.executions
+      ?? (await batchListAll(this.database, [{ domain: 'ToolExecution', where: { status: 'waiting_answer' } }]))[0];
+    if (executions.length === 0) {
+      return {
+        id: PHASE_F_RECOVERY_FOREGROUND_WAIT_EXPIRED,
+        scanned: 0,
+        reconciled: 0,
+        unchanged: 0,
+        affectedIds: []
+      };
+    }
+    const uniqueToolCallIds = [...new Set(executions.map((execution) => String(execution.tool_call_id)))];
+    const continuationOwnerKinds = new Set([
+      CHILD_INTENT_ANSWER_WAIT_OWNER_KIND,
+      CHILD_TURN_ANSWER_WAIT_OWNER_KIND,
+      LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND
+    ]);
+    const batchSpecs: Array<{ domain: string; where?: DomainRow }> = executions.map((execution) => ({
+      domain: 'ChildExecutionParentLink',
+      where: { source_tool_call_id: execution.tool_call_id }
+    }));
+    if (!prefetched) {
+      batchSpecs.push({ domain: 'Operation', where: { status: 'waiting_answer' } });
+    }
+    const [conversationByToolCall, batchResults] = await Promise.all([
+      this.conversationByToolCallId(uniqueToolCallIds),
+      batchListAll(this.database, batchSpecs)
+    ]);
+    const links = batchResults.slice(0, executions.length).flat();
     const childByToolCall = new Map(links.map((link) => [
       String(link.source_tool_call_id),
       String(link.child_execution_id)
     ]));
-    const continuationOperations = [
-      ...await listAllDomainRows(this.database, 'Operation', {
-        owner_kind: CHILD_INTENT_ANSWER_WAIT_OWNER_KIND,
-        status: 'waiting_answer'
-      }),
-      ...await listAllDomainRows(this.database, 'Operation', {
-        owner_kind: CHILD_TURN_ANSWER_WAIT_OWNER_KIND,
-        status: 'waiting_answer'
-      }),
-      ...await listAllDomainRows(this.database, 'Operation', {
-        owner_kind: LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND,
-        status: 'waiting_answer'
-      })
-    ];
+    const waitingOperations = prefetched
+      ? prefetched.waitingOperations
+      : batchResults[executions.length]!;
+    const continuationOperations = waitingOperations.filter((operation) =>
+      continuationOwnerKinds.has(String(operation.owner_kind))
+    );
     const continuationByToolCall = new Map<string, DomainRow[]>();
     for (const operation of continuationOperations) {
       signal?.throwIfAborted();
@@ -496,11 +646,24 @@ export class PhaseFRecoveryScanner {
     };
   }
 
-  private async scanIncompleteInterruptedSubtrees(signal: AbortSignal | undefined, context: PhaseFScanContext): Promise<PhaseFRecoveryResult> {
+  private async scanIncompleteInterruptedSubtrees(
+    signal: AbortSignal | undefined,
+    context: PhaseFScanContext,
+    prefetched?: {
+      roots: DomainRow[];
+      waitingOperations: DomainRow[];
+      interruptedBridges: DomainRow[];
+    }
+  ): Promise<PhaseFRecoveryResult> {
     const parentConversationCache = new Map<string, string>();
-    const roots = await listAllDomainRows(this.database, 'ChildExecution', {
-      status: 'interrupting'
-    });
+    const roots = prefetched?.roots
+      ?? (await batchListAll(this.database, [{ domain: 'ChildExecution', where: { status: 'interrupting' } }]))[0];
+    if (roots.length > 0) {
+      await this.resolveParentConversationsForChildren(
+        roots.map((root) => String(root.id)),
+        parentConversationCache
+      );
+    }
     const affectedIds: string[] = [];
     let unchanged = 0;
     let scannedRoots = 0;
@@ -533,28 +696,20 @@ export class PhaseFRecoveryScanner {
     // interruptSubtree's lineage transaction and parent wait settlements cannot share one SQLite
     // transaction. A Host may therefore leave either a waiting Operation, or a terminal
     // Operation/Artifact whose ordered ToolModelResult has not yet been materialized.
-    const [
-      foregroundOperations,
-      generationOperations,
-      legacyOperations,
-      interruptedBridges
-    ] = await Promise.all([
-      listAllDomainRows(this.database, 'Operation', {
-        owner_kind: 'child_execution',
-        status: 'waiting_answer'
-      }),
-      Promise.all([CHILD_INTENT_ANSWER_WAIT_OWNER_KIND, CHILD_TURN_ANSWER_WAIT_OWNER_KIND].map(owner_kind =>
-        listAllDomainRows(this.database, 'Operation', { owner_kind, status: 'waiting_answer' })
-      )).then(groups => groups.flat()),
-      listAllDomainRows(this.database, 'Operation', {
-        owner_kind: LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND,
-        status: 'waiting_answer'
-      }),
-      listAllDomainRows(this.database, 'AnswerBridge', {
-        status: 'interrupted',
-        current_submission_id: null
-      })
-    ]);
+    const [waitingOperations, interruptedBridges] = roots.length === 0 && prefetched
+      ? [prefetched.waitingOperations, prefetched.interruptedBridges]
+      : await batchListAll(this.database, [
+          { domain: 'Operation', where: { status: 'waiting_answer' } },
+          { domain: 'AnswerBridge', where: { status: 'interrupted', current_submission_id: null } }
+        ]);
+    const foregroundOperations = waitingOperations.filter((operation) => operation.owner_kind === 'child_execution');
+    const generationOperations = waitingOperations.filter((operation) =>
+      operation.owner_kind === CHILD_INTENT_ANSWER_WAIT_OWNER_KIND
+      || operation.owner_kind === CHILD_TURN_ANSWER_WAIT_OWNER_KIND
+    );
+    const legacyOperations = waitingOperations.filter((operation) =>
+      operation.owner_kind === LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND
+    );
     const continuationOwners = await this.resolveContinuationWaitOwners([
       ...generationOperations,
       ...legacyOperations
@@ -567,6 +722,15 @@ export class PhaseFRecoveryScanner {
     for (const operation of [...generationOperations, ...legacyOperations]) {
       const owner = continuationOwners.get(String(operation.id));
       if (owner) candidateIds.add(owner.childExecutionId);
+    }
+    if (candidateIds.size === 0) {
+      return {
+        id: PHASE_F_RECOVERY_INTERRUPTED_SUBTREE_INCOMPLETE,
+        scanned: scannedRoots,
+        reconciled: new Set(affectedIds).size,
+        unchanged,
+        affectedIds: [...new Set(affectedIds)]
+      };
     }
     const childById = new Map(roots.map((child) => [String(child.id), child]));
     const missingChildIds = [...candidateIds].filter((childExecutionId) => !childById.has(childExecutionId));
@@ -605,6 +769,7 @@ export class PhaseFRecoveryScanner {
       }
       bridgeByChild.set(childExecutionId, rows[0]);
     }
+    await this.resolveParentConversationsForChildren([...candidateIds], parentConversationCache);
     for (const child of childById.values()) {
       const childExecutionId = String(child.id);
       const bridge = bridgeByChild.get(childExecutionId);
@@ -652,11 +817,12 @@ export class PhaseFRecoveryScanner {
       const bridge = bridgeByChild.get(String(child.id));
       return bridge?.status === 'interrupted' && bridge.current_submission_id === null;
     });
-    const turnMembershipGroups = await Promise.all(partialChildren.map((child) => listAllDomainRows(
-      this.database,
-      'ChildExecutionTurnLink',
-      { child_execution_id: String(child.id) }
-    )));
+    const turnMembershipGroups = partialChildren.length === 0
+      ? []
+      : await batchListAll(this.database, partialChildren.map((child) => ({
+          domain: 'ChildExecutionTurnLink',
+          where: { child_execution_id: String(child.id) }
+        })));
     const turnMemberships = turnMembershipGroups.flat();
     const turnIds = [...new Set(turnMemberships.map((membership) => String(membership.turn_id)))];
     const turnFacts = turnIds.length === 0
@@ -881,6 +1047,44 @@ export class PhaseFRecoveryScanner {
     return result;
   }
 
+  /** Batches parent Conversation resolution for multiple ChildExecutions into at most 2 snapshots. */
+  private async resolveParentConversationsForChildren(
+    childExecutionIds: readonly string[],
+    cache: Map<string, string>
+  ): Promise<void> {
+    const missing = [...new Set(childExecutionIds)].filter((id) => !cache.has(id));
+    if (missing.length === 0) return;
+    const linkSnapshot = (await this.database.snapshot(missing.map((childExecutionId) =>
+      DOMAIN_REPOSITORIES.domain('ChildExecutionParentLink').list({
+        where: { child_execution_id: childExecutionId },
+        limit: 2
+      })
+    ))).snapshot;
+    const parentTurnByChild = new Map<string, string>();
+    const parentTurnIds = new Set<string>();
+    for (const [index, childExecutionId] of missing.entries()) {
+      const links = requireRows(linkSnapshot[index], `ChildExecutionParentLink ${childExecutionId} lookup`);
+      if (links.length !== 1) {
+        throw new Error(`ChildExecution ${childExecutionId} must retain exactly one ChildExecutionParentLink.`);
+      }
+      const parentTurnId = String(links[0].parent_turn_id);
+      parentTurnByChild.set(childExecutionId, parentTurnId);
+      parentTurnIds.add(parentTurnId);
+    }
+    const uniqueParentTurnIds = [...parentTurnIds];
+    const turnSnapshot = (await this.database.snapshot(uniqueParentTurnIds.map((parentTurnId) =>
+      DOMAIN_REPOSITORIES.domain('Turn').get(parentTurnId)
+    ))).snapshot;
+    const conversationByTurn = new Map<string, string>();
+    for (const [index, parentTurnId] of uniqueParentTurnIds.entries()) {
+      const parentTurn = requireRow(turnSnapshot[index], `Parent Turn ${parentTurnId}`);
+      conversationByTurn.set(parentTurnId, String(parentTurn.conversation_id));
+    }
+    for (const [childExecutionId, parentTurnId] of parentTurnByChild.entries()) {
+      cache.set(childExecutionId, conversationByTurn.get(parentTurnId)!);
+    }
+  }
+
   /** Resolves the Conversation whose waits a ChildExecution's subtree authority belongs to. */
   private async parentConversationIdForChild(
     childExecutionId: string,
@@ -888,20 +1092,8 @@ export class PhaseFRecoveryScanner {
   ): Promise<string> {
     const cached = cache.get(childExecutionId);
     if (cached !== undefined) return cached;
-    const links = await listAllDomainRows(this.database, 'ChildExecutionParentLink', {
-      child_execution_id: childExecutionId
-    });
-    if (links.length !== 1) {
-      throw new Error(`ChildExecution ${childExecutionId} must retain exactly one ChildExecutionParentLink.`);
-    }
-    const parentTurnId = String(links[0].parent_turn_id);
-    const parentTurn = requireRow(
-      (await this.database.snapshot([DOMAIN_REPOSITORIES.domain('Turn').get(parentTurnId)])).snapshot[0],
-      `Parent Turn ${parentTurnId}`
-    );
-    const conversationId = String(parentTurn.conversation_id);
-    cache.set(childExecutionId, conversationId);
-    return conversationId;
+    await this.resolveParentConversationsForChildren([childExecutionId], cache);
+    return cache.get(childExecutionId)!;
   }
 
   private async conversationByToolCallId(toolCallIds: readonly string[]): Promise<Map<string, string>> {
@@ -956,4 +1148,30 @@ function requireRow(value: unknown, label: string): DomainRow {
 function requireRows(value: unknown, label: string): DomainRow[] {
   if (!Array.isArray(value)) throw new Error(`${label} did not return rows.`);
   return value as DomainRow[];
+}
+
+async function batchListAll(
+  database: RuntimeDatabase,
+  specs: ReadonlyArray<{ domain: string; where?: DomainRow }>
+): Promise<DomainRow[][]> {
+  if (specs.length === 0) return [];
+  const reads = specs.map(({ domain, where }) =>
+    DOMAIN_REPOSITORIES.domain(domain).list({
+      ...(where && Object.keys(where).length > 0 ? { where } : {}),
+      orderBy: { column: domain === 'ModelRequest' ? 'request_seq' : 'id', direction: 'asc' },
+      limit: SNAPSHOT_BATCH_PAGE_SIZE
+    })
+  );
+  const { snapshot } = await database.snapshot(reads);
+  const results: DomainRow[][] = [];
+  for (let index = 0; index < specs.length; index += 1) {
+    const page = snapshot[index];
+    if (!Array.isArray(page)) throw new TypeError(`${specs[index]!.domain} list did not return rows.`);
+    if (page.length < SNAPSHOT_BATCH_PAGE_SIZE) {
+      results.push(page);
+    } else {
+      results.push(await listAllDomainRows(database, specs[index]!.domain, specs[index]!.where ?? {}));
+    }
+  }
+  return results;
 }

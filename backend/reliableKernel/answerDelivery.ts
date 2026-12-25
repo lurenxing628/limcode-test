@@ -1387,6 +1387,18 @@ export class AnswerControlPlane {
     );
   }
 
+  private async listAllSingle(domain: string, where: DomainRow): Promise<DomainRow[]> {
+    const barrier = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain(domain).list({
+        where,
+        orderBy: { column: domain === 'ModelRequest' ? 'request_seq' : 'id', direction: 'asc' },
+        limit: 1000
+      })
+    ]);
+    const rows = requireRows(barrier.snapshot[0], `${domain} list`);
+    return rows.length < 1000 ? rows : listAllDomainRows(this.database, domain, where);
+  }
+
   private async listRows(domain: string, where: DomainRow, limit: number): Promise<DomainRow[]> {
     const barrier = await this.database.snapshot([
       DOMAIN_REPOSITORIES.domain(domain).list({ where, limit })
@@ -1418,6 +1430,8 @@ export type RuntimeDeliveryAbandonResult =
 export class RuntimeDeliveryControlPlane {
   private readonly now: () => string;
   private readonly automaticDeliveryRouter: AutomaticRuntimeDeliveryRouter;
+  /** Bounded cache of immutable Turn -> Conversation mappings to keep delivery lookups indexed. */
+  private readonly turnConversationIds = new Map<string, string>();
 
   public constructor(
     private readonly database: RuntimeDatabase,
@@ -1426,6 +1440,23 @@ export class RuntimeDeliveryControlPlane {
   ) {
     this.now = options.now ?? (() => new Date().toISOString());
     this.automaticDeliveryRouter = new AutomaticRuntimeDeliveryRouter(database, contentStore);
+  }
+
+  private rememberTurnConversation(turnId: string, conversationId: string): void {
+    if (this.turnConversationIds.size >= 2_048 && !this.turnConversationIds.has(turnId)) {
+      const oldest = this.turnConversationIds.keys().next().value;
+      if (oldest !== undefined) this.turnConversationIds.delete(oldest);
+    }
+    this.turnConversationIds.set(turnId, conversationId);
+  }
+
+  private async conversationIdForTurn(turnId: string): Promise<string | null> {
+    const cached = this.turnConversationIds.get(turnId);
+    if (cached !== undefined) return cached;
+    const turn = await this.maybeGet('Turn', turnId);
+    if (!turn || typeof turn.conversation_id !== 'string' || turn.conversation_id.length === 0) return null;
+    this.rememberTurnConversation(turnId, turn.conversation_id);
+    return turn.conversation_id;
   }
 
   public async create(commandInput: RuntimeDeliveryCreateCommand): Promise<RuntimeDeliveryResult & {
@@ -1443,20 +1474,26 @@ export class RuntimeDeliveryControlPlane {
     const command = normalizeDeliveryCommand(commandInput);
     const attemptSeq = 1n;
     const deliveryId = deliveryIdFor(command, attemptSeq);
-    const existing = await this.maybeGet('RuntimeDelivery', deliveryId);
+    const initialReads = [
+      DOMAIN_REPOSITORIES.domain('RuntimeDelivery').get(deliveryId),
+      DOMAIN_REPOSITORIES.domain('RuntimeInboxItem').get(command.inboxItemId),
+      DOMAIN_REPOSITORIES.domain('Conversation').get(command.targetConversationId),
+      ...(command.targetTurnId ? [DOMAIN_REPOSITORIES.domain('Turn').get(command.targetTurnId)] : [])
+    ];
+    const initial = (await this.database.snapshot(initialReads)).snapshot;
+    const existing = initial[0] as DomainRow | null;
     if (existing) {
       await this.markInboxRouted(command.inboxItemId);
       return { ...(await this.summaryFromRow(existing)), deduplicated: true };
     }
-    const inbox = await this.requireExisting('RuntimeInboxItem', command.inboxItemId);
-    const conversation = await this.maybeGet('Conversation', command.targetConversationId);
-    const targetTurn = command.targetTurnId
-      ? await this.maybeGet('Turn', command.targetTurnId)
-      : null;
+    const inbox = requireRow(initial[1], `RuntimeInboxItem ${command.inboxItemId}`);
+    const conversation = initial[2] as DomainRow | null;
+    const targetTurn = command.targetTurnId ? (initial[3] as DomainRow | null) : null;
     const targetGone = !conversation || (command.targetTurnId !== null && !targetTurn);
     if (targetTurn && targetTurn.conversation_id !== command.targetConversationId) {
       throw new Error('RuntimeDelivery target Turn does not belong to target Conversation.');
     }
+    if (targetTurn) this.rememberTurnConversation(command.targetTurnId!, command.targetConversationId);
     const now = this.timestamp();
     try {
       const commit = await this.database.transaction([
@@ -1483,8 +1520,7 @@ export class RuntimeDeliveryControlPlane {
           updated_at: now
         })
       ]);
-      const row = await this.requireExisting('RuntimeDelivery', deliveryId);
-      return { ...(await this.summaryFromRow(row)), deduplicated: false, commitSeq: commit.commitSeq };
+      return { ...(await this.summary(deliveryId)), deduplicated: false, commitSeq: commit.commitSeq };
     } catch (error) {
       if (!isExpectedDeliveryIdentityConflict(error) && !isTransactionAssertionFailure(error)) throw error;
       const raced = await this.findDeliveryByIdentity(command, attemptSeq);
@@ -1718,14 +1754,17 @@ export class RuntimeDeliveryControlPlane {
     requireDeliveryState(delivery.state);
     if (delivery.state !== 'pending') return { ...(await this.summaryFromRow(delivery)), changed: false };
     const phase = requireDeliveryPhase(delivery.phase);
-    const conversation = await this.maybeGet(
-      'Conversation',
-      requirePhaseFId(delivery.target_conversation_id, 'RuntimeDelivery.target_conversation_id')
-    );
-    if (!conversation) return this.failTargetGone(delivery);
-    const targetTurn = delivery.target_turn_id === null
+    const targetConversationId = requirePhaseFId(delivery.target_conversation_id, 'RuntimeDelivery.target_conversation_id');
+    const targetTurnIdInput = delivery.target_turn_id === null
       ? null
-      : await this.maybeGet('Turn', requirePhaseFId(delivery.target_turn_id, 'RuntimeDelivery.target_turn_id'));
+      : requirePhaseFId(delivery.target_turn_id, 'RuntimeDelivery.target_turn_id');
+    const targetSnapshot = (await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('Conversation').get(targetConversationId),
+      ...(targetTurnIdInput ? [DOMAIN_REPOSITORIES.domain('Turn').get(targetTurnIdInput)] : [])
+    ])).snapshot;
+    const conversation = targetSnapshot[0] as DomainRow | null;
+    if (!conversation) return this.failTargetGone(delivery);
+    const targetTurn = targetTurnIdInput ? (targetSnapshot[1] as DomainRow | null) : null;
     if (delivery.target_turn_id !== null && !targetTurn) return this.failTargetGone(delivery);
 
     if (phase === 'notify_only') {
@@ -1779,17 +1818,119 @@ export class RuntimeDeliveryControlPlane {
     const startingDeliveryId = startingDeliveryIdInput == null
       ? null
       : requirePhaseFId(startingDeliveryIdInput, 'startingDeliveryId');
-    const deliveries = await orderRuntimeDeliveriesForInjection(this.database, await listAllDomainRows(this.database, 'RuntimeDelivery', {
+    this.rememberTurnConversation(turnId, conversationId);
+    const rawDeliveries = await this.listAllSingle('RuntimeDelivery', {
       target_conversation_id: conversationId,
       target_turn_id: null,
       phase: 'next_turn',
       state: 'pending'
-    }));
-    const steps: RepositoryTransactionStep[] = [];
+    });
+    if (rawDeliveries.length === 0) return [];
+    const deliveries = await orderRuntimeDeliveriesForInjection(this.database, rawDeliveries);
+
+    // Batch RuntimeInboxItem, RuntimeInboxPayloadLink, and RuntimeDeliveryIntentLink reads
+    // across all candidate deliveries into one SQLite snapshot instead of 3+ IPCs per delivery.
+    const batch1Reads = deliveries.flatMap((delivery) => [
+      DOMAIN_REPOSITORIES.domain('RuntimeInboxItem').get(String(delivery.inbox_item_id)),
+      DOMAIN_REPOSITORIES.domain('RuntimeInboxPayloadLink').list({
+        where: { inbox_item_id: String(delivery.inbox_item_id) },
+        limit: 2
+      }),
+      ...(delivery.id !== startingDeliveryId
+        ? [DOMAIN_REPOSITORIES.domain('RuntimeDeliveryIntentLink').list({
+            where: { delivery_id: String(delivery.id) },
+            limit: 2
+          })]
+        : [])
+    ]);
+    const batch1 = (await this.database.snapshot(batch1Reads)).snapshot;
+    const inboxByDeliveryIndex: DomainRow[] = [];
+    const payloadLinksByDeliveryIndex: DomainRow[][] = [];
+    const intentLinkByDeliveryIndex: Array<DomainRow | null> = [];
+    let b1 = 0;
     for (const delivery of deliveries) {
-      const inbox = await this.requireExisting('RuntimeInboxItem', String(delivery.inbox_item_id));
+      inboxByDeliveryIndex.push(requireRow(batch1[b1++], `RuntimeInboxItem ${String(delivery.inbox_item_id)}`));
+      payloadLinksByDeliveryIndex.push(requireRows(batch1[b1++], 'RuntimeInboxPayloadLink list'));
+      if (delivery.id !== startingDeliveryId) {
+        const links = requireRows(batch1[b1++], 'RuntimeDeliveryIntentLink list');
+        intentLinkByDeliveryIndex.push(links[0] ?? null);
+      } else {
+        intentLinkByDeliveryIndex.push(null);
+      }
+    }
+
+    // Batch CollaborationMessageSourceLink, CollaborationRequest, and TurnIntent reads into one snapshot
+    // in two non-interleaved groups matching the unpack order below.
+    const collabIndices: number[] = [];
+    const intentIndices: number[] = [];
+    const collabReads: Array<ReturnType<ReturnType<typeof DOMAIN_REPOSITORIES.domain>['list']>> = [];
+    const intentReads: Array<ReturnType<ReturnType<typeof DOMAIN_REPOSITORIES.domain>['get']>> = [];
+    for (let i = 0; i < deliveries.length; i += 1) {
+      const inbox = inboxByDeliveryIndex[i]!;
       if (inbox.source_kind === 'collaboration_message') {
-        const sources = await this.listRows('CollaborationMessageSourceLink', { message_id: inbox.source_id }, 2);
+        collabIndices.push(i);
+        collabReads.push(
+          DOMAIN_REPOSITORIES.domain('CollaborationMessageSourceLink').list({
+            where: { message_id: inbox.source_id },
+            limit: 2
+          }),
+          DOMAIN_REPOSITORIES.domain('CollaborationRequest').list({
+            where: { message_id: inbox.source_id },
+            limit: 2
+          })
+        );
+      }
+      const intentLink = intentLinkByDeliveryIndex[i];
+      if (intentLink) {
+        intentIndices.push(i);
+        const intentId = requirePhaseFId(intentLink.turn_intent_id, 'RuntimeDeliveryIntentLink.turn_intent_id');
+        intentReads.push(DOMAIN_REPOSITORIES.domain('TurnIntent').get(intentId));
+      }
+    }
+    const batch2Reads = [...collabReads, ...intentReads];
+    const sourcesByIndex = new Map<number, DomainRow[]>();
+    const requestsByIndex = new Map<number, DomainRow[]>();
+    const intentByIndex = new Map<number, DomainRow | null>();
+    if (batch2Reads.length > 0) {
+      const batch2 = (await this.database.snapshot(batch2Reads)).snapshot;
+      let b2 = 0;
+      for (const i of collabIndices) {
+        sourcesByIndex.set(i, requireRows(batch2[b2++], 'CollaborationMessageSourceLink list'));
+        requestsByIndex.set(i, requireRows(batch2[b2++], 'CollaborationRequest list'));
+      }
+      for (const i of intentIndices) {
+        const row = batch2[b2++];
+        intentByIndex.set(i, row && !Array.isArray(row) ? row : null);
+      }
+    }
+
+    // Batch ChildExecutionIntentLink for any queued superseded continuations into one snapshot.
+    const queuedIntentIndices = intentIndices.filter((i) => {
+      const intent = intentByIndex.get(i);
+      return Boolean(intent && intent.state === 'queued' && intent.turn_id === null);
+    });
+    const childLinksByIndex = new Map<number, DomainRow[]>();
+    if (queuedIntentIndices.length > 0) {
+      const batch3 = (await this.database.snapshot(queuedIntentIndices.map((i) =>
+        DOMAIN_REPOSITORIES.domain('ChildExecutionIntentLink').list({
+          where: { turn_intent_id: String(intentByIndex.get(i)!.id) },
+          limit: 2
+        })
+      ))).snapshot;
+      queuedIntentIndices.forEach((i, pos) => {
+        childLinksByIndex.set(
+          i,
+          requireRows(batch3[pos], 'ChildExecutionIntentLink list').filter((link) => link.state === 'pending')
+        );
+      });
+    }
+
+    const steps: RepositoryTransactionStep[] = [];
+    for (let i = 0; i < deliveries.length; i += 1) {
+      const delivery = deliveries[i]!;
+      const inbox = inboxByDeliveryIndex[i]!;
+      if (inbox.source_kind === 'collaboration_message') {
+        const sources = sourcesByIndex.get(i) ?? [];
         if (sources[0]?.source_kind === 'board') {
           steps.push(DOMAIN_REPOSITORIES.domain('RuntimeDelivery').assert(String(delivery.id), { state: 'pending', phase: 'next_turn', target_turn_id: null }), DOMAIN_REPOSITORIES.domain('RuntimeDelivery').update(String(delivery.id), { state: 'failed', failure_reason: 'board-notification-expired', updated_at: now }));
           continue;
@@ -1797,23 +1938,44 @@ export class RuntimeDeliveryControlPlane {
         // A peer's task starts its own Turn; a plain message joins whichever Turn comes next.
         if (delivery.id !== startingDeliveryId && await isCrossConversationFollowup(this.database, String(inbox.source_id))) continue;
       }
-      const contentObjectId = await this.contentObjectIdForInbox(delivery.inbox_item_id as string);
-      if (!contentObjectId) {
-        steps.push(
-          DOMAIN_REPOSITORIES.domain('RuntimeDelivery').assert(delivery.id as string, {
-            state: 'pending', phase: 'next_turn', target_turn_id: null
-          }),
-          DOMAIN_REPOSITORIES.domain('RuntimeDelivery').update(delivery.id as string, {
-            phase: 'notify_only',
-            updated_at: now
-          })
-        );
-        continue;
+      const payloadLinks = payloadLinksByDeliveryIndex[i]!;
+      if (payloadLinks.length !== 1) throw new Error('RuntimeInboxItem must resolve exactly one RuntimeInboxPayloadLink.');
+      const contentObjectId = requirePhaseFId(payloadLinks[0]!.content_object_id, 'RuntimeInboxPayloadLink.content_object_id');
+      const collabSteps: RepositoryTransactionStep[] = [];
+      if (inbox.source_kind === 'collaboration_message') {
+        const requests = requestsByIndex.get(i) ?? [];
+        if (requests.length > 1) throw new Error('Collaboration message has duplicate requests.');
+        if (requests.length === 1) {
+          const request = requests[0]!;
+          collabSteps.push(
+            DOMAIN_REPOSITORIES.domain('CollaborationRequest').assert(String(request.id), { state: 'pending', message_id: inbox.source_id }),
+            DOMAIN_REPOSITORIES.domain('CollaborationRequestTurnLink').insert({
+              id: stablePhaseFId('collaboration_request_turn', String(request.id)),
+              request_id: request.id,
+              turn_id: turnId,
+              created_at: now
+            })
+          );
+        }
       }
-      steps.push(...injectionSteps(delivery, turnId, contentObjectId, now, true, await this.collaborationRequestInjectionSteps(delivery, turnId, now)));
+      steps.push(...injectionSteps(delivery, turnId, contentObjectId, now, true, collabSteps));
       // This Turn takes the delivery in, so a continuation queued to open a Turn for it would start
       // one with nothing to do: it is cancelled here, unless it is the one this Turn admits.
-      if (delivery.id !== startingDeliveryId) steps.push(...await this.supersededContinuationSteps(String(delivery.id), now));
+      if (delivery.id !== startingDeliveryId) {
+        const intent = intentByIndex.get(i);
+        if (intent && intent.state === 'queued' && intent.turn_id === null) {
+          const intentId = String(intent.id);
+          const childLinks = childLinksByIndex.get(i) ?? [];
+          steps.push(
+            DOMAIN_REPOSITORIES.domain('TurnIntent').assert(intentId, { state: 'queued', turn_id: null }),
+            DOMAIN_REPOSITORIES.domain('TurnIntent').update(intentId, { state: 'cancelled', updated_at: now }),
+            ...childLinks.flatMap((link) => [
+              DOMAIN_REPOSITORIES.domain('ChildExecutionIntentLink').assert(String(link.id), { turn_intent_id: intentId, state: 'pending' }),
+              DOMAIN_REPOSITORIES.domain('ChildExecutionIntentLink').update(String(link.id), { state: 'cancelled', updated_at: now })
+            ])
+          );
+        }
+      }
     }
     return steps;
   }
@@ -1829,15 +1991,43 @@ export class RuntimeDeliveryControlPlane {
   public async prepareTerminalDeliverySteps(turnIdInput: string, nowInput: string): Promise<RepositoryTransactionStep[]> {
     const turnId = requirePhaseFId(turnIdInput, 'turnId');
     const now = requireIsoTimestamp(nowInput, 'now');
-    const where = { target_turn_id: turnId, phase: 'current_turn', state: 'pending' };
-    const deliveries = await listAllDomainRows(this.database, 'RuntimeDelivery', where);
+    // Include target_conversation_id so both the read and assertExactIds hit ix_runtime_delivery_03
+    // (target_conversation_id, state, created_at) instead of full-scanning runtime_delivery.
+    const targetConversationId = await this.conversationIdForTurn(turnId);
+    const where: DomainRow = targetConversationId !== null
+      ? { target_conversation_id: targetConversationId, target_turn_id: turnId, phase: 'current_turn', state: 'pending' }
+      : { target_turn_id: turnId, phase: 'current_turn', state: 'pending' };
+    const deliveries = await this.listAllSingle('RuntimeDelivery', where);
     // A send routed into the Turn after this read fails the terminal commit, which then retries.
     const steps: RepositoryTransactionStep[] = [DOMAIN_REPOSITORIES.domain('RuntimeDelivery').assertExactIds(
       where,
       deliveries.map((delivery) => requirePhaseFId(delivery.id, 'RuntimeDelivery.id'))
     )];
-    for (const delivery of deliveries) {
-      const inbox = await this.requireExisting('RuntimeInboxItem', String(delivery.inbox_item_id));
+    if (deliveries.length === 0) return steps;
+    const inboxSnapshot = (await this.database.snapshot(deliveries.map((delivery) =>
+      DOMAIN_REPOSITORIES.domain('RuntimeInboxItem').get(String(delivery.inbox_item_id))
+    ))).snapshot;
+    const inboxes = deliveries.map((delivery, index) =>
+      requireRow(inboxSnapshot[index], `RuntimeInboxItem ${String(delivery.inbox_item_id)}`)
+    );
+    const collabIndices = inboxes
+      .map((inbox, index) => inbox.source_kind === 'collaboration_message' ? index : -1)
+      .filter((index) => index >= 0);
+    const collabSourcesByIndex = new Map<number, DomainRow[]>();
+    if (collabIndices.length > 0) {
+      const sourceSnapshot = (await this.database.snapshot(collabIndices.map((index) =>
+        DOMAIN_REPOSITORIES.domain('CollaborationMessageSourceLink').list({
+          where: { message_id: inboxes[index]!.source_id },
+          limit: 2
+        })
+      ))).snapshot;
+      collabIndices.forEach((index, pos) => {
+        collabSourcesByIndex.set(index, requireRows(sourceSnapshot[pos], 'CollaborationMessageSourceLink list'));
+      });
+    }
+    for (let i = 0; i < deliveries.length; i += 1) {
+      const delivery = deliveries[i]!;
+      const inbox = inboxes[i]!;
       if (inbox.source_kind !== 'collaboration_message') {
         if (!await this.automaticDeliveryRouter.isRoutedInto(delivery, turnId)) continue;
         steps.push(DOMAIN_REPOSITORIES.domain('RuntimeDelivery').update(String(delivery.id), {
@@ -1847,7 +2037,7 @@ export class RuntimeDeliveryControlPlane {
         }));
         continue;
       }
-      const sources = await this.listRows('CollaborationMessageSourceLink', { message_id: inbox.source_id }, 2);
+      const sources = collabSourcesByIndex.get(i) ?? [];
       if (sources[0]?.source_kind === 'board') continue;
       steps.push(DOMAIN_REPOSITORIES.domain('RuntimeDelivery').update(String(delivery.id), {
         phase: 'next_turn',
@@ -1896,15 +2086,20 @@ export class RuntimeDeliveryControlPlane {
     commitSeq?: string;
   }> {
     const pendingTurnInputId = requirePhaseFId(pendingTurnInputIdInput, 'pendingTurnInputId');
-    const links = await this.listRows('RuntimeDeliveryInputLink', {
-      pending_turn_input_id: pendingTurnInputId
-    }, 2);
+    const initial = (await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('RuntimeDeliveryInputLink').list({
+        where: { pending_turn_input_id: pendingTurnInputId },
+        limit: 2
+      }),
+      DOMAIN_REPOSITORIES.domain('PendingTurnInput').get(pendingTurnInputId)
+    ])).snapshot;
+    const links = requireRows(initial[0], 'RuntimeDeliveryInputLink list');
     if (links.length !== 1) throw new Error('PendingTurnInput must have exactly one RuntimeDeliveryInputLink.');
     const link = links[0];
     const delivery = await this.requireExisting('RuntimeDelivery', link.delivery_id as string);
     if (delivery.state !== 'consumed') throw new Error('RuntimeDeliveryInputLink can only be handled after delivery consumption.');
     if (link.handled_at !== null) return { ...(await this.summaryFromRow(delivery, link)), changed: false };
-    const input = await this.requireExisting('PendingTurnInput', pendingTurnInputId);
+    const input = requireRow(initial[1], `PendingTurnInput ${pendingTurnInputId}`);
     const now = this.timestamp();
     const commit = await this.database.transaction([
       DOMAIN_REPOSITORIES.domain('RuntimeDelivery').assert(delivery.id as string, { state: 'consumed' }),
@@ -1964,16 +2159,22 @@ export class RuntimeDeliveryControlPlane {
     const contentBytes = typeof commandInput.content === 'string'
       ? Buffer.from(commandInput.content, 'utf8')
       : Buffer.from(commandInput.content);
-    const input = await this.requireExisting('PendingTurnInput', pendingTurnInputId);
+    const initial = (await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('PendingTurnInput').get(pendingTurnInputId),
+      DOMAIN_REPOSITORIES.domain('RuntimeDeliveryInputLink').list({
+        where: { pending_turn_input_id: pendingTurnInputId },
+        limit: 2
+      }),
+      DOMAIN_REPOSITORIES.domain('ContentObject').get(contentObjectId)
+    ])).snapshot;
+    const input = requireRow(initial[0], `PendingTurnInput ${pendingTurnInputId}`);
     if (input.input_kind !== 'runtime_delivery') {
       throw new Error('Only a runtime_delivery PendingTurnInput has a Runtime Delivery model projection.');
     }
     if (input.content_object_id !== contentObjectId) {
       throw new Error('Runtime Delivery projection content conflicts with PendingTurnInput.');
     }
-    const inputLinks = await this.listRows('RuntimeDeliveryInputLink', {
-      pending_turn_input_id: pendingTurnInputId
-    }, 2);
+    const inputLinks = requireRows(initial[1], 'RuntimeDeliveryInputLink list');
     if (inputLinks.length !== 1) {
       throw new Error('Runtime Delivery model projection requires exactly one input link.');
     }
@@ -1996,10 +2197,15 @@ export class RuntimeDeliveryControlPlane {
       delivery.inbox_item_id,
       'RuntimeDelivery.inbox_item_id'
     );
-    const inbox = await this.requireExisting('RuntimeInboxItem', inboxItemId);
-    const payloadLinks = await this.listRows('RuntimeInboxPayloadLink', {
-      inbox_item_id: inboxItemId
-    }, 2);
+    const inboxBundle = (await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('RuntimeInboxItem').get(inboxItemId),
+      DOMAIN_REPOSITORIES.domain('RuntimeInboxPayloadLink').list({
+        where: { inbox_item_id: inboxItemId },
+        limit: 2
+      })
+    ])).snapshot;
+    const inbox = requireRow(inboxBundle[0], `RuntimeInboxItem ${inboxItemId}`);
+    const payloadLinks = requireRows(inboxBundle[1], 'RuntimeInboxPayloadLink list');
     // The deletion of a child Conversation hands its waiting parent Turn a notice in place of the
     // answer (ConversationDeletionControlPlane): the only input whose content is not the payload.
     const deletedChildNotice = inbox.source_kind === 'answer_submission'
@@ -2008,7 +2214,7 @@ export class RuntimeDeliveryControlPlane {
     if (payloadLinks.length !== 1 || (payloadLinks[0].content_object_id !== contentObjectId && !deletedChildNotice)) {
       throw new Error('Runtime Delivery model projection requires its exact Inbox payload.');
     }
-    const metadata = await this.requireExisting('ContentObject', contentObjectId) as ContentObjectMetadata;
+    const metadata = requireRow(initial[2], `ContentObject ${contentObjectId}`) as ContentObjectMetadata;
     if (metadata.content_type !== contentType || metadata.byte_length !== BigInt(contentBytes.byteLength)) {
       throw new Error('Runtime Delivery projection bytes conflict with ContentObject metadata.');
     }
@@ -2019,26 +2225,45 @@ export class RuntimeDeliveryControlPlane {
     if (inbox.source_kind === 'collaboration_message') {
       if (contentType !== 'text/vnd.limcode.collaboration-message') throw new Error('Collaboration Runtime Delivery has an unexpected content type.');
       const messageId = requirePhaseFId(inbox.source_id, 'Collaboration RuntimeInboxItem.source_id');
-      const [message, sources, targets, payloads, replies] = await Promise.all([
-        this.requireExisting('CollaborationMessage', messageId), this.listRows('CollaborationMessageSourceLink', { message_id: messageId }, 2), this.listRows('CollaborationMessageTargetLink', { message_id: messageId }, 2), this.listRows('CollaborationMessagePayloadLink', { message_id: messageId }, 2), this.listRows('CollaborationMessageReplyLink', { message_id: messageId }, 2)
-      ]);
+      const collabSnapshot = (await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('CollaborationMessage').get(messageId),
+        DOMAIN_REPOSITORIES.domain('CollaborationMessageSourceLink').list({ where: { message_id: messageId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('CollaborationMessageTargetLink').list({ where: { message_id: messageId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('CollaborationMessagePayloadLink').list({ where: { message_id: messageId }, limit: 2 }),
+        DOMAIN_REPOSITORIES.domain('CollaborationMessageReplyLink').list({ where: { message_id: messageId }, limit: 2 })
+      ])).snapshot;
+      const message = requireRow(collabSnapshot[0], `CollaborationMessage ${messageId}`);
+      const sources = requireRows(collabSnapshot[1], 'CollaborationMessageSourceLink list');
+      const targets = requireRows(collabSnapshot[2], 'CollaborationMessageTargetLink list');
+      const payloads = requireRows(collabSnapshot[3], 'CollaborationMessagePayloadLink list');
+      const replies = requireRows(collabSnapshot[4], 'CollaborationMessageReplyLink list');
       if (sources.length !== 1 || targets.length !== 1 || targets[0].inbox_item_id !== inboxItemId || targets[0].conversation_id !== delivery.target_conversation_id || payloads.length !== 1 || payloads[0].content_object_id !== contentObjectId) throw new Error('Collaboration Runtime Delivery has conflicting identity links.');
-      let board: { postId: string; channelId: string; threadId: string } | undefined;
-      if (sources[0].source_kind === 'board') {
-        const postId = requirePhaseFId(sources[0].board_post_id, 'Board notification post');
-        const [channels, replyLinks] = await Promise.all([this.listRows('CollaborationBoardPostChannelLink', { post_id: postId }, 2), this.listRows('CollaborationBoardReplyLink', { post_id: postId }, 2)]);
-        if (channels.length !== 1) throw new Error('Board notification post has no unique channel.');
-        board = { postId, channelId: String(channels[0].channel_id), threadId: replyLinks[0] ? String(replyLinks[0].thread_id) : postId };
-      }
       const sourceConversationId = String(sources[0].conversation_id);
       const targetConversationId = String(targets[0].conversation_id);
-      // A team always has a child task on one side; cross-conversation tools join two top-level
-      // conversations. A deleted sender keeps its ref but loses its title.
-      const [sender, sourceChildren, targetChildren] = await Promise.all([
-        this.maybeGet('Conversation', sourceConversationId),
-        this.listRows('ChildExecution', { child_conversation_id: sourceConversationId }, 1),
-        this.listRows('ChildExecution', { child_conversation_id: targetConversationId }, 1)
-      ]);
+      const boardPostId = sources[0].source_kind === 'board'
+        ? requirePhaseFId(sources[0].board_post_id, 'Board notification post')
+        : null;
+      const detailSnapshot = (await this.database.snapshot([
+        DOMAIN_REPOSITORIES.domain('Conversation').get(sourceConversationId),
+        DOMAIN_REPOSITORIES.domain('ChildExecution').list({ where: { child_conversation_id: sourceConversationId }, limit: 1 }),
+        DOMAIN_REPOSITORIES.domain('ChildExecution').list({ where: { child_conversation_id: targetConversationId }, limit: 1 }),
+        ...(boardPostId
+          ? [
+              DOMAIN_REPOSITORIES.domain('CollaborationBoardPostChannelLink').list({ where: { post_id: boardPostId }, limit: 2 }),
+              DOMAIN_REPOSITORIES.domain('CollaborationBoardReplyLink').list({ where: { post_id: boardPostId }, limit: 2 })
+            ]
+          : [])
+      ])).snapshot;
+      const sender = detailSnapshot[0] as DomainRow | null;
+      const sourceChildren = requireRows(detailSnapshot[1], 'ChildExecution list');
+      const targetChildren = requireRows(detailSnapshot[2], 'ChildExecution list');
+      let board: { postId: string; channelId: string; threadId: string } | undefined;
+      if (boardPostId) {
+        const channels = requireRows(detailSnapshot[3], 'CollaborationBoardPostChannelLink list');
+        const replyLinks = requireRows(detailSnapshot[4], 'CollaborationBoardReplyLink list');
+        if (channels.length !== 1) throw new Error('Board notification post has no unique channel.');
+        board = { postId: boardPostId, channelId: String(channels[0].channel_id), threadId: replyLinks[0] ? String(replyLinks[0].thread_id) : boardPostId };
+      }
       const senderKind = sources[0].source_kind === 'board'
         || sources[0].source_kind === 'child_question'
         || sourceChildren.length > 0
@@ -2115,11 +2340,15 @@ export class RuntimeDeliveryControlPlane {
         content: requirePhaseFText(notice.reason, 'Deleted child notice.reason')
       });
     }
-    const submission = await this.maybeGet('AnswerSubmission', submissionId);
+    const answerBundle = (await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('AnswerSubmission').get(submissionId),
+      DOMAIN_REPOSITORIES.domain('AnswerPayload').list({ where: { submission_id: submissionId }, limit: 2 })
+    ])).snapshot;
+    const submission = answerBundle[0] as DomainRow | null;
     const bridge = submission
       ? await this.maybeGet('AnswerBridge', requirePhaseFId(submission.answer_bridge_id, 'AnswerSubmission.answer_bridge_id'))
       : null;
-    const payloads = bridge ? await this.listRows('AnswerPayload', { submission_id: submissionId }, 2) : [];
+    const payloads = bridge ? requireRows(answerBundle[1], 'AnswerPayload list') : [];
     if (!submission || !bridge || (payloads.length === 0 && !await this.maybeGet('AnswerSubmission', submissionId))) {
       // The child Conversation was deleted after this input was read. Its deletion replaces an input
       // not taken in yet by the deletion notice, which the caller reads again; an input it did not
@@ -2327,6 +2556,18 @@ export class RuntimeDeliveryControlPlane {
         inputLink: link ?? null
       })
     };
+  }
+
+  private async listAllSingle(domain: string, where: DomainRow): Promise<DomainRow[]> {
+    const barrier = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain(domain).list({
+        where,
+        orderBy: { column: domain === 'ModelRequest' ? 'request_seq' : 'id', direction: 'asc' },
+        limit: 1000
+      })
+    ]);
+    const rows = requireRows(barrier.snapshot[0], `${domain} list`);
+    return rows.length < 1000 ? rows : listAllDomainRows(this.database, domain, where);
   }
 
   private async listRows(domain: string, where: DomainRow, limit: number): Promise<DomainRow[]> {

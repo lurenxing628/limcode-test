@@ -13,7 +13,11 @@ import {
 import { runtimeDeliveryInjectionSteps } from './answerDelivery';
 import type { ContentAddressedStore } from './contentAddressedStore';
 import { preparedContentObjectSteps } from './contentObjectTransaction';
-import { CHILD_TURN_ANSWER_WAIT_OWNER_KIND, LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND } from './childExecution';
+import {
+  CHILD_INTENT_ANSWER_WAIT_OWNER_KIND,
+  CHILD_TURN_ANSWER_WAIT_OWNER_KIND,
+  LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND
+} from './childExecution';
 import { ConversationDeletionBlockedError } from './conversationDeletionErrors';
 export { ConversationDeletionBlockedError } from './conversationDeletionErrors';
 
@@ -30,6 +34,7 @@ export const ANSWER_SOURCE_GONE_FAILURE_REASON = 'source-gone';
 const TARGET_GONE_FAILURE_REASON = 'target-gone';
 const RUNNING_CHILD_STATUSES = new Set(['starting', 'active', 'interrupting']);
 const CHILD_FOREGROUND_WAIT_OWNER_KIND = 'child_execution';
+const SNAPSHOT_BATCH_PAGE_SIZE = 1000;
 
 /** Work in a deletion scope that must be stopped before the scope is deleted. */
 export type ConversationDeletionWorkKind =
@@ -432,91 +437,284 @@ export class ConversationDeletionControlPlane {
 
   /** Reads only the deletion scope: the root and its Subagent-origin descendants, level by level. */
   private async readSnapshot(rootConversationId: string): Promise<ConversationDeletionSnapshot | null> {
-    const root = await this.maybeGet('Conversation', rootConversationId);
-    if (!root) return null;
+    const rootLevel = await this.readFrontierLevel([rootConversationId]);
+    const rootEntry = rootLevel.get(rootConversationId);
+    if (!rootEntry?.conversation) return null;
+
     const conversations: DomainRow[] = [];
     const targetChildExecutions: DomainRow[] = [];
     const agentOrigins: DomainRow[] = [];
     const sourceOrigins: DomainRow[] = [];
     const targetConversationIds = new Set<string>();
-    let frontier: Array<{ id: string; row?: DomainRow }> = [{ id: rootConversationId, row: root }];
-    while (frontier.length > 0) {
-      const next: Array<{ id: string }> = [];
-      for (const entry of frontier) {
-        if (targetConversationIds.has(entry.id)) continue;
-        const conversation = entry.row ?? await this.maybeGet('Conversation', entry.id);
-        // A descendant deleted meanwhile is simply not in the scope; the exact-id asserts of the
-        // transaction catch any change of the graph.
-        if (!conversation) continue;
-        targetConversationIds.add(entry.id);
-        conversations.push(conversation);
-        targetChildExecutions.push(...await listAllDomainRows(this.database, 'ChildExecution', { child_conversation_id: entry.id }));
-        const origins = await listAllDomainRows(this.database, 'ConversationOriginLink', { source_conversation_id: entry.id });
-        sourceOrigins.push(...origins);
+    const hasChildExecutionByConversation = new Map<string, boolean>();
+
+    const admitConversation = (
+      id: string,
+      entry: { conversation: DomainRow; childExecutions: DomainRow[]; origins: DomainRow[] }
+    ): void => {
+      targetConversationIds.add(id);
+      conversations.push(entry.conversation);
+      targetChildExecutions.push(...entry.childExecutions);
+      sourceOrigins.push(...entry.origins);
+      hasChildExecutionByConversation.set(id, entry.childExecutions.length > 0);
+    };
+
+    admitConversation(rootConversationId, {
+      conversation: rootEntry.conversation,
+      childExecutions: rootEntry.childExecutions,
+      origins: rootEntry.origins
+    });
+
+    let currentOrigins: Array<{ sourceId: string; origins: DomainRow[] }> = [
+      { sourceId: rootConversationId, origins: rootEntry.origins }
+    ];
+    while (currentOrigins.length > 0) {
+      const candidateIds: string[] = [];
+      const seenCandidate = new Set<string>();
+      for (const { sourceId, origins } of currentOrigins) {
         for (const origin of origins) {
           const childConversationId = String(origin.conversation_id);
-          if (childConversationId === entry.id) continue;
-          // Only a Subagent origin joins the scope: its Conversation belongs to a ChildExecution.
-          if ((await listAllDomainRows(this.database, 'ChildExecution', { child_conversation_id: childConversationId })).length === 0) continue;
-          agentOrigins.push(origin);
-          next.push({ id: childConversationId });
+          if (childConversationId === sourceId) continue;
+          if (!hasChildExecutionByConversation.has(childConversationId) && !seenCandidate.has(childConversationId)) {
+            seenCandidate.add(childConversationId);
+            candidateIds.push(childConversationId);
+          }
         }
       }
-      frontier = next;
+      const fetched = candidateIds.length === 0 ? new Map() : await this.readFrontierLevel(candidateIds);
+      for (const [cid, entry] of fetched.entries()) {
+        hasChildExecutionByConversation.set(cid, entry.childExecutions.length > 0);
+      }
+      const nextOrigins: Array<{ sourceId: string; origins: DomainRow[] }> = [];
+      for (const { sourceId, origins } of currentOrigins) {
+        for (const origin of origins) {
+          const childConversationId = String(origin.conversation_id);
+          if (childConversationId === sourceId) continue;
+          // Only a Subagent origin joins the scope: its Conversation belongs to a ChildExecution.
+          if (!hasChildExecutionByConversation.get(childConversationId)) continue;
+          agentOrigins.push(origin);
+          if (targetConversationIds.has(childConversationId)) continue;
+          const childEntry = fetched.get(childConversationId);
+          // A descendant deleted meanwhile is simply not in the scope; the exact-id asserts of the
+          // transaction catch any change of the graph.
+          if (!childEntry?.conversation) continue;
+          admitConversation(childConversationId, {
+            conversation: childEntry.conversation,
+            childExecutions: childEntry.childExecutions,
+            origins: childEntry.origins
+          });
+          if (childEntry.origins.length > 0) {
+            nextOrigins.push({ sourceId: childConversationId, origins: childEntry.origins });
+          }
+        }
+      }
+      currentOrigins = nextOrigins;
     }
-    const targetChildExecutionIds = new Set(targetChildExecutions.map((row) => String(row.id)));
-    const perScope = <T extends string>(ids: Iterable<T>, domain: string, key: string, extra: Record<string, unknown> = {}) =>
-      Promise.all([...ids].map((id) => listAllDomainRows(this.database, domain, { [key]: id, ...extra })))
-        .then((rows) => rows.flat());
-    const [targetTurns, targetLeases, activeChildTurnLinks] = await Promise.all([
-      perScope(targetConversationIds, 'Turn', 'conversation_id', { status: 'active' }),
-      perScope(targetConversationIds, 'ExecutionLease', 'conversation_id'),
-      perScope(targetChildExecutionIds, 'ChildExecutionActiveTurnLink', 'child_execution_id')
-    ]);
-    const perChild = (domain: string, extra: Record<string, unknown> = {}) => Promise.all([...targetChildExecutionIds]
-      .map((childExecutionId) => listAllDomainRows(this.database, domain, { child_execution_id: childExecutionId, ...extra })))
-      .then((rows) => rows.flat());
-    const perConversation = (domain: string, key: string, extra: Record<string, unknown> = {}) =>
-      Promise.all([...targetConversationIds].map((targetConversationId) =>
-        listAllDomainRows(this.database, domain, { [key]: targetConversationId, ...extra })))
-        .then((rows) => rows.flat());
-    const [targetPendingIntentLinks, childTurnLinks, parentLinks, answerBridges, targetDeliveries, targetProcessSources, queued] =
-      await Promise.all([
-        perChild('ChildExecutionIntentLink', { state: 'pending' }),
-        perChild('ChildExecutionTurnLink'),
-        perChild('ChildExecutionParentLink'),
-        perChild('AnswerBridge'),
-        perConversation('RuntimeDelivery', 'target_conversation_id'),
-        perConversation('ProcessCompletionSourceLink', 'conversation_id'),
-        perConversation('TurnIntent', 'conversation_id', { state: 'queued' })
-      ]);
+
+    const scopeConversationIds = [...targetConversationIds];
+    const scopeChildExecutionIds = [...new Set(targetChildExecutions.map((row) => String(row.id)))];
+    const targetChildExecutionIds = new Set(scopeChildExecutionIds);
+
+    // Batch all scope-level domain reads into one SQLite read snapshot.
+    const scopeSpecs: Array<{ domain: string; where?: DomainRow }> = [
+      ...scopeConversationIds.map((id) => ({ domain: 'Turn', where: { conversation_id: id, status: 'active' } })),
+      ...scopeConversationIds.map((id) => ({ domain: 'ExecutionLease', where: { conversation_id: id } })),
+      ...scopeChildExecutionIds.map((id) => ({ domain: 'ChildExecutionActiveTurnLink', where: { child_execution_id: id } })),
+      ...scopeChildExecutionIds.map((id) => ({ domain: 'ChildExecutionIntentLink', where: { child_execution_id: id, state: 'pending' } })),
+      ...scopeChildExecutionIds.map((id) => ({ domain: 'ChildExecutionTurnLink', where: { child_execution_id: id } })),
+      ...scopeChildExecutionIds.map((id) => ({ domain: 'ChildExecutionParentLink', where: { child_execution_id: id } })),
+      ...scopeChildExecutionIds.map((id) => ({ domain: 'AnswerBridge', where: { child_execution_id: id } })),
+      ...scopeConversationIds.map((id) => ({ domain: 'RuntimeDelivery', where: { target_conversation_id: id } })),
+      ...scopeConversationIds.map((id) => ({ domain: 'ProcessCompletionSourceLink', where: { conversation_id: id } })),
+      // Indexed by ix_turn_intent_01 (turn_id) so queued user messages never full-scan turn_intent.
+      { domain: 'TurnIntent', where: { turn_id: null, state: 'queued' } },
+      // Indexed by ix_operation_03 (status); short-circuits direct & continuation wait lookups when empty.
+      { domain: 'Operation', where: { status: 'waiting_answer' } }
+    ];
+    const scopeResults = await batchListAll(this.database, scopeSpecs);
+    let cursor = 0;
+    const takeFlat = (count: number): DomainRow[] => {
+      const slice = scopeResults.slice(cursor, cursor + count).flat();
+      cursor += count;
+      return slice;
+    };
+    const convCount = scopeConversationIds.length;
+    const childCount = scopeChildExecutionIds.length;
+    const targetTurns = takeFlat(convCount);
+    const targetLeases = takeFlat(convCount);
+    const activeChildTurnLinks = takeFlat(childCount);
+    const targetPendingIntentLinks = takeFlat(childCount);
+    const childTurnLinks = takeFlat(childCount);
+    const parentLinks = takeFlat(childCount);
+    const answerBridges = takeFlat(childCount);
+    const targetDeliveries = takeFlat(convCount);
+    const targetProcessSources = takeFlat(convCount);
+    const allQueuedUnassignedIntents = scopeResults[cursor++]!;
+    const allWaitingAnswerOperations = scopeResults[cursor++]!;
+
+    const queued = allQueuedUnassignedIntents.filter((intent) =>
+      targetConversationIds.has(String(intent.conversation_id))
+    );
+    const bridgeIds = new Set(answerBridges.map((bridge) => String(bridge.id)));
+    const directParentWaits = allWaitingAnswerOperations.filter((operation) =>
+      (operation.owner_kind === CHILD_FOREGROUND_WAIT_OWNER_KIND && targetChildExecutionIds.has(String(operation.owner_id)))
+      || (operation.owner_kind === LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND && bridgeIds.has(String(operation.owner_id)))
+    );
+    const hasAnyContinuationWaitingOp = scopeChildExecutionIds.length > 0 && allWaitingAnswerOperations.some((operation) =>
+      operation.owner_kind === CHILD_INTENT_ANSWER_WAIT_OWNER_KIND
+      || operation.owner_kind === CHILD_TURN_ANSWER_WAIT_OWNER_KIND
+    );
+
     const activeTurnIds = targetTurns.filter((row) => row.status === 'active').map((row) => String(row.id));
-    const [directParentWaits, continuationWaitGroups, executingToolCalls, queuedIntents, answerSubmissions] = await Promise.all([
-      Promise.all([
-        ...[...targetChildExecutionIds].map((ownerId) => listAllDomainRows(this.database, 'Operation', {
-          owner_kind: CHILD_FOREGROUND_WAIT_OWNER_KIND, owner_id: ownerId, status: 'waiting_answer'
-        })),
-        ...answerBridges.map((bridge) => listAllDomainRows(this.database, 'Operation', {
-          owner_kind: LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND, owner_id: String(bridge.id), status: 'waiting_answer'
-        }))
-      ]).then((rows) => rows.flat()),
-      Promise.all([...targetChildExecutionIds].map(async (childExecutionId) => {
-        const facts = (await this.database.childContinuationWaitFacts({ childExecutionId, status: 'waiting_answer' })).snapshot;
-        return facts.operations.map((operation) => ({ operation, childExecutionId }));
-      })),
-      Promise.all(activeTurnIds.map((turnId) => listAllDomainRows(this.database, 'ToolCall', { turn_id: turnId, status: 'executing' })))
-        .then((rows) => rows.flat()),
-      this.queuedMessages(queued.filter((intent) => intent.turn_id === null)),
-      Promise.all(answerBridges.map((bridge) => listAllDomainRows(this.database, 'AnswerSubmission', { answer_bridge_id: String(bridge.id) })))
-        .then((rows) => rows.flat())
+    const rootChild = targetChildExecutions.find((row) => row.child_conversation_id === rootConversationId);
+    const rootParentLink = rootChild ? parentLinks.find((row) => row.child_execution_id === rootChild.id) : undefined;
+    const processIds = [...new Set(targetProcessSources.map((row) => String(row.process_id)))];
+    const pendingTargetDeliveryIds = [...new Set(
+      targetDeliveries.filter((row) => row.state === 'pending').map((row) => String(row.id))
+    )];
+
+    // Follow-up batch 1: tool calls, answer submissions, queued intent metadata, root parent turn,
+    // processes/receipts, and target delivery wakes in one snapshot IPC.
+    const followUpReads: Array<ReturnType<ReturnType<typeof DOMAIN_REPOSITORIES.domain>['get']> | ReturnType<ReturnType<typeof DOMAIN_REPOSITORIES.domain>['list']>> = [];
+    const listRead = (domain: string, where: DomainRow) =>
+      DOMAIN_REPOSITORIES.domain(domain).list({
+        where,
+        orderBy: { column: domain === 'ModelRequest' ? 'request_seq' : 'id', direction: 'asc' },
+        limit: SNAPSHOT_BATCH_PAGE_SIZE
+      });
+    const toolCallStart = followUpReads.length;
+    for (const turnId of activeTurnIds) followUpReads.push(listRead('ToolCall', { turn_id: turnId, status: 'executing' }));
+    const submissionStart = followUpReads.length;
+    for (const bridge of answerBridges) followUpReads.push(listRead('AnswerSubmission', { answer_bridge_id: String(bridge.id) }));
+    const queuedChildLinkStart = followUpReads.length;
+    for (const intent of queued) followUpReads.push(listRead('ChildExecutionIntentLink', { turn_intent_id: String(intent.id) }));
+    const queuedRevisionStart = followUpReads.length;
+    for (const intent of queued) followUpReads.push(listRead('TurnIntentRevision', { intent_id: String(intent.id) }));
+    const rootParentTurnIndex = rootParentLink ? followUpReads.length : -1;
+    if (rootParentLink) followUpReads.push(DOMAIN_REPOSITORIES.domain('Turn').get(String(rootParentLink.parent_turn_id)));
+    const processGetStart = followUpReads.length;
+    for (const processId of processIds) followUpReads.push(DOMAIN_REPOSITORIES.domain('Process').get(processId));
+    const processReceiptStart = followUpReads.length;
+    for (const processId of processIds) followUpReads.push(listRead('ProcessReceipt', { process_id: processId }));
+    const targetWakeStart = followUpReads.length;
+    for (const deliveryId of pendingTargetDeliveryIds) followUpReads.push(listRead('RuntimeDeliveryWake', { delivery_id: deliveryId }));
+
+    const [followUpSnapshot, continuationWaitGroups] = await Promise.all([
+      followUpReads.length === 0 ? Promise.resolve([] as Array<DomainRow | DomainRow[] | null>) : this.database.snapshot(followUpReads).then((res) => res.snapshot),
+      hasAnyContinuationWaitingOp
+        ? Promise.all(scopeChildExecutionIds.map(async (childExecutionId) => {
+            const facts = (await this.database.childContinuationWaitFacts({ childExecutionId, status: 'waiting_answer' })).snapshot;
+            return facts.operations.map((operation) => ({ operation, childExecutionId }));
+          }))
+        : Promise.resolve([] as Array<Array<{ operation: DomainRow; childExecutionId: string }>>)
     ]);
+
+    const resolveListSlice = async (
+      start: number,
+      items: readonly { domain: string; where: DomainRow }[]
+    ): Promise<DomainRow[][]> => {
+      const groups: DomainRow[][] = [];
+      for (let i = 0; i < items.length; i += 1) {
+        const page = followUpSnapshot[start + i];
+        if (!Array.isArray(page)) throw new TypeError(`${items[i]!.domain} list did not return rows.`);
+        groups.push(page.length < SNAPSHOT_BATCH_PAGE_SIZE
+          ? page
+          : await listAllDomainRows(this.database, items[i]!.domain, items[i]!.where));
+      }
+      return groups;
+    };
+
+    const executingToolCalls = (await resolveListSlice(
+      toolCallStart,
+      activeTurnIds.map((turnId) => ({ domain: 'ToolCall', where: { turn_id: turnId, status: 'executing' } }))
+    )).flat();
+    const answerSubmissions = (await resolveListSlice(
+      submissionStart,
+      answerBridges.map((bridge) => ({ domain: 'AnswerSubmission', where: { answer_bridge_id: String(bridge.id) } }))
+    )).flat();
+    const queuedChildLinks = await resolveListSlice(
+      queuedChildLinkStart,
+      queued.map((intent) => ({ domain: 'ChildExecutionIntentLink', where: { turn_intent_id: String(intent.id) } }))
+    );
+    const queuedRevisions = await resolveListSlice(
+      queuedRevisionStart,
+      queued.map((intent) => ({ domain: 'TurnIntentRevision', where: { intent_id: String(intent.id) } }))
+    );
+    const queuedIntents: Array<{ intent: DomainRow; revisionSeq: string }> = [];
+    for (let i = 0; i < queued.length; i += 1) {
+      if (queuedChildLinks[i]!.length > 0) continue;
+      const revisionSeq = queuedRevisions[i]!.reduce((maximum, revision) => {
+        const seq = BigInt(revision.revision_seq as bigint);
+        return seq > maximum ? seq : maximum;
+      }, 0n);
+      queuedIntents.push({ intent: queued[i]!, revisionSeq: revisionSeq.toString() });
+    }
+    const rootParentTurnRaw = rootParentTurnIndex >= 0 ? followUpSnapshot[rootParentTurnIndex] : null;
+    const rootParentTurn = rootParentTurnRaw && !Array.isArray(rootParentTurnRaw) ? rootParentTurnRaw : null;
+    const processes: DomainRow[] = [];
+    for (let i = 0; i < processIds.length; i += 1) {
+      const row = followUpSnapshot[processGetStart + i];
+      if (row && !Array.isArray(row)) processes.push(row);
+    }
+    const processReceipts = (await resolveListSlice(
+      processReceiptStart,
+      processIds.map((processId) => ({ domain: 'ProcessReceipt', where: { process_id: processId } }))
+    )).flat();
+    const targetWakeGroups = await resolveListSlice(
+      targetWakeStart,
+      pendingTargetDeliveryIds.map((deliveryId) => ({ domain: 'RuntimeDeliveryWake', where: { delivery_id: deliveryId } }))
+    );
+    const wakesByDelivery = new Map<string, DomainRow[]>(
+      pendingTargetDeliveryIds.map((deliveryId, i) => [deliveryId, targetWakeGroups[i]!])
+    );
+
     const continuationWaits = continuationWaitGroups.flat();
     const parentWaits = [...directParentWaits, ...continuationWaits.map(({ operation }) => operation)];
-    const answerInboxItems = (await Promise.all(answerSubmissions.map((submission) => listAllDomainRows(this.database, 'RuntimeInboxItem', {
-      source_kind: 'answer_submission', source_id: String(submission.id)
-    })))).flat();
-    const answerDeliveries = (await Promise.all(answerInboxItems.map((inbox) =>
-      listAllDomainRows(this.database, 'RuntimeDelivery', { inbox_item_id: String(inbox.id) })))).flat();
+
+    // Follow-up batch 2: answer inbox items, root parent turn termination, and process completion dispatches.
+    const batch2Specs: Array<{ domain: string; where: DomainRow }> = [
+      ...answerSubmissions.map((submission) => ({
+        domain: 'RuntimeInboxItem',
+        where: { source_kind: 'answer_submission', source_id: String(submission.id) }
+      })),
+      ...(rootParentTurn?.status === 'terminated'
+        ? [{ domain: 'TurnTermination', where: { turn_id: String(rootParentTurn.id) } }]
+        : []),
+      ...processReceipts.map((receipt) => ({
+        domain: 'ProcessCompletionDispatch',
+        where: { process_receipt_id: String(receipt.id) }
+      }))
+    ];
+    const batch2Results = await batchListAll(this.database, batch2Specs);
+    let b2Cursor = 0;
+    const answerInboxItems = batch2Results.slice(b2Cursor, b2Cursor + answerSubmissions.length).flat();
+    b2Cursor += answerSubmissions.length;
+    const rootParentTerminations = rootParentTurn?.status === 'terminated' ? batch2Results[b2Cursor++]! : [];
+    const processDispatches = batch2Results.slice(b2Cursor).flat();
+    const rootChildDetached = rootParentTurn?.status === 'terminated'
+      && rootParentTerminations[0]?.terminal_status === 'completed';
+
+    const answerDeliveries = answerInboxItems.length === 0
+      ? []
+      : (await batchListAll(this.database, answerInboxItems.map((inbox) => ({
+          domain: 'RuntimeDelivery',
+          where: { inbox_item_id: String(inbox.id) }
+        })))).flat();
+    const missingPendingAnswerDeliveryIds = [...new Set(
+      answerDeliveries
+        .filter((row) => row.state === 'pending' && !wakesByDelivery.has(String(row.id)))
+        .map((row) => String(row.id))
+    )];
+    if (missingPendingAnswerDeliveryIds.length > 0) {
+      const answerWakeGroups = await batchListAll(this.database, missingPendingAnswerDeliveryIds.map((deliveryId) => ({
+        domain: 'RuntimeDeliveryWake',
+        where: { delivery_id: deliveryId }
+      })));
+      missingPendingAnswerDeliveryIds.forEach((deliveryId, i) => {
+        wakesByDelivery.set(deliveryId, answerWakeGroups[i]!);
+      });
+    }
+
     // An answer of the scope a running parent Turn outside it has not taken in: a pending
     // current_turn delivery to it, or a consumed one whose runtime input it has not absorbed yet
     // (the parent reads the answer from the AnswerSubmission, which goes with the child).
@@ -571,28 +769,6 @@ export class ConversationDeletionControlPlane {
         ...(pendingInput ? { pendingInput } : {})
       });
     }
-    const rootChild = targetChildExecutions.find((row) => row.child_conversation_id === rootConversationId);
-    const rootParentLink = rootChild ? parentLinks.find((row) => row.child_execution_id === rootChild.id) : undefined;
-    const rootParentTurn = rootParentLink ? await this.maybeGet('Turn', String(rootParentLink.parent_turn_id)) : null;
-    const rootChildDetached = rootParentTurn?.status === 'terminated'
-      && (await listAllDomainRows(this.database, 'TurnTermination', { turn_id: String(rootParentTurn.id) }))[0]?.terminal_status === 'completed';
-    const pendingDeliveryIds = [...new Set([...targetDeliveries, ...answerDeliveries]
-      .filter((row) => row.state === 'pending').map((row) => String(row.id)))];
-    const wakesByDelivery = new Map(await Promise.all(pendingDeliveryIds.map(async (deliveryId) =>
-      [deliveryId, await listAllDomainRows(this.database, 'RuntimeDeliveryWake', { delivery_id: deliveryId })] as const)));
-    const processIds = new Set(targetProcessSources.map((row) => String(row.process_id)));
-    const processes = processIds.size === 0
-      ? []
-      : (await Promise.all([...processIds].map((id) => this.maybeGet('Process', id))))
-          .filter((row): row is DomainRow => row !== null);
-    const processReceipts = (await Promise.all([...processIds].map((processId) =>
-      listAllDomainRows(this.database, 'ProcessReceipt', { process_id: processId })
-    ))).flat();
-    const processDispatches = (await Promise.all(processReceipts.map((receipt) =>
-      listAllDomainRows(this.database, 'ProcessCompletionDispatch', {
-        process_receipt_id: String(receipt.id)
-      })
-    ))).flat();
 
     return {
       conversations,
@@ -630,18 +806,42 @@ export class ConversationDeletionControlPlane {
     };
   }
 
-  /** Queued user messages with the revision their cancellation expects; child continuations excluded. */
-  private async queuedMessages(intents: DomainRow[]): Promise<Array<{ intent: DomainRow; revisionSeq: string }>> {
-    const result: Array<{ intent: DomainRow; revisionSeq: string }> = [];
-    for (const intent of intents) {
-      const intentId = String(intent.id);
-      if ((await listAllDomainRows(this.database, 'ChildExecutionIntentLink', { turn_intent_id: intentId })).length > 0) continue;
-      const revisions = await listAllDomainRows(this.database, 'TurnIntentRevision', { intent_id: intentId });
-      const revisionSeq = revisions.reduce((maximum, revision) => {
-        const seq = BigInt(revision.revision_seq as bigint);
-        return seq > maximum ? seq : maximum;
-      }, 0n);
-      result.push({ intent, revisionSeq: revisionSeq.toString() });
+  private async readFrontierLevel(
+    conversationIds: readonly string[]
+  ): Promise<Map<string, { conversation: DomainRow | null; childExecutions: DomainRow[]; origins: DomainRow[] }>> {
+    const reads = conversationIds.flatMap((id) => [
+      DOMAIN_REPOSITORIES.domain('Conversation').get(id),
+      DOMAIN_REPOSITORIES.domain('ChildExecution').list({
+        where: { child_conversation_id: id },
+        orderBy: { column: 'id', direction: 'asc' },
+        limit: SNAPSHOT_BATCH_PAGE_SIZE
+      }),
+      DOMAIN_REPOSITORIES.domain('ConversationOriginLink').list({
+        where: { source_conversation_id: id },
+        orderBy: { column: 'id', direction: 'asc' },
+        limit: SNAPSHOT_BATCH_PAGE_SIZE
+      })
+    ]);
+    const { snapshot } = await this.database.snapshot(reads);
+    const result = new Map<string, { conversation: DomainRow | null; childExecutions: DomainRow[]; origins: DomainRow[] }>();
+    for (let i = 0; i < conversationIds.length; i += 1) {
+      const id = conversationIds[i]!;
+      const convRaw = snapshot[i * 3];
+      const childPage = snapshot[i * 3 + 1];
+      const originPage = snapshot[i * 3 + 2];
+      if (!Array.isArray(childPage)) throw new TypeError('ChildExecution list did not return rows.');
+      if (!Array.isArray(originPage)) throw new TypeError('ConversationOriginLink list did not return rows.');
+      const childExecutions = childPage.length < SNAPSHOT_BATCH_PAGE_SIZE
+        ? childPage
+        : await listAllDomainRows(this.database, 'ChildExecution', { child_conversation_id: id });
+      const origins = originPage.length < SNAPSHOT_BATCH_PAGE_SIZE
+        ? originPage
+        : await listAllDomainRows(this.database, 'ConversationOriginLink', { source_conversation_id: id });
+      result.set(id, {
+        conversation: convRaw && !Array.isArray(convRaw) ? convRaw : null,
+        childExecutions,
+        origins
+      });
     }
     return result;
   }
@@ -836,4 +1036,30 @@ function groupIds(rows: readonly DomainRow[], key: string): Map<string, string[]
 function requireId(value: unknown, label: string): string {
   if (typeof value !== 'string' || !value.trim()) throw new TypeError(`${label} 必须是非空字符串。`);
   return value.trim();
+}
+
+async function batchListAll(
+  database: RuntimeDatabase,
+  specs: ReadonlyArray<{ domain: string; where?: DomainRow }>
+): Promise<DomainRow[][]> {
+  if (specs.length === 0) return [];
+  const reads = specs.map(({ domain, where }) =>
+    DOMAIN_REPOSITORIES.domain(domain).list({
+      ...(where && Object.keys(where).length > 0 ? { where } : {}),
+      orderBy: { column: domain === 'ModelRequest' ? 'request_seq' : 'id', direction: 'asc' },
+      limit: SNAPSHOT_BATCH_PAGE_SIZE
+    })
+  );
+  const { snapshot } = await database.snapshot(reads);
+  const results: DomainRow[][] = [];
+  for (let index = 0; index < specs.length; index += 1) {
+    const page = snapshot[index];
+    if (!Array.isArray(page)) throw new TypeError(`${specs[index]!.domain} list did not return rows.`);
+    if (page.length < SNAPSHOT_BATCH_PAGE_SIZE) {
+      results.push(page);
+    } else {
+      results.push(await listAllDomainRows(database, specs[index]!.domain, specs[index]!.where ?? {}));
+    }
+  }
+  return results;
 }

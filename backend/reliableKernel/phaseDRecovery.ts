@@ -30,6 +30,8 @@ export interface PhaseDRecoveryResult {
   terminalToolCallIds: string[];
 }
 
+const SNAPSHOT_BATCH_PAGE_SIZE = 1000;
+
 interface PhaseDScanContext {
   conversationId?: string;
   gate: ConversationOwnershipGate;
@@ -127,16 +129,38 @@ export class PhaseDRecoveryScanner {
   public async runAll(signal?: AbortSignal, conversationId?: string): Promise<PhaseDRecoveryResult[]> {
     signal?.throwIfAborted();
     const gate = new ConversationOwnershipGate(this.database, 'claim');
+    const context: PhaseDScanContext = { ...(conversationId === undefined ? {} : { conversationId }), gate };
     try {
       // Close receipts already durable at the scan boundary before dispatched-effect recovery can
       // classify them as missing. A second candidate read below closes receipts racing this pass.
-      await this.reconcileReceiptCandidates(signal, conversationId, gate);
-      const results = [
-        await this.runWithGate(PHASE_D_RECOVERY_EFFECT_INTENT_HANGING, signal, conversationId, gate),
-        await this.runWithGate(PHASE_D_RECOVERY_FILE_CHANGE_UNRESOLVED, signal, conversationId, gate)
-      ];
-      await this.reconcileCommittedFactsWithGate(signal, conversationId, gate);
-      return results;
+      const initialReceipts = await this.reconcileReceiptCandidates(signal, conversationId, gate);
+      const [dispatchedIntents, pendingFileChanges, activeTurns] = await batchListAll(this.database, [
+        { domain: 'EffectIntent', where: { dispatch_state: 'dispatched' } },
+        { domain: 'FileChangeSet', where: { status: 'pending' } },
+        {
+          domain: 'Turn',
+          where: {
+            status: 'active',
+            ...(conversationId === undefined ? {} : { conversation_id: conversationId })
+          }
+        }
+      ]);
+      const hangingResult = await this.scanHangingEffects(signal, context, dispatchedIntents);
+      const hangingRan = dispatchedIntents.length > 0;
+      const fileResult = await this.scanUnresolvedFileChanges(
+        signal,
+        context,
+        hangingRan ? undefined : pendingFileChanges
+      );
+      const anyPriorWork = initialReceipts.candidates > 0 || hangingRan || pendingFileChanges.length > 0;
+      await this.reconcileCommittedFactsWithGate(
+        signal,
+        conversationId,
+        gate,
+        { receipts: anyPriorWork, toolFinalization: true },
+        anyPriorWork ? undefined : activeTurns
+      );
+      return [hangingResult, fileResult];
     } finally {
       await gate.releaseClaimed();
     }
@@ -187,7 +211,8 @@ export class PhaseDRecoveryScanner {
     signal: AbortSignal | undefined,
     conversationId: string | undefined,
     gate: ConversationOwnershipGate,
-    passes: { receipts: boolean; toolFinalization: boolean } = { receipts: true, toolFinalization: true }
+    passes: { receipts: boolean; toolFinalization: boolean } = { receipts: true, toolFinalization: true },
+    prefetchedActiveTurns?: DomainRow[]
   ): Promise<{
     receipts: number;
     toolResults: number;
@@ -196,7 +221,7 @@ export class PhaseDRecoveryScanner {
     signal?.throwIfAborted();
     const receiptResult = passes.receipts
       ? await this.reconcileReceiptCandidates(signal, conversationId, gate)
-      : { receipts: 0, failed: 0 };
+      : { candidates: 0, receipts: 0, failed: 0 };
     let toolResults = 0;
     let failed = receiptResult.failed;
 
@@ -204,10 +229,13 @@ export class PhaseDRecoveryScanner {
       return { receipts: receiptResult.receipts, toolResults, failed };
     }
 
-    const activeTurns = await listAllDomainRows(this.database, 'Turn', {
-      status: 'active',
-      ...(conversationId === undefined ? {} : { conversation_id: conversationId })
-    });
+    const activeTurns = prefetchedActiveTurns ?? (await batchListAll(this.database, [{
+      domain: 'Turn',
+      where: {
+        status: 'active',
+        ...(conversationId === undefined ? {} : { conversation_id: conversationId })
+      }
+    }]))[0];
     for (const turn of activeTurns) {
       signal?.throwIfAborted();
       const ran = await gate.run(String(turn.conversation_id), async () => {
@@ -230,19 +258,20 @@ export class PhaseDRecoveryScanner {
     signal: AbortSignal | undefined,
     conversationId: string | undefined,
     gate: ConversationOwnershipGate
-  ): Promise<{ receipts: number; failed: number }> {
+  ): Promise<{ candidates: number; receipts: number; failed: number }> {
     let receipts = 0;
     let failed = 0;
     const candidates = await this.database.effectReceiptReconciliationCandidates();
-    for (const candidate of candidates) {
+    if (candidates.length === 0) return { candidates: 0, receipts: 0, failed: 0 };
+    const prefetched = (await this.database.snapshot(candidates.flatMap((candidate) => [
+      DOMAIN_REPOSITORIES.domain('EffectIntent').get(candidate.effectIntentId),
+      DOMAIN_REPOSITORIES.domain('EffectReceipt').get(candidate.effectReceiptId)
+    ]))).snapshot;
+    for (const [index, candidate] of candidates.entries()) {
       signal?.throwIfAborted();
       try {
-        const snapshot = await this.database.snapshot([
-          DOMAIN_REPOSITORIES.domain('EffectIntent').get(candidate.effectIntentId),
-          DOMAIN_REPOSITORIES.domain('EffectReceipt').get(candidate.effectReceiptId)
-        ]);
-        const intent = snapshot.snapshot[0];
-        const receipt = snapshot.snapshot[1];
+        const intent = prefetched[index * 2];
+        const receipt = prefetched[index * 2 + 1];
         if (Array.isArray(intent) || !intent || Array.isArray(receipt) || !receipt) {
           throw new Error(`Effect receipt recovery candidate ${candidate.effectIntentId} lost its immutable facts.`);
         }
@@ -268,16 +297,30 @@ export class PhaseDRecoveryScanner {
         failed += 1;
       }
     }
-    return { receipts, failed };
+    return { candidates: candidates.length, receipts, failed };
   }
 
-  private async scanHangingEffects(signal: AbortSignal | undefined, context: PhaseDScanContext): Promise<PhaseDRecoveryResult> {
+  private async scanHangingEffects(
+    signal: AbortSignal | undefined,
+    context: PhaseDScanContext,
+    prefetchedIntents?: DomainRow[]
+  ): Promise<PhaseDRecoveryResult> {
     const terminal = new Set<string>();
     let scanned = 0;
     let reconciled = 0;
     let unknown = 0;
 
-    const intents = await listAllDomainRows(this.database, 'EffectIntent', { dispatch_state: 'dispatched' });
+    const intents = prefetchedIntents
+      ?? (await batchListAll(this.database, [{ domain: 'EffectIntent', where: { dispatch_state: 'dispatched' } }]))[0];
+    if (intents.length === 0) {
+      return {
+        id: PHASE_D_RECOVERY_EFFECT_INTENT_HANGING,
+        scanned: 0,
+        reconciled: 0,
+        unknown: 0,
+        terminalToolCallIds: []
+      };
+    }
     const eligible: Array<{ intent: DomainRow; conversationId: string | null }> = [];
     for (const intent of intents) {
       signal?.throwIfAborted();
@@ -443,24 +486,54 @@ export class PhaseDRecoveryScanner {
     }
   }
 
-  private async scanUnresolvedFileChanges(signal: AbortSignal | undefined, context: PhaseDScanContext): Promise<PhaseDRecoveryResult> {
-    const pending = await listAllDomainRows(this.database, 'FileChangeSet', { status: 'pending' });
+  private async scanUnresolvedFileChanges(
+    signal: AbortSignal | undefined,
+    context: PhaseDScanContext,
+    prefetchedPending?: DomainRow[]
+  ): Promise<PhaseDRecoveryResult> {
+    const pending = prefetchedPending
+      ?? (await batchListAll(this.database, [{ domain: 'FileChangeSet', where: { status: 'pending' } }]))[0];
+    if (pending.length === 0) {
+      return {
+        id: PHASE_D_RECOVERY_FILE_CHANGE_UNRESOLVED,
+        scanned: 0,
+        reconciled: 0,
+        unknown: 0,
+        terminalToolCallIds: []
+      };
+    }
+    const callSnapshot = (await this.database.snapshot(pending.map((changeSet) =>
+      DOMAIN_REPOSITORIES.domain('ToolCall').get(String(changeSet.tool_call_id))
+    ))).snapshot;
+    const turnIds = [...new Set(callSnapshot
+      .filter((row): row is DomainRow => Boolean(row) && !Array.isArray(row))
+      .map((row) => String(row.turn_id)))];
+    const turnSnapshot = turnIds.length === 0
+      ? []
+      : (await this.database.snapshot(turnIds.map((turnId) =>
+          DOMAIN_REPOSITORIES.domain('Turn').get(turnId)
+        ))).snapshot;
+    const turnById = new Map<string, DomainRow>();
+    for (const [index, turnId] of turnIds.entries()) {
+      const turn = turnSnapshot[index];
+      if (turn && !Array.isArray(turn)) turnById.set(turnId, turn);
+    }
     const ordered: Array<{ changeSet: DomainRow; turnId: string; conversationId: string; callSeq: bigint }> = [];
-    for (const changeSet of pending) {
+    for (const [index, changeSet] of pending.entries()) {
       signal?.throwIfAborted();
       try {
-        const calls = await this.list('ToolCall', { id: changeSet.tool_call_id }, 1);
-        if (calls.length !== 1) throw new Error(`Pending FileChangeSet ${String(changeSet.id)} has no ToolCall.`);
-        const turnId = String(calls[0].turn_id);
-        const turns = await this.list('Turn', { id: turnId }, 1);
-        if (turns.length !== 1) throw new Error(`Pending FileChangeSet ${String(changeSet.id)} has no Turn.`);
-        const changeConversationId = String(turns[0].conversation_id);
+        const call = callSnapshot[index];
+        if (!call || Array.isArray(call)) throw new Error(`Pending FileChangeSet ${String(changeSet.id)} has no ToolCall.`);
+        const turnId = String(call.turn_id);
+        const turn = turnById.get(turnId);
+        if (!turn) throw new Error(`Pending FileChangeSet ${String(changeSet.id)} has no Turn.`);
+        const changeConversationId = String(turn.conversation_id);
         if (context.conversationId !== undefined && changeConversationId !== context.conversationId) continue;
         ordered.push({
           changeSet,
           turnId,
           conversationId: changeConversationId,
-          callSeq: requirePositiveBigInt(calls[0].call_seq, 'ToolCall.call_seq')
+          callSeq: requirePositiveBigInt(call.call_seq, 'ToolCall.call_seq')
         });
       } catch (error) {
         signal?.throwIfAborted();
@@ -541,40 +614,53 @@ export class PhaseDRecoveryScanner {
    */
   public async deadHostEffectsForTurn(turnIdInput: string, selfHostBootId: string): Promise<DeadHostTurnEffects> {
     const turnId = requireText(turnIdInput, 'turnId');
-    const executing = await listAllDomainRows(this.database, 'ToolCall', { turn_id: turnId, status: 'executing' });
+    const [executing] = await batchListAll(this.database, [
+      { domain: 'ToolCall', where: { turn_id: turnId, status: 'executing' } }
+    ]);
+    if (executing.length === 0) return { state: 'none', receiptEffectIntentIds: [] };
     const hosts = new Set<string>();
     const dispatched: string[] = [];
     const receipted: string[] = [];
     const spawns: string[] = [];
     let cancelInFlight = false;
-    for (const call of executing) {
-      const operations = await listAllDomainRows(this.database, 'Operation', { tool_call_id: String(call.id) });
-      for (const operation of operations) {
-        if (isTerminalOperationOutcome(operation.status)) continue;
-        const attempts = await listAllDomainRows(this.database, 'Attempt', { operation_id: String(operation.id) });
-        for (const attempt of attempts) {
-          const intents = await this.list('EffectIntent', { attempt_id: attempt.id }, 2);
-          for (const intent of intents) {
-            const child = intent.effect_kind === 'subagent_spawn' || intent.effect_kind === 'subagent_cancel';
-            if (intent.dispatch_state === 'receipt_written') {
-              // A child wait is closed by the ordinary stop path; its spawn already happened.
-              if (!child) receipted.push(String(intent.id));
-              continue;
-            }
-            if (intent.dispatch_state !== 'dispatched') continue;
-            if (child) {
-              if (intent.effect_kind === 'subagent_spawn') spawns.push(String(intent.id));
-              else cancelInFlight = true;
-              continue;
-            }
-            const fence = await this.effects.readEffectDispatchFence(String(intent.id));
-            // Without a recorded dispatch Host nothing can prove that the work stopped.
-            if (!fence) return { state: 'live', hostBootIds: [] };
-            if (fence.hostBootId === selfHostBootId) return { state: 'live', hostBootIds: [fence.hostBootId] };
-            hosts.add(fence.hostBootId);
-            dispatched.push(String(intent.id));
-          }
+    const operationsByCall = await batchListAll(this.database, executing.map((call) => ({
+      domain: 'Operation',
+      where: { tool_call_id: String(call.id) }
+    })));
+    const openOperations = operationsByCall.flat().filter((operation) => !isTerminalOperationOutcome(operation.status));
+    const attemptsByOperation = openOperations.length === 0
+      ? []
+      : await batchListAll(this.database, openOperations.map((operation) => ({
+          domain: 'Attempt',
+          where: { operation_id: String(operation.id) }
+        })));
+    const allAttempts = attemptsByOperation.flat();
+    const intentsByAttempt = allAttempts.length === 0
+      ? []
+      : (await this.database.snapshot(allAttempts.map((attempt) =>
+          DOMAIN_REPOSITORIES.domain('EffectIntent').list({ where: { attempt_id: attempt.id }, limit: 2 })
+        ))).snapshot;
+    for (const intentRows of intentsByAttempt) {
+      if (!Array.isArray(intentRows)) throw new TypeError('EffectIntent list did not return rows.');
+      for (const intent of intentRows) {
+        const child = intent.effect_kind === 'subagent_spawn' || intent.effect_kind === 'subagent_cancel';
+        if (intent.dispatch_state === 'receipt_written') {
+          // A child wait is closed by the ordinary stop path; its spawn already happened.
+          if (!child) receipted.push(String(intent.id));
+          continue;
         }
+        if (intent.dispatch_state !== 'dispatched') continue;
+        if (child) {
+          if (intent.effect_kind === 'subagent_spawn') spawns.push(String(intent.id));
+          else cancelInFlight = true;
+          continue;
+        }
+        const fence = await this.effects.readEffectDispatchFence(String(intent.id));
+        // Without a recorded dispatch Host nothing can prove that the work stopped.
+        if (!fence) return { state: 'live', hostBootIds: [] };
+        if (fence.hostBootId === selfHostBootId) return { state: 'live', hostBootIds: [fence.hostBootId] };
+        hosts.add(fence.hostBootId);
+        dispatched.push(String(intent.id));
       }
     }
     if (cancelInFlight) return { state: 'unsupported' };
@@ -753,4 +839,30 @@ export class PhaseDRecoveryScanner {
 function requireText(value: unknown, label: string): string {
   if (typeof value !== 'string' || value.length === 0) throw new TypeError(`${label} must be a non-empty string.`);
   return value;
+}
+
+async function batchListAll(
+  database: RuntimeDatabase,
+  specs: ReadonlyArray<{ domain: string; where?: DomainRow }>
+): Promise<DomainRow[][]> {
+  if (specs.length === 0) return [];
+  const reads = specs.map(({ domain, where }) =>
+    DOMAIN_REPOSITORIES.domain(domain).list({
+      ...(where && Object.keys(where).length > 0 ? { where } : {}),
+      orderBy: { column: domain === 'ModelRequest' ? 'request_seq' : 'id', direction: 'asc' },
+      limit: SNAPSHOT_BATCH_PAGE_SIZE
+    })
+  );
+  const { snapshot } = await database.snapshot(reads);
+  const results: DomainRow[][] = [];
+  for (let index = 0; index < specs.length; index += 1) {
+    const page = snapshot[index];
+    if (!Array.isArray(page)) throw new TypeError(`${specs[index]!.domain} list did not return rows.`);
+    if (page.length < SNAPSHOT_BATCH_PAGE_SIZE) {
+      results.push(page);
+    } else {
+      results.push(await listAllDomainRows(database, specs[index]!.domain, specs[index]!.where ?? {}));
+    }
+  }
+  return results;
 }

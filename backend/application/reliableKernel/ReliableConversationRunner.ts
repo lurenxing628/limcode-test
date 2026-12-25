@@ -242,6 +242,8 @@ export class ReliableConversationRunner {
   private readonly localAdmissionRecoveryFailures = new Map<string, number>();
   private readonly interruptCancellationSignaled = new Set<string>();
   private externalWakeTimer: NodeJS.Timeout | undefined;
+  private unsubscribeExternalVersion: (() => void) | undefined;
+  private observedExternalDataVersion: string | undefined;
   private externalWakePollInFlight = false;
   private externalWakeTask: Promise<void> | undefined;
   private localWakeRequested = false;
@@ -1689,6 +1691,7 @@ export class ReliableConversationRunner {
     this.disposed = true;
     this.unheldScanRequested = false;
     this.unsubscribeCommit();
+    this.releaseExternalVersionSubscription();
     if (this.externalWakeTimer) clearTimeout(this.externalWakeTimer);
     this.externalWakeTimer = undefined;
     if (this.unheldScanTimer) clearTimeout(this.unheldScanTimer);
@@ -2241,29 +2244,105 @@ export class ReliableConversationRunner {
         waitingContextHandleUpgrade: slot.waitingContextHandleUpgrade,
         childDeadlineAt: slot.waitingChildDeadlineAt
       });
-      this.ensureExternalWakePolling();
     }
+    this.ensureExternalWakePolling();
+  }
+
+  private releaseExternalVersionSubscription(): void {
+    if (!this.unsubscribeExternalVersion) return;
+    const unsubscribe = this.unsubscribeExternalVersion;
+    this.unsubscribeExternalVersion = undefined;
+    unsubscribe();
   }
 
   private ensureExternalWakePolling(): void {
-    if (
-      this.disposed
-      || (this.active.size === 0 && this.waitingOwned.size === 0 && this.deferredRecovery.size === 0
-        && this.pendingLeaseHandBacks.size === 0)
-      || this.externalWakeTimer
-    ) return;
+    const hasActiveOrWaiting = this.active.size > 0 || this.waitingOwned.size > 0;
+    const hasDeferredWork = this.deferredRecovery.size > 0 || this.pendingLeaseHandBacks.size > 0;
+    if (this.disposed || (!hasActiveOrWaiting && !hasDeferredWork)) {
+      this.releaseExternalVersionSubscription();
+      if (this.externalWakeTimer) clearTimeout(this.externalWakeTimer);
+      this.externalWakeTimer = undefined;
+      return;
+    }
+    if (hasActiveOrWaiting && typeof this.application.database.subscribeExternalDataVersion === 'function') {
+      if (this.externalWakeTimer) {
+        clearTimeout(this.externalWakeTimer);
+        this.externalWakeTimer = undefined;
+      }
+      if (!this.unsubscribeExternalVersion) {
+        this.unsubscribeExternalVersion = this.application.database.subscribeExternalDataVersion(
+          (version) => {
+            this.onObservedExternalDataVersion(version);
+          },
+          {
+            pollIntervalMs: EXTERNAL_WAKE_POLL_MS,
+            onError: (error) => {
+              if (this.disposed) return;
+              const waiting = this.waitingOwned.values().next().value as WaitingOwnedTurn | undefined;
+              const deferred = this.deferredRecovery.values().next().value as DeferredRecoveryTurn | undefined;
+              const first = waiting ?? deferred;
+              this.onError(error, {
+                operation: waiting ? 'watch-external' : 'watch-recovery',
+                conversationId: first?.conversationId ?? 'unknown',
+                ...(first ? { turnId: first.turnId } : {})
+              });
+            }
+          }
+        );
+      }
+      return;
+    }
+    this.releaseExternalVersionSubscription();
+    if (this.externalWakeTimer) return;
     this.externalWakeTimer = setTimeout(() => {
       this.externalWakeTimer = undefined;
-      const task = this.pollExternalWakes();
-      this.externalWakeTask = task;
-      void task.finally(() => {
-        if (this.externalWakeTask === task) this.externalWakeTask = undefined;
-      }).catch(() => undefined);
+      this.triggerExternalWakePoll(undefined);
     }, EXTERNAL_WAKE_POLL_MS);
     this.externalWakeTimer.unref();
   }
 
-  private async pollExternalWakes(): Promise<void> {
+  private onObservedExternalDataVersion(version: string): void {
+    if (this.disposed) return;
+    this.observedExternalDataVersion = version;
+    if (!this.externalWakeNeedsPollForVersion(version)) return;
+    this.triggerExternalWakePoll(version);
+  }
+
+  private externalWakeNeedsPollForVersion(version: string): boolean {
+    if (this.deferredRecovery.size > 0 || this.pendingLeaseHandBacks.size > 0) return true;
+    if (this.active.size > 0) {
+      if (
+        this.localCancellationCheckNeeded
+        || this.uncheckedCancellationTurns.size > 0
+        || version !== this.cancellationCheckExternalDataVersion
+      ) return true;
+    }
+    if (this.waitingOwned.size > 0) {
+      if (this.localWakeRequested) return true;
+      const now = Date.now();
+      for (const waiting of this.waitingOwned.values()) {
+        if (waiting.externalDataVersion !== version) return true;
+        if (
+          this.takeoverIncludesChildExecutions
+          && waiting.childDeadlineAt !== undefined
+          && waiting.childDeadlineAt <= now
+          && (waiting.childDeadlineRetryAt === undefined || waiting.childDeadlineRetryAt <= now)
+        ) return true;
+      }
+    }
+    return false;
+  }
+
+  private triggerExternalWakePoll(observedExternalVersion: string | undefined): void {
+    if (this.disposed || this.externalWakePollInFlight) return;
+    const task = this.pollExternalWakes(observedExternalVersion);
+    this.externalWakeTask = task;
+    void task.finally(() => {
+      if (this.externalWakeTask === task) this.externalWakeTask = undefined;
+    }).catch(() => undefined);
+  }
+
+  private async pollExternalWakes(observedExternalVersion?: string): Promise<void> {
     if (
       this.disposed
       || this.externalWakePollInFlight
@@ -2275,7 +2354,7 @@ export class ReliableConversationRunner {
     try {
       const ownership = new Map<string, ConversationRuntimeEligibleClaimResult>();
       const externalVersion = (this.active.size > 0 || this.waitingOwned.size > 0)
-        ? await this.application.database.externalDataVersion()
+        ? (observedExternalVersion ?? await this.application.database.externalDataVersion())
         : undefined;
       if (this.disposed) return;
       if (this.active.size > 0) {
@@ -2438,6 +2517,16 @@ export class ReliableConversationRunner {
     } finally {
       this.externalWakePollInFlight = false;
       this.ensureExternalWakePolling();
+      if (
+        !this.disposed
+        && this.unsubscribeExternalVersion
+        && this.observedExternalDataVersion !== undefined
+        && observedExternalVersion !== undefined
+        && this.observedExternalDataVersion !== observedExternalVersion
+        && this.externalWakeNeedsPollForVersion(this.observedExternalDataVersion)
+      ) {
+        this.triggerExternalWakePoll(this.observedExternalDataVersion);
+      }
     }
   }
 

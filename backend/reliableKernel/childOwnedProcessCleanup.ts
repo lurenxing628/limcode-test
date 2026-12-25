@@ -31,7 +31,9 @@ export class ChildOwnedProcessCleanupControlPlane {
   private materializationDirty = true;
   private pollingNeeded = false;
   private externalDataVersion: string | undefined;
+  private pendingExternalDataVersion: string | undefined;
   private externalTimer: ReturnType<typeof setTimeout> | undefined;
+  private unsubscribeExternalVersion: (() => void) | undefined;
   private readonly unsubscribeCommit: () => void;
 
   public constructor(
@@ -138,6 +140,12 @@ export class ChildOwnedProcessCleanupControlPlane {
   public async dispose(): Promise<void> {
     this.closing = true;
     this.unsubscribeCommit();
+    this.pendingExternalDataVersion = undefined;
+    if (this.unsubscribeExternalVersion) {
+      const unsubscribe = this.unsubscribeExternalVersion;
+      this.unsubscribeExternalVersion = undefined;
+      unsubscribe();
+    }
     this.cancelScheduledPoll();
     if (this.externalTimer) clearTimeout(this.externalTimer);
     this.externalTimer = undefined;
@@ -167,7 +175,18 @@ export class ChildOwnedProcessCleanupControlPlane {
   }
 
   private scheduleExternalChangePoll(): void {
-    if (!this.started || this.closing || this.externalTimer) return;
+    if (!this.started || this.closing) return;
+    if (typeof this.database.subscribeExternalDataVersion === 'function') {
+      if (this.unsubscribeExternalVersion) return;
+      this.unsubscribeExternalVersion = this.database.subscribeExternalDataVersion(
+        (version) => {
+          this.handleObservedExternalDataVersion(version);
+        },
+        { pollIntervalMs: EXTERNAL_CHANGE_POLL_MS }
+      );
+      return;
+    }
+    if (this.externalTimer) return;
     this.externalTimer = setTimeout(() => {
       this.externalTimer = undefined;
       const task = this.pollExternalChanges();
@@ -180,12 +199,34 @@ export class ChildOwnedProcessCleanupControlPlane {
     this.externalTimer.unref?.();
   }
 
-  private async pollExternalChanges(): Promise<void> {
-    const version = await this.database.externalDataVersion();
+  private handleObservedExternalDataVersion(version: string): void {
+    if (this.closing || version === this.externalDataVersion) return;
+    if (this.externalPollTask) {
+      this.pendingExternalDataVersion = version;
+      return;
+    }
+    const task = this.applyExternalDataVersion(version);
+    this.externalPollTask = task;
+    void task.catch(() => undefined).finally(() => {
+      if (this.externalPollTask === task) this.externalPollTask = undefined;
+      const pending = this.pendingExternalDataVersion;
+      this.pendingExternalDataVersion = undefined;
+      if (!this.closing && pending !== undefined && pending !== this.externalDataVersion) {
+        this.handleObservedExternalDataVersion(pending);
+      }
+    });
+  }
+
+  private async applyExternalDataVersion(version: string): Promise<void> {
     if (this.closing || version === this.externalDataVersion) return;
     this.materializationDirty = true;
     await this.reconcile();
     if (!this.closing) this.externalDataVersion = version;
+  }
+
+  private async pollExternalChanges(): Promise<void> {
+    const version = await this.database.externalDataVersion();
+    await this.applyExternalDataVersion(version);
   }
 
   private async materializeCleanupRows(): Promise<void> {
@@ -231,10 +272,31 @@ export class ChildOwnedProcessCleanupControlPlane {
 
   private async convergeCleanupRows(): Promise<boolean> {
     if (this.closing) return false;
-    const rows = (await Promise.all([
-      listAllDomainRows(this.database, 'ChildInterruptionProcessCleanup', { state: 'pending' }),
-      listAllDomainRows(this.database, 'ChildInterruptionProcessCleanup', { state: 'stop_requested' })
-    ])).flat();
+    const { snapshot } = await this.database.snapshot([
+      DOMAIN_REPOSITORIES.domain('ChildInterruptionProcessCleanup').list({
+        where: { state: 'pending' },
+        orderBy: { column: 'id', direction: 'asc' },
+        limit: 1000
+      }),
+      DOMAIN_REPOSITORIES.domain('ChildInterruptionProcessCleanup').list({
+        where: { state: 'stop_requested' },
+        orderBy: { column: 'id', direction: 'asc' },
+        limit: 1000
+      })
+    ]);
+    const pendingPage = snapshot[0];
+    const stopRequestedPage = snapshot[1];
+    if (!Array.isArray(pendingPage) || !Array.isArray(stopRequestedPage)) {
+      throw new TypeError('ChildInterruptionProcessCleanup list did not return rows.');
+    }
+    const rows = [
+      ...(pendingPage.length < 1000
+        ? pendingPage
+        : await listAllDomainRows(this.database, 'ChildInterruptionProcessCleanup', { state: 'pending' })),
+      ...(stopRequestedPage.length < 1000
+        ? stopRequestedPage
+        : await listAllDomainRows(this.database, 'ChildInterruptionProcessCleanup', { state: 'stop_requested' }))
+    ];
     let pollingNeeded = false;
     for (const row of rows) {
       if (this.closing) return false;

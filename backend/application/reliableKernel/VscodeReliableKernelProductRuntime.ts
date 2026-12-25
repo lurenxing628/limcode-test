@@ -213,7 +213,12 @@ export class VscodeReliableKernelProductRuntime {
         await this.application.refreshExternalRuntimeWork();
         this.conversations.recoverUnheldTurns();
       },
-      { onError: (error) => console.error('[LimCode] 跨宿主 Runtime 同步失败。', error) }
+      {
+        ...(typeof this.application.database.subscribeExternalDataVersion === 'function'
+          ? { subscribe: (listener, options) => this.application.database.subscribeExternalDataVersion(listener, options) }
+          : {}),
+        onError: (error) => console.error('[LimCode] 跨宿主 Runtime 同步失败。', error)
+      }
     );
     this.application.database.onClose(failure => {
       if (!failure || this.closing) return;

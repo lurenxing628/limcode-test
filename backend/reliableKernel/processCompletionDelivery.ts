@@ -133,6 +133,8 @@ export class ProcessCompletionDeliveryControlPlane {
   /** Deliveries whose commit left them waiting for a Turn of their own since the last scan began. */
   private readonly deliveriesAwaitingTurn = new Set<string>();
   private externalDataVersion: string | undefined;
+  private observedExternalDataVersion: string | undefined;
+  private unsubscribeExternalVersion: (() => void) | undefined;
   private readonly unsubscribeCommit: () => void;
 
   public constructor(
@@ -210,6 +212,7 @@ export class ProcessCompletionDeliveryControlPlane {
     }).finally(() => {
       if (this.startPromise === task) this.startPromise = undefined;
       // A startup read/scan failure must not prevent the durable outbox's next retry.
+      this.ensureExternalVersionSubscription();
       if (!this.closing && !this.loopPromise) this.loopPromise = this.runLoop();
     });
     this.startPromise = task;
@@ -283,8 +286,38 @@ export class ProcessCompletionDeliveryControlPlane {
     this.closing = true;
     this.started = false;
     this.unsubscribeCommit();
+    if (this.unsubscribeExternalVersion) {
+      const unsubscribe = this.unsubscribeExternalVersion;
+      this.unsubscribeExternalVersion = undefined;
+      unsubscribe();
+    }
+    this.observedExternalDataVersion = undefined;
     for (const wake of [...this.loopWakeups]) wake();
     await Promise.allSettled([this.startPromise, this.loopPromise, this.scanPromise]);
+  }
+
+  private ensureExternalVersionSubscription(): void {
+    if (this.closing || this.unsubscribeExternalVersion) return;
+    if (typeof this.database.subscribeExternalDataVersion !== 'function') return;
+    this.unsubscribeExternalVersion = this.database.subscribeExternalDataVersion(
+      (version) => {
+        if (this.closing) return;
+        this.observedExternalDataVersion = version;
+        if (version !== this.externalDataVersion) {
+          for (const wake of [...this.loopWakeups]) wake();
+        }
+      },
+      {
+        pollIntervalMs: this.scanIntervalMs,
+        onError: (error) => {
+          if (this.closing) return;
+          this.retryPollingNeeded = true;
+          this.retryNotBefore = Date.now() + this.scanIntervalMs;
+          this.reportError('scan', 'level-trigger', error);
+          for (const wake of [...this.loopWakeups]) wake();
+        }
+      }
+    );
   }
 
   private requestScan(): void {
@@ -301,9 +334,14 @@ export class ProcessCompletionDeliveryControlPlane {
       try {
         let version: string | undefined;
         if (!this.scanRequested && !this.retryPollingNeeded) {
-          version = await this.database.externalDataVersion();
-          if (this.closing) return;
-          if (version === this.externalDataVersion) continue;
+          if (this.unsubscribeExternalVersion) {
+            version = this.observedExternalDataVersion;
+            if (version === undefined || version === this.externalDataVersion) continue;
+          } else {
+            version = await this.database.externalDataVersion();
+            if (this.closing) return;
+            if (version === this.externalDataVersion) continue;
+          }
         }
         await this.scanNow();
         if (this.closing) return;
@@ -318,7 +356,13 @@ export class ProcessCompletionDeliveryControlPlane {
   }
 
   private waitForScan(): Promise<void> {
-    if (this.closing || (this.scanRequested && Date.now() >= this.retryNotBefore)) return Promise.resolve();
+    const hasPendingExternalVersion = this.unsubscribeExternalVersion !== undefined
+      && this.observedExternalDataVersion !== undefined
+      && this.observedExternalDataVersion !== this.externalDataVersion;
+    if (
+      this.closing
+      || ((this.scanRequested || hasPendingExternalVersion) && Date.now() >= this.retryNotBefore)
+    ) return Promise.resolve();
     return new Promise((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
@@ -329,8 +373,13 @@ export class ProcessCompletionDeliveryControlPlane {
         this.loopWakeups.delete(finish);
         resolve();
       };
-      timer = setTimeout(finish, Math.max(this.scanIntervalMs, this.retryNotBefore - Date.now()));
-      timer.unref?.();
+      // When subscribed to the shared external-version hub and idle (no retry polling or backoff),
+      // sleep without an independent periodic timer; local commits and external version changes wake us.
+      const needsTimer = !this.unsubscribeExternalVersion || this.retryPollingNeeded || Date.now() < this.retryNotBefore;
+      if (needsTimer) {
+        timer = setTimeout(finish, Math.max(this.scanIntervalMs, this.retryNotBefore - Date.now()));
+        timer.unref?.();
+      }
       this.loopWakeups.add(finish);
     });
   }
@@ -359,12 +408,40 @@ export class ProcessCompletionDeliveryControlPlane {
     // own. Its wake may still back off from polling that Turn; that backoff no longer applies.
     const awaitingTurn = new Set(this.deliveriesAwaitingTurn);
     this.deliveriesAwaitingTurn.clear();
+    let snapshotClean = false;
     try {
-    report.wakesCreated += await this.ensureRecoverableDeliveryWakes(gate);
-    const dispatches = [
-      ...await listAllDomainRows(this.database, 'ProcessCompletionDispatch', { state: 'pending' }),
-      ...await listAllDomainRows(this.database, 'ProcessCompletionDispatch', { state: 'claimed' })
-    ];
+    // Batch all 6 initial outbox scans into one consistent SQLite read snapshot. When all 6 are
+    // empty, the entire scan completes in 1 IPC without re-checking hasOutstandingOutboxWork.
+    const [
+      pendingDeliveries,
+      unhandledLinks,
+      pendingDispatches,
+      claimedDispatches,
+      pendingWakes,
+      claimedWakes
+    ] = await this.batchListAll([
+      { domain: 'RuntimeDelivery', where: { state: 'pending' } },
+      { domain: 'RuntimeDeliveryInputLink', where: { handled_at: null } },
+      { domain: 'ProcessCompletionDispatch', where: { state: 'pending' } },
+      { domain: 'ProcessCompletionDispatch', where: { state: 'claimed' } },
+      { domain: 'RuntimeDeliveryWake', where: { state: 'pending' } },
+      { domain: 'RuntimeDeliveryWake', where: { state: 'claimed' } }
+    ]);
+    if (
+      pendingDeliveries.length === 0
+      && unhandledLinks.length === 0
+      && pendingDispatches.length === 0
+      && claimedDispatches.length === 0
+      && pendingWakes.length === 0
+      && claimedWakes.length === 0
+    ) {
+      snapshotClean = true;
+    } else {
+    report.wakesCreated += await this.ensureRecoverableDeliveryWakes(gate, {
+      pending: pendingDeliveries,
+      unhandledLinks
+    });
+    const dispatches = [...pendingDispatches, ...claimedDispatches];
     report.receiptsScanned = dispatches.length;
     for (const dispatch of dispatches) {
       if (this.closing) break;
@@ -396,11 +473,15 @@ export class ProcessCompletionDeliveryControlPlane {
     }
 
     // Only the owning Host dispatches, so ownership is settled before the send order is read.
+    // Re-read wakes if earlier steps created or mutated any wake/delivery rows.
+    const wakes = (report.wakesCreated > 0 || dispatches.length > 0 || pendingDeliveries.length > 0 || unhandledLinks.length > 0)
+      ? (await this.batchListAll([
+          { domain: 'RuntimeDeliveryWake', where: { state: 'pending' } },
+          { domain: 'RuntimeDeliveryWake', where: { state: 'claimed' } }
+        ])).flat()
+      : [...pendingWakes, ...claimedWakes];
     const ownedWakes: Array<{ wake: DomainRow; wakeId: string; delivery: DomainRow | null; targetConversationId: string | null }> = [];
-    for (const wake of [
-      ...await listAllDomainRows(this.database, 'RuntimeDeliveryWake', { state: 'pending' }),
-      ...await listAllDomainRows(this.database, 'RuntimeDeliveryWake', { state: 'claimed' })
-    ]) {
+    for (const wake of wakes) {
       if (this.closing) break;
       const wakeId = requirePhaseFId(wake.id, 'RuntimeDeliveryWake.id');
       try {
@@ -453,10 +534,11 @@ export class ProcessCompletionDeliveryControlPlane {
         this.reportError('wake', wakeId, error);
       }
     }
+    }
     } finally {
       await gate.releaseClaimed();
     }
-    this.retryPollingNeeded = !this.closing && await this.hasOutstandingOutboxWork(waitingWakeIds);
+    this.retryPollingNeeded = !this.closing && !snapshotClean && await this.hasOutstandingOutboxWork(waitingWakeIds);
     return report;
   }
 
@@ -821,11 +903,17 @@ export class ProcessCompletionDeliveryControlPlane {
     return { delivery, wake, deliveryCreated, wakeCreated };
   }
 
-  private async ensureRecoverableDeliveryWakes(gate: ConversationOwnershipGate): Promise<number> {
-    const pending = await listAllDomainRows(this.database, 'RuntimeDelivery', { state: 'pending' });
-    const unhandledLinks = await listAllDomainRows(this.database, 'RuntimeDeliveryInputLink', {
-      handled_at: null
-    });
+  private async ensureRecoverableDeliveryWakes(
+    gate: ConversationOwnershipGate,
+    prefetched?: { pending: DomainRow[]; unhandledLinks: DomainRow[] }
+  ): Promise<number> {
+    const [pending, unhandledLinks] = prefetched
+      ? [prefetched.pending, prefetched.unhandledLinks]
+      : await this.batchListAll([
+          { domain: 'RuntimeDelivery', where: { state: 'pending' } },
+          { domain: 'RuntimeDeliveryInputLink', where: { handled_at: null } }
+        ]);
+    if (pending.length === 0 && unhandledLinks.length === 0) return 0;
     const byId = new Map<string, DomainRow>();
     for (const delivery of pending) byId.set(requirePhaseFId(delivery.id, 'RuntimeDelivery.id'), delivery);
     for (const link of unhandledLinks) {
@@ -1405,6 +1493,29 @@ export class ProcessCompletionDeliveryControlPlane {
       sourceTurnId: requirePhaseFId(payload.sourceTurnId, 'process completion payload.sourceTurnId'),
       conversationId: requirePhaseFId(payload.conversationId, 'process completion payload.conversationId')
     };
+  }
+
+  private async batchListAll(
+    specs: ReadonlyArray<{ domain: string; where?: DomainRow }>
+  ): Promise<DomainRow[][]> {
+    if (specs.length === 0) return [];
+    const reads = specs.map(({ domain, where }) =>
+      DOMAIN_REPOSITORIES.domain(domain).list({
+        ...(where && Object.keys(where).length > 0 ? { where } : {}),
+        orderBy: { column: domain === 'ModelRequest' ? 'request_seq' : 'id', direction: 'asc' },
+        limit: 1000
+      })
+    );
+    const { snapshot } = await this.database.snapshot(reads);
+    const results: DomainRow[][] = [];
+    for (let index = 0; index < specs.length; index += 1) {
+      const page = snapshot[index];
+      if (!Array.isArray(page)) throw new TypeError(`${specs[index]!.domain} list did not return rows.`);
+      results.push(page.length < 1000
+        ? page
+        : await listAllDomainRows(this.database, specs[index]!.domain, specs[index]!.where ?? {}));
+    }
+    return results;
   }
 
   private async maybeGet(domain: string, id: string): Promise<DomainRow | null> {

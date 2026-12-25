@@ -255,6 +255,8 @@ export class ReliableChildAgentCoordinator {
   private conversationRecovery: ((conversationId: string) => Promise<void>) | undefined;
   private recoveryPollInFlight = false;
   private recoveryPollTask: Promise<void> | undefined;
+  private unsubscribeExternalVersion: (() => void) | undefined;
+  private observedExternalDataVersion: string | undefined;
   private localCancellationCheckNeeded = false;
   private cancellationCheckExternalDataVersion: string | undefined;
   private readonly uncheckedCancellationTurns = new Set<string>();
@@ -1201,6 +1203,7 @@ export class ReliableChildAgentCoordinator {
   public dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
     this.disposing = true;
+    this.releaseExternalVersionSubscription();
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
     this.recoveryTimer = undefined;
     this.waitingOwned.clear();
@@ -1221,6 +1224,7 @@ export class ReliableChildAgentCoordinator {
   public async quiesce(reason: ExecutionHandoffError): Promise<void> {
     this.handoff = reason;
     this.startupAbort.abort(reason);
+    this.releaseExternalVersionSubscription();
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
     this.recoveryTimer = undefined;
     this.waitingOwned.clear();
@@ -1810,34 +1814,109 @@ export class ReliableChildAgentCoordinator {
     this.triggerRecoveryPass();
   }
 
+  private releaseExternalVersionSubscription(): void {
+    if (!this.unsubscribeExternalVersion) return;
+    const unsubscribe = this.unsubscribeExternalVersion;
+    this.unsubscribeExternalVersion = undefined;
+    unsubscribe();
+  }
+
   private ensureRecoveryPolling(): void {
-    if (
-      this.disposing
-      || this.handoff
-      || (!this.recoveryPollingNeeded && this.activeTurns.size === 0 && this.waitingOwned.size === 0)
-      || this.recoveryTimer
-    ) return;
+    const needsPolling = this.recoveryPollingNeeded || this.activeTurns.size > 0 || this.waitingOwned.size > 0;
+    if (this.disposing || this.handoff || !needsPolling) {
+      this.releaseExternalVersionSubscription();
+      if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = undefined;
+      return;
+    }
+    if (typeof this.dependencies.database.subscribeExternalDataVersion === 'function') {
+      if (this.recoveryTimer) {
+        clearTimeout(this.recoveryTimer);
+        this.recoveryTimer = undefined;
+      }
+      if (!this.unsubscribeExternalVersion) {
+        this.unsubscribeExternalVersion = this.dependencies.database.subscribeExternalDataVersion(
+          (version) => {
+            this.onObservedExternalDataVersion(version);
+          },
+          {
+            pollIntervalMs: CHILD_WAKE_POLL_MS,
+            onError: (error) => {
+              if (this.disposing || this.handoff) return;
+              this.reportError(error, 'wake-poll');
+              this.triggerRecoveryPass();
+            }
+          }
+        );
+      }
+      return;
+    }
+    if (this.recoveryTimer) return;
     this.recoveryTimer = setTimeout(() => {
       this.recoveryTimer = undefined;
-      const task = this.pollChildWakes();
-      this.recoveryPollTask = task;
-      void task.catch((error) => {
-        if (this.disposing || this.handoff) return;
-        this.reportError(error, 'wake-poll');
-        this.triggerRecoveryPass();
-      }).finally(() => {
-        if (this.recoveryPollTask === task) this.recoveryPollTask = undefined;
-      });
+      this.triggerChildWakePoll(undefined);
     }, CHILD_WAKE_POLL_MS);
     this.recoveryTimer.unref?.();
   }
 
-  private async pollChildWakes(): Promise<void> {
+  private onObservedExternalDataVersion(version: string): void {
+    if (this.disposing || this.handoff) return;
+    this.observedExternalDataVersion = version;
+    if (!this.childWakeNeedsPollForVersion(version)) return;
+    this.triggerChildWakePoll(version);
+  }
+
+  private childWakeNeedsPollForVersion(version: string): boolean {
+    if (this.activeTurns.size > 0) {
+      if (
+        this.localCancellationCheckNeeded
+        || this.uncheckedCancellationTurns.size > 0
+        || version !== this.cancellationCheckExternalDataVersion
+      ) return true;
+    }
+    const now = Date.now();
+    if (this.waitingOwned.size > 0) {
+      for (const [turnId, waiting] of this.waitingOwned) {
+        if (this.activeTurns.has(turnId)) continue;
+        if (waiting.pendingQuestionNotifyRetryAt !== undefined && now >= waiting.pendingQuestionNotifyRetryAt) return true;
+        if (waiting.contextHandleUpgradeConversationId && now >= (waiting.nextWakeAt ?? 0)) return true;
+        if (waiting.externalDataVersion !== version || now >= (waiting.nextWakeAt ?? Infinity)) return true;
+        if (
+          this.conversationRecovery
+          && (waiting.deadlineReadPending || (waiting.childDeadlineAt !== undefined && waiting.childDeadlineAt <= now))
+          && now >= (waiting.deadlineRetryAt ?? 0)
+        ) return true;
+      }
+    }
+    if (this.recoveryPollingNeeded) {
+      if (
+        this.recoveryObservedDataVersion === undefined
+        || (version !== this.recoveryObservedDataVersion && now >= this.recoveryChangeScanAt)
+        || now >= this.recoverySafetyScanAt
+      ) return true;
+    }
+    return false;
+  }
+
+  private triggerChildWakePoll(observedExternalVersion: string | undefined): void {
+    if (this.disposing || this.handoff || this.recoveryPollInFlight) return;
+    const task = this.pollChildWakes(observedExternalVersion);
+    this.recoveryPollTask = task;
+    void task.catch((error) => {
+      if (this.disposing || this.handoff) return;
+      this.reportError(error, 'wake-poll');
+      this.triggerRecoveryPass();
+    }).finally(() => {
+      if (this.recoveryPollTask === task) this.recoveryPollTask = undefined;
+    });
+  }
+
+  private async pollChildWakes(observedExternalVersion?: string): Promise<void> {
     if (this.disposing || this.handoff || this.recoveryPollInFlight) return;
     this.recoveryPollInFlight = true;
     try {
       const externalVersion = (this.activeTurns.size > 0 || this.waitingOwned.size > 0)
-        ? await this.dependencies.database.externalDataVersion()
+        ? (observedExternalVersion ?? await this.dependencies.database.externalDataVersion())
         : undefined;
       if (this.disposing || this.handoff) return;
       if (this.activeTurns.size > 0) {
@@ -1959,7 +2038,7 @@ export class ReliableChildAgentCoordinator {
       }
       if (this.disposing || this.handoff) return;
       if (this.recoveryPollingNeeded) {
-        const version = await this.dependencies.database.externalDataVersion();
+        const version = externalVersion ?? observedExternalVersion ?? await this.dependencies.database.externalDataVersion();
         if (this.disposing || this.handoff) return;
         if (
           this.recoveryObservedDataVersion === undefined
@@ -1970,6 +2049,17 @@ export class ReliableChildAgentCoordinator {
     } finally {
       this.recoveryPollInFlight = false;
       this.ensureRecoveryPolling();
+      if (
+        !this.disposing
+        && !this.handoff
+        && this.unsubscribeExternalVersion
+        && this.observedExternalDataVersion !== undefined
+        && observedExternalVersion !== undefined
+        && this.observedExternalDataVersion !== observedExternalVersion
+        && this.childWakeNeedsPollForVersion(this.observedExternalDataVersion)
+      ) {
+        this.triggerChildWakePoll(this.observedExternalDataVersion);
+      }
     }
   }
 
