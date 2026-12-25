@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { promises as fsp, statSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { SkillDefinitionRecord, SkillSource } from '../../shared/protocol';
@@ -142,6 +142,7 @@ export function createSkillCatalogCapability(
     let catalogKey = JSON.stringify(skills);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
+    let rebuildGeneration = 0;
     const canWatch = typeof vscode.workspace.createFileSystemWatcher === 'function' && typeof vscode.RelativePattern === 'function';
     const schedule = () => {
       if (disposed) return;
@@ -158,23 +159,38 @@ export function createSkillCatalogCapability(
       // A skill or suite folder added or removed; folders rarely carry a file extension.
       if (CATALOG_FILES.has(base) || (kind !== 'change' && path.extname(base) === '')) schedule();
     };
-    const rebuild = () => {
+    const rebuild = async () => {
+      const generation = ++rebuildGeneration;
+      const rootSnapshot = scannedRoots;
+      const linkedSnapshot = linkedDirectories;
+      const pluginsDir = path.join(claudeHome, 'plugins');
+      const [rootExists, pluginsExists, claudeExists] = await Promise.all([
+        Promise.all(rootSnapshot.map((root) =>
+          root.workspaceFolderUri || root.uri.scheme !== 'file'
+            ? Promise.resolve(false)
+            : existsDirectory(root.uri.fsPath)
+        )),
+        existsDirectory(pluginsDir),
+        existsDirectory(claudeHome)
+      ]);
+      if (disposed || generation !== rebuildGeneration) return;
       const patterns: [vscode.WorkspaceFolder | vscode.Uri, string][] = [];
       for (const folder of vscode.workspace.workspaceFolders ?? []) {
         patterns.push([folder, `{${PROJECT_SKILL_ROOTS.map(({ segments }) => segments.join('/')).join(',')}}/**`]);
       }
       const watchedDirs: string[] = [];
-      for (const root of scannedRoots) {
-        if (root.workspaceFolderUri || root.uri.scheme !== 'file' || !existsDirectory(root.uri.fsPath)) continue;
+      for (let i = 0; i < rootSnapshot.length; i++) {
+        const root = rootSnapshot[i];
+        if (!rootExists[i]) continue;
         if (watchedDirs.some((dir) => isInsideDirectory(root.uri.fsPath, dir))) continue;
         watchedDirs.push(root.uri.fsPath);
         patterns.push([root.uri, '**']);
       }
-      for (const dir of linkedDirectories) {
+      for (const dir of linkedSnapshot) {
         if (!watchedDirs.some((watched) => isInsideDirectory(dir, watched))) patterns.push([vscode.Uri.file(dir), '**']);
       }
-      if (existsDirectory(path.join(claudeHome, 'plugins'))) patterns.push([vscode.Uri.file(path.join(claudeHome, 'plugins')), 'installed_plugins.json']);
-      if (existsDirectory(claudeHome)) patterns.push([vscode.Uri.file(claudeHome), 'settings.json']);
+      if (pluginsExists) patterns.push([vscode.Uri.file(pluginsDir), 'installed_plugins.json']);
+      if (claudeExists) patterns.push([vscode.Uri.file(claudeHome), 'settings.json']);
       const key = JSON.stringify(patterns.map(([base, glob]) => [base instanceof vscode.Uri ? base.toString() : base.uri.toString(), glob]));
       if (key === watchedKey) return;
       watchedKey = key;
@@ -189,10 +205,10 @@ export function createSkillCatalogCapability(
     };
     const afterRefresh = () => {
       if (disposed) return;
-      try {
-        if (canWatch) rebuild();
-      } catch (error) {
-        console.warn('[LimCode] Skill catalog watcher setup failed.', error);
+      if (canWatch) {
+        void rebuild().catch((error) => {
+          if (!disposed) console.warn('[LimCode] Skill catalog watcher setup failed.', error);
+        });
       }
       const next = JSON.stringify(skills);
       if (next === catalogKey) return;
@@ -208,6 +224,7 @@ export function createSkillCatalogCapability(
     return {
       dispose() {
         disposed = true;
+        rebuildGeneration += 1;
         refreshed.delete(afterRefresh);
         if (timer) clearTimeout(timer);
         folders?.dispose();
@@ -406,9 +423,9 @@ async function realPathKey(fsPath: string, uri?: vscode.Uri): Promise<string> {
   }
 }
 
-function existsDirectory(fsPath: string): boolean {
+async function existsDirectory(fsPath: string): Promise<boolean> {
   try {
-    return statSync(fsPath).isDirectory();
+    return (await fsp.stat(fsPath)).isDirectory();
   } catch {
     return false;
   }

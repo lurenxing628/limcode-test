@@ -80,11 +80,13 @@ import {
 } from '../../shared/defaultSystemPrompt';
 import { ensureGlobalSettingsFile, loadGlobalSettingsFile, writeGlobalSettingsFile } from '../capabilities/vscodeStorage/globalSettings';
 import {
+  loadLlmCompressionConfigs,
   loadLlmCompressionConfigsSettings,
   normalizeLlmCompressionSettings,
   saveLlmCompressionConfigsSettings
 } from '../capabilities/vscodeStorage/llmCompressionConfigs';
 import {
+  loadLlmProviderConfigs,
   loadLlmProviderConfigsSettings,
   saveLlmProviderConfigsSettings
 } from '../capabilities/vscodeStorage/llmProviderConfigs';
@@ -106,7 +108,7 @@ import {
   renderReliableSystemPromptTemplate,
   type ReliablePromptRenderContext
 } from './runtimeContextRendering';
-import { loadRecordStore, loadRecordStoreByIds } from '../capabilities/vscodeStorage/recordStore';
+import { loadRecordStore, loadRecordStoreByIds, loadRecordStoreMatchingIndexIds } from '../capabilities/vscodeStorage/recordStore';
 import {
   createDefaultAgentBlueprints
 } from '../world/modules/agent/blueprints';
@@ -206,14 +208,19 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
   }
 
   private async loadModelSelectionRecords(paths: StoragePaths, conversationId: string, executorAgentId: string, turnId?: string): Promise<ModelSelectionRecords> {
-    const [agents, workflows, conversationWorkflowSelections, providers, selection] = await Promise.all([
+    const [agents, workflows, conversationWorkflowSelections, providerConfigs, selection] = await Promise.all([
       loadRecordStore<AgentRecord, 'agent'>(paths.agentsRootUri, paths.agentsIndexUri, 'agent'),
       loadRecordStore<WorkflowRecord, 'workflow'>(paths.workflowsRootUri, paths.workflowsIndexUri, 'workflow'),
-      loadRecordStore<ConversationWorkflowSelectionRecord, 'selection'>(paths.conversationWorkflowSelectionsRootUri, paths.conversationWorkflowSelectionsIndexUri, 'selection'),
-      loadLlmProviderConfigsSettings(paths),
+      loadRecordStoreMatchingIndexIds<ConversationWorkflowSelectionRecord, 'selection'>(
+        paths.conversationWorkflowSelectionsRootUri,
+        paths.conversationWorkflowSelectionsIndexUri,
+        'selection',
+        (id) => conversationWorkflowSelectionIdMatches(id, conversationId)
+      ),
+      loadLlmProviderConfigs(paths),
       loadGlobalSettingsFile(paths.settingsRootUri, 'llm')
     ]);
-    const selectedWorkflow = latestScopedSelection((conversationWorkflowSelections ?? []).filter(record =>
+    const selectedWorkflow = latestScopedSelection(conversationWorkflowSelections.filter(record =>
       record.conversationId === conversationId && record.role === 'active'
     ));
     const scoped = await loadScopedModelProfiles(paths, [
@@ -224,7 +231,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     ]);
     return { agents: mergeAgentsWithBuiltins(agents ?? []), workflows: mergeWorkflowsWithBuiltins(workflows ?? []),
       ...scoped,
-      conversationWorkflowSelections: conversationWorkflowSelections ?? [], providerConfigs: providers.settings.configs,
+      conversationWorkflowSelections, providerConfigs,
       activeProviderConfigId: (selection.settings as LlmSettingsRecord).activeProviderConfigId };
   }
 
@@ -240,15 +247,15 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     const paths = this.getPaths();
     const [modelRecords, compressionConfigs, compressionSelection] = await Promise.all([
       this.loadModelSelectionRecords(paths, request.conversationId, request.executorAgentId, request.turnId),
-      loadLlmCompressionConfigsSettings(paths),
+      loadLlmCompressionConfigs(paths),
       loadGlobalSettingsFile(paths.settingsRootUri, 'llmCompression')
     ]);
     const records = {
       ...modelRecords,
-      compressionConfigs: compressionConfigs.settings.configs,
+      compressionConfigs,
       compressionSettings: normalizeLlmCompressionSettings(
         compressionSelection.settings as Partial<LlmCompressionSettingsRecord> | undefined,
-        compressionConfigs.settings.configs
+        compressionConfigs
       )
     };
     return frozenModelAuthority(records, request, resolveModelSelection(records, request));
@@ -268,14 +275,26 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
       const paths = this.getPaths();
       const [workEnvironments, workflowSelections, environmentLinks, policyLinks] = await Promise.all([
         this.loadWorkEnvironments(paths),
-        loadRecordStore<ConversationWorkflowSelectionRecord, 'selection'>(
-          paths.conversationWorkflowSelectionsRootUri, paths.conversationWorkflowSelectionsIndexUri, 'selection'),
-        loadRecordStore<ConversationWorkEnvironmentLinkRecord, 'link'>(
-          paths.conversationWorkEnvironmentLinksRootUri, paths.conversationWorkEnvironmentLinksIndexUri, 'link'),
-        loadRecordStore<WorkEnvironmentPolicyScopeLinkRecord, 'link'>(
-          paths.workEnvironmentPolicyScopeLinksRootUri, paths.workEnvironmentPolicyScopeLinksIndexUri, 'link')
+        loadRecordStoreMatchingIndexIds<ConversationWorkflowSelectionRecord, 'selection'>(
+          paths.conversationWorkflowSelectionsRootUri,
+          paths.conversationWorkflowSelectionsIndexUri,
+          'selection',
+          (id) => conversationWorkflowSelectionIdMatches(id, request.conversationId)
+        ),
+        loadRecordStoreMatchingIndexIds<ConversationWorkEnvironmentLinkRecord, 'link'>(
+          paths.conversationWorkEnvironmentLinksRootUri,
+          paths.conversationWorkEnvironmentLinksIndexUri,
+          'link',
+          (id) => conversationWorkEnvironmentLinkIdMatches(id, request.conversationId)
+        ),
+        loadRecordStoreMatchingIndexIds<WorkEnvironmentPolicyScopeLinkRecord, 'link'>(
+          paths.workEnvironmentPolicyScopeLinksRootUri,
+          paths.workEnvironmentPolicyScopeLinksIndexUri,
+          'link',
+          (id) => workEnvironmentPolicyLinkIdMatches(id, request.conversationId, request.executorAgentId)
+        )
       ]);
-      const workflowSelection = latestScopedSelection((workflowSelections ?? []).filter((selection) =>
+      const workflowSelection = latestScopedSelection(workflowSelections.filter((selection) =>
         selection.conversationId === request.conversationId && selection.role === 'active'
       ));
       const scopesHighToLow: ScopeReference[] = [
@@ -286,10 +305,10 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
         { scopeKind: 'agent', scopeId: request.executorAgentId },
         { scopeKind: 'global' }
       ];
-      const selectedEnvironment = latestScopedSelection((environmentLinks ?? []).filter((link) =>
+      const selectedEnvironment = latestScopedSelection(environmentLinks.filter((link) =>
         link.conversationId === request.conversationId && link.role === 'active'
       ));
-      const scopedPolicyLinks = (policyLinks ?? []).filter(link => link.role === 'active' && scopesHighToLow.some(scope =>
+      const scopedPolicyLinks = policyLinks.filter(link => link.role === 'active' && scopesHighToLow.some(scope =>
         link.scopeKind === scope.scopeKind
         && (scope.scopeKind === 'global' ? link.scopeId === undefined : link.scopeId === scope.scopeId)
       ));
@@ -619,31 +638,32 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     if (this.workspaceSynchronizationError) throw this.workspaceSynchronizationError;
     // The client-state tables do not contain provider or compression settings. Keep those independently
     // versioned settings stores out of bridge bootstrap so one invalid section cannot strand every tab.
+    // Records returned by loadRecordStore are already fresh deep clones; only shared constants need cloning.
     const records = await this.loadConfigurationClientRecords();
     return Object.assign(createEmptyClientState(), {
-      agents: records.agents.map(clonePlain),
-      workflows: records.workflows.map(clonePlain),
-      modelProfiles: records.modelProfiles.map(clonePlain),
-      modelProfileScopeLinks: records.modelProfileScopeLinks.map(clonePlain),
-      planReviewPolicies: records.planReviewPolicies.map(clonePlain),
-      planReviewPolicyScopeLinks: records.planReviewPolicyScopeLinks.map(clonePlain),
-      toolPolicies: records.toolPolicies.map(clonePlain),
-      toolPolicyScopeLinks: records.toolPolicyScopeLinks.map(clonePlain),
+      agents: records.agents,
+      workflows: records.workflows,
+      modelProfiles: records.modelProfiles,
+      modelProfileScopeLinks: records.modelProfileScopeLinks,
+      planReviewPolicies: records.planReviewPolicies,
+      planReviewPolicyScopeLinks: records.planReviewPolicyScopeLinks,
+      toolPolicies: records.toolPolicies,
+      toolPolicyScopeLinks: records.toolPolicyScopeLinks,
       builtinToolPolicies: builtinToolPolicyRecords(records.agents, records.workflows),
-      skillPolicies: records.skillPolicies.map(clonePlain),
-      skillPolicyScopeLinks: records.skillPolicyScopeLinks.map(clonePlain),
-      systemPrompts: records.systemPrompts.map(clonePlain),
-      systemPromptScopeLinks: records.systemPromptScopeLinks.map(clonePlain),
+      skillPolicies: records.skillPolicies,
+      skillPolicyScopeLinks: records.skillPolicyScopeLinks,
+      systemPrompts: records.systemPrompts,
+      systemPromptScopeLinks: records.systemPromptScopeLinks,
       promptPlaceholders: PROMPT_PLACEHOLDERS.map(clonePlain),
-      runtimeContexts: records.runtimeContexts.map(clonePlain),
-      runtimeContextScopeLinks: records.runtimeContextScopeLinks.map(clonePlain),
-      workEnvironments: records.workEnvironments.map(clonePlain),
-      workEnvironmentPolicies: records.workEnvironmentPolicies.map(clonePlain),
-      workEnvironmentPolicyScopeLinks: records.workEnvironmentPolicyScopeLinks.map(clonePlain),
-      checkpointPolicies: records.checkpointPolicies.map(clonePlain),
-      checkpointPolicyScopeLinks: records.checkpointPolicyScopeLinks.map(clonePlain),
-      conversationWorkflowSelections: records.conversationWorkflowSelections.map(clonePlain),
-      conversationWorkEnvironmentLinks: records.conversationWorkEnvironmentLinks.map(clonePlain)
+      runtimeContexts: records.runtimeContexts,
+      runtimeContextScopeLinks: records.runtimeContextScopeLinks,
+      workEnvironments: records.workEnvironments,
+      workEnvironmentPolicies: records.workEnvironmentPolicies,
+      workEnvironmentPolicyScopeLinks: records.workEnvironmentPolicyScopeLinks,
+      checkpointPolicies: records.checkpointPolicies,
+      checkpointPolicyScopeLinks: records.checkpointPolicyScopeLinks,
+      conversationWorkflowSelections: records.conversationWorkflowSelections,
+      conversationWorkEnvironmentLinks: records.conversationWorkEnvironmentLinks
     });
   }
 
@@ -670,7 +690,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
   }
 
   public async providerConfig(providerConfigId: string): Promise<LlmProviderConfigRecord> {
-    const configs = (await loadLlmProviderConfigsSettings(this.getPaths())).settings.configs;
+    const configs = await loadLlmProviderConfigs(this.getPaths());
     const id = requireId(providerConfigId, 'providerConfigId');
     const config = configs.find((candidate) => candidate.id === id);
     if (!config) throw new Error(`LLM Provider 配置不存在：${id}`);
@@ -679,11 +699,10 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
 
   public async activeProviderConfig(): Promise<LlmProviderConfigRecord> {
     const paths = this.getPaths();
-    const [providerConfigs, llmSelection] = await Promise.all([
-      loadLlmProviderConfigsSettings(paths),
+    const [configs, llmSelection] = await Promise.all([
+      loadLlmProviderConfigs(paths),
       loadGlobalSettingsFile(paths.settingsRootUri, 'llm')
     ]);
-    const configs = providerConfigs.settings.configs;
     const activeProviderConfigId = (llmSelection.settings as LlmSettingsRecord).activeProviderConfigId;
     const config = configs.find((candidate) => candidate.id === activeProviderConfigId) ?? configs[0];
     if (!config) throw new Error('没有可用的 LLM Provider 配置。');
@@ -733,8 +752,10 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
       return { section, settings: stored.settings, filePath: stored.filePath, revision: stored.revision };
     }
     if (section === 'llmCompression') {
-      const configs = (await loadLlmCompressionConfigsSettings(paths)).settings.configs;
-      const stored = await loadGlobalSettingsFile(paths.settingsRootUri, section);
+      const [configs, stored] = await Promise.all([
+        loadLlmCompressionConfigs(paths),
+        loadGlobalSettingsFile(paths.settingsRootUri, section)
+      ]);
       const settings = normalizeLlmCompressionSettings(
         stored.settings as Partial<LlmCompressionSettingsRecord> | undefined,
         configs
@@ -788,7 +809,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     }
     const paths = this.getPaths();
     if (section === 'llm') {
-      const configs = (await loadLlmProviderConfigsSettings(paths)).settings.configs;
+      const configs = await loadLlmProviderConfigs(paths);
       const input = settings as Partial<LlmSettingsRecord>;
       const active = configs.find((config) => config.id === input.activeProviderConfigId) ?? configs[0];
       const normalized: LlmSettingsRecord = { activeProviderConfigId: active?.id ?? '' };
@@ -813,7 +834,7 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
       return { section, ...stored };
     }
     if (section === 'llmCompression') {
-      const configs = (await loadLlmCompressionConfigsSettings(paths)).settings.configs;
+      const configs = await loadLlmCompressionConfigs(paths);
       const normalized = normalizeLlmCompressionSettings(
         settings as Partial<LlmCompressionSettingsRecord> | undefined,
         configs
@@ -837,8 +858,10 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     filePath: string;
     revision: string;
   }> {
-    const configs = (await loadLlmProviderConfigsSettings(paths)).settings.configs;
-    const stored = await loadGlobalSettingsFile(paths.settingsRootUri, 'llm');
+    const [configs, stored] = await Promise.all([
+      loadLlmProviderConfigs(paths),
+      loadGlobalSettingsFile(paths.settingsRootUri, 'llm')
+    ]);
     const input = stored.settings as Partial<LlmSettingsRecord>;
     const active = configs.find((config) => config.id === input.activeProviderConfigId) ?? configs[0];
     const settings: LlmSettingsRecord = { activeProviderConfigId: active?.id ?? '' };
@@ -1031,11 +1054,11 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
 
   public async loadRequestGenerationSettings(model: ChatModelOverrideRecord, conversationId: string): Promise<RequestGenerationSettings> {
     const paths = this.getPaths();
-    const [records, providers] = await Promise.all([
+    const [records, providerConfigs] = await Promise.all([
       loadScopedModelProfiles(paths, [{ scopeKind: 'conversation', scopeId: conversationId }]),
-      loadLlmProviderConfigsSettings(paths)
+      loadLlmProviderConfigs(paths)
     ]);
-    const provider = providers.settings.configs.find((item) => item.id === model.providerConfigId);
+    const provider = providerConfigs.find((item) => item.id === model.providerConfigId);
     if (!provider || provider.provider !== canonicalLlmProviderKind(model.provider) || !providerContainsModel(provider, model.model)) throw new Error('当前请求渠道或模型已改变，请重新选择。');
     // Resolve only this conversation. Agent/workflow/global profiles and parent Turn fallbacks
     // select model identity, never a parent's session-only override.
@@ -1057,22 +1080,22 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
     generationConfig?: LlmGenerationConfigRecord
   ): Promise<RequestCompressionSettings> {
     const paths = this.getPaths();
-    const [providers, configs, selection] = await Promise.all([
-      loadLlmProviderConfigsSettings(paths),
-      loadLlmCompressionConfigsSettings(paths),
+    const [providerConfigs, compressionConfigs, selection] = await Promise.all([
+      loadLlmProviderConfigs(paths),
+      loadLlmCompressionConfigs(paths),
       loadGlobalSettingsFile(paths.settingsRootUri, 'llmCompression')
     ]);
-    const provider = providers.settings.configs.find((candidate) => candidate.id === model.providerConfigId);
+    const provider = providerConfigs.find((candidate) => candidate.id === model.providerConfigId);
     if (!provider || provider.provider !== canonicalLlmProviderKind(model.provider) || !providerContainsModel(provider, model.model)) {
       throw new Error('当前对话使用的模型渠道已删除或改变，请重新选择模型。');
     }
     const contextWindowTokens = resolveContextWindow(provider, model.model);
     const resolved = resolveFrozenCompression({
-      compressionConfigs: configs.settings.configs,
+      compressionConfigs,
       compressionSettings: normalizeLlmCompressionSettings(
-        selection.settings as Partial<LlmCompressionSettingsRecord>, configs.settings.configs
+        selection.settings as Partial<LlmCompressionSettingsRecord>, compressionConfigs
       ),
-      providerConfigs: providers.settings.configs
+      providerConfigs
     }, provider, model.model, contextWindowTokens, generationConfig);
     return {
       model: { ...model },
@@ -1095,23 +1118,42 @@ export class VscodeConfigurationAuthority implements TurnAuthorityCompiler, Atta
       compressionSelection
     ] = await Promise.all([
       this.loadConfigurationClientRecords(),
-      loadLlmProviderConfigsSettings(paths),
+      loadLlmProviderConfigs(paths),
       loadGlobalSettingsFile(paths.settingsRootUri, 'llm'),
-      loadLlmCompressionConfigsSettings(paths),
+      loadLlmCompressionConfigs(paths),
       loadGlobalSettingsFile(paths.settingsRootUri, 'llmCompression')
     ]);
     return {
       ...clientRecords,
-      providerConfigs: providerConfigs.settings.configs,
+      providerConfigs,
       activeProviderConfigId: (llmSelection.settings as LlmSettingsRecord).activeProviderConfigId,
-      compressionConfigs: compressionConfigs.settings.configs,
+      compressionConfigs,
       compressionSettings: normalizeLlmCompressionSettings(
         compressionSelection.settings as Partial<LlmCompressionSettingsRecord> | undefined,
-        compressionConfigs.settings.configs
+        compressionConfigs
       )
     };
   }
 
+}
+
+function conversationWorkflowSelectionIdMatches(id: string, conversationId: string): boolean {
+  if (!id.startsWith('conversation-workflow:')) return true;
+  return id === `conversation-workflow:global:${conversationId}`
+    || id.startsWith(`conversation-workflow:workflow:${conversationId}:`);
+}
+
+function conversationWorkEnvironmentLinkIdMatches(id: string, conversationId: string): boolean {
+  if (!id.startsWith('conversation-work-environment:')) return true;
+  return id === `conversation-work-environment:${conversationId}`;
+}
+
+function workEnvironmentPolicyLinkIdMatches(id: string, conversationId: string, executorAgentId: string): boolean {
+  if (!id.startsWith('work-environment-policy-scope:')) return true;
+  return id === 'work-environment-policy-scope:global:global'
+    || id === `work-environment-policy-scope:agent:${executorAgentId}`
+    || id === `work-environment-policy-scope:conversation:${conversationId}`
+    || id.startsWith('work-environment-policy-scope:workflow:');
 }
 
 /**

@@ -40,6 +40,11 @@ export interface SaveRecordStoreOptions {
   pruneMissing?: boolean;
 }
 
+export interface LoadRecordStoreSnapshotOptions {
+  /** Defaults to true. Internal read-only callers that do not check revision may pass false to skip SHA256. */
+  computeRevision?: boolean;
+}
+
 export interface RecordStoreSnapshot<TRecord> {
   records: TRecord[];
   revision: string;
@@ -48,6 +53,30 @@ export interface RecordStoreSnapshot<TRecord> {
 interface LoadedRecordStore<TRecord> {
   index: RecordsIndexFile;
   records: TRecord[];
+  revision?: string;
+}
+
+interface IndexStatStamp {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+interface CachedRecordEntry {
+  file: string;
+  updatedAt: string;
+  record: { id: string };
+}
+
+interface CachedRecordStore {
+  recordKey: string;
+  indexStat: IndexStatStamp;
+  index: RecordsIndexFile;
+  entriesById: Map<string, CachedRecordEntry>;
+  complete: boolean;
+  revision?: string;
 }
 
 export interface RecordStoreCommitResult<TRecord> extends RecordStoreSnapshot<TRecord> {
@@ -74,6 +103,7 @@ export interface UpsertRecordOptions {
 }
 
 const LOAD_RECORD_BATCH_SIZE = 32;
+const RECORD_STORE_CACHE_MAX_STORES = 64;
 const RECORD_STORE_LOCK_STALE_MS = 30_000;
 // A full-store generation save can legitimately exceed a couple of seconds on remote or busy
 // filesystems. Keep the wait bounded for UI feedback, but do not misclassify an ordinary live
@@ -87,6 +117,8 @@ const recordStoreMutationQueues = new Map<string, Promise<void>>();
 // Only actions that have settled can enter this map. The next queued operation may finish
 // releasing that exact owner; a live PID or an old timestamp alone never grants this right.
 const recordStorePendingReleases = new Map<string, RecordStoreLockMetadata>();
+/** Stat-validated (dev/ino/size/mtimeNs/ctimeNs) store cache; zero TTL, always cross-Host fresh. */
+const recordStoreCache = new Map<string, CachedRecordStore>();
 
 interface RecordStoreLockMetadata {
   ownerToken: string;
@@ -100,15 +132,19 @@ export async function loadRecordStore<TRecord extends { id: string }, TKey exten
   indexUri: vscode.Uri,
   recordKey: TKey
 ): Promise<TRecord[] | undefined> {
-  const index = await loadRecordsIndex(indexUri, true);
-  if (!index) return undefined;
-
-  const files = await loadRecordFilesInBatches<TRecord, TKey>(root, index.records, recordKey, true);
-  const records: TRecord[] = [];
-  for (const record of files) {
-    if (record) records.push(record);
+  try {
+    const loaded = await loadRecordStoreCached<TRecord, TKey>(root, indexUri, recordKey, false, false, false);
+    return loaded?.records;
+  } catch (error) {
+    if (!isRecordStoreLockFallbackError(error)) throw error;
+    invalidateRecordStoreCache(indexUri);
+    if (isNodeFsStorageUri(indexUri) && !await directoryExists(path.dirname(nodeFsStoragePath(indexUri)))) return undefined;
+    const loaded = await withRecordStoreMutationLock(
+      indexUri,
+      () => loadRecordStoreCached<TRecord, TKey>(root, indexUri, recordKey, false, false, true)
+    );
+    return loaded?.records;
   }
-  return records;
 }
 
 export async function loadRecordStoreWithDiagnostics<TRecord extends { id: string }, TKey extends string>(
@@ -155,19 +191,29 @@ export async function loadRecordStoreByIds<TRecord extends { id: string }, TKey 
   recordKey: TKey,
   ids: Iterable<string>
 ): Promise<TRecord[]> {
-  const index = await loadRecordsIndex(indexUri, true);
-  if (!index) return [];
-
   const wanted = new Set(ids);
   if (wanted.size === 0) return [];
-  const indexById = new Map(index.records.map((record) => [record.id, record]));
-  const wantedRecords = [...wanted].map((id) => indexById.get(id)).filter((record): record is RecordIndexRecord => record !== undefined);
-  const files = await loadRecordFilesInBatches<TRecord, TKey>(root, wantedRecords, recordKey, true);
-  const records: TRecord[] = [];
-  for (const record of files) {
-    if (record) records.push(record);
+  return loadRecordStoreMatchingIndexIds<TRecord, TKey>(root, indexUri, recordKey, (id) => wanted.has(id));
+}
+
+/** Reads only records whose index id matches `predicate`, using the stat-validated index/record cache. */
+export async function loadRecordStoreMatchingIndexIds<TRecord extends { id: string }, TKey extends string>(
+  root: vscode.Uri,
+  indexUri: vscode.Uri,
+  recordKey: TKey,
+  predicate: (id: string) => boolean
+): Promise<TRecord[]> {
+  try {
+    return await loadRecordStoreSubsetCached<TRecord, TKey>(root, indexUri, recordKey, predicate, false);
+  } catch (error) {
+    if (!isRecordStoreLockFallbackError(error)) throw error;
+    invalidateRecordStoreCache(indexUri);
+    if (isNodeFsStorageUri(indexUri) && !await directoryExists(path.dirname(nodeFsStoragePath(indexUri)))) return [];
+    return withRecordStoreMutationLock(
+      indexUri,
+      () => loadRecordStoreSubsetCached<TRecord, TKey>(root, indexUri, recordKey, predicate, true)
+    );
   }
-  return records;
 }
 
 
@@ -175,20 +221,52 @@ export async function withRecordStoreTransaction<T>(lockUri: vscode.Uri, action:
   return withRecordStoreMutationLock(lockUri, action);
 }
 
-/** 在同一把资源锁中读取完整记录集合及其内容指纹。 */
+/** True when a mutation queue or cross-process lock directory is currently active for `lockUri`. */
+export async function isRecordStoreLockHeld(lockUri: vscode.Uri): Promise<boolean> {
+  if (recordStoreMutationQueues.has(lockUri.toString(true))) return true;
+  if (!isNodeFsStorageUri(lockUri)) return false;
+  return recordStoreLockExists(`${nodeFsStoragePath(lockUri)}.lock`);
+}
+
+/** Returns the current file-stat identity of `indexUri`, or undefined if missing/non-local. */
+export async function statRecordStoreIndex(indexUri: vscode.Uri): Promise<IndexStatStamp | undefined> {
+  const key = cacheKeyForIndexUri(indexUri);
+  return key ? statFileStamp(key) : undefined;
+}
+
+export function sameRecordStoreIndexStat(
+  left: IndexStatStamp | undefined,
+  right: IndexStatStamp | undefined
+): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return sameIndexStat(left, right);
+}
+
+/**
+ * 读取完整记录集合及其内容指纹。
+ * 热命中直接通过 index.json 的 stat 指纹无锁返回；冷读或增量补读在确认无活跃写锁且读前后
+ * index.json stat 未变化时无锁完成，遇到并发写锁、stat 翻转、索引修复或并发 prune 竞态时回退到资源锁重试一次。
+ */
 export async function loadRecordStoreSnapshot<TRecord extends { id: string }, TKey extends string>(
   root: vscode.Uri,
   indexUri: vscode.Uri,
-  recordKey: TKey
+  recordKey: TKey,
+  options: LoadRecordStoreSnapshotOptions = {}
 ): Promise<RecordStoreSnapshot<TRecord> | undefined> {
-  // A store that does not exist reads as missing without taking its lock: the lock would create the
-  // store's directory, and a read must never create directories (e.g. under the mount point of an
-  // unmounted data drive, where it would later pass for LimCode data).
-  if (isNodeFsStorageUri(indexUri) && !await directoryExists(path.dirname(nodeFsStoragePath(indexUri)))) return undefined;
-  return withRecordStoreMutationLock(
-    indexUri,
-    () => loadRecordStoreSnapshotUnlocked<TRecord, TKey>(root, indexUri, recordKey)
-  );
+  const computeRevision = options.computeRevision !== false;
+  try {
+    return await loadRecordStoreSnapshotUnlocked<TRecord, TKey>(root, indexUri, recordKey, computeRevision, false);
+  } catch (error) {
+    if (!isRecordStoreLockFallbackError(error)) throw error;
+    invalidateRecordStoreCache(indexUri);
+    // A store that does not exist reads as missing without taking its lock: the lock would create
+    // the store's directory, and a read must never create directories.
+    if (isNodeFsStorageUri(indexUri) && !await directoryExists(path.dirname(nodeFsStoragePath(indexUri)))) return undefined;
+    return withRecordStoreMutationLock(
+      indexUri,
+      () => loadRecordStoreSnapshotUnlocked<TRecord, TKey>(root, indexUri, recordKey, computeRevision, true)
+    );
+  }
 }
 
 export function missingRecordStoreRevision(indexUri: vscode.Uri): string {
@@ -207,8 +285,8 @@ export async function commitRecordStoreSnapshot<TRecord extends { id: string }, 
   options: CommitRecordStoreSnapshotOptions
 ): Promise<RecordStoreCommitResult<TRecord>> {
   return withRecordStoreMutationLock(indexUri, async () => {
-    const current = await loadRecordStoreUnlocked<TRecord, TKey>(root, indexUri, recordKey);
-    const actualRevision = current ? createStorageRevision(current.records) : missingRecordStoreRevision(indexUri);
+    const current = await loadRecordStoreUnlocked<TRecord, TKey>(root, indexUri, recordKey, true);
+    const actualRevision = current ? (current.revision ?? createStorageRevision(current.records)) : missingRecordStoreRevision(indexUri);
     const defaultsForMissing = actualRevision !== options.expectedRevision && !!current
       && options.isDefaultRecords?.(current.records) === true
       && options.expectedRevision === missingRecordStoreRevision(indexUri);
@@ -217,9 +295,11 @@ export async function commitRecordStoreSnapshot<TRecord extends { id: string }, 
     }
 
     const changed = await saveRecordStoreUnlocked(root, indexUri, records, recordKey, labelForRecord, options, current ?? null);
+    const revision = current && !changed ? actualRevision : createStorageRevision(records);
+    cacheRevisionIfIndexUnchanged(indexUri, recordKey, revision);
     return {
-      records: [...records],
-      revision: current && !changed ? actualRevision : createStorageRevision(records),
+      records: cloneRecords(records),
+      revision,
       previousRecords: current?.records ?? []
     };
   });
@@ -238,75 +318,79 @@ export async function upsertRecord<TRecord extends { id: string }, TKey extends 
   options: UpsertRecordOptions
 ): Promise<RecordStoreSnapshot<TRecord>> {
   return withRecordStoreMutationLock(indexUri, async () => {
-    const current = await loadRecordStoreSnapshotUnlocked<TRecord, TKey>(root, indexUri, recordKey);
-    const actualRevision = current?.revision ?? missingRecordStoreRevision(indexUri);
+    const current = await loadRecordStoreUnlocked<TRecord, TKey>(root, indexUri, recordKey, true);
+    const actualRevision = current ? (current.revision ?? createStorageRevision(current.records)) : missingRecordStoreRevision(indexUri);
     if (actualRevision !== options.expectedRevision) {
       throw new SettingsRevisionConflictError(options.section, options.expectedRevision, actualRevision);
     }
 
     const savedAt = new Date().toISOString();
-    const previousIndex = await loadRecordsIndex(indexUri, false);
+    const previousIndex = current?.index;
     const previousRecords = previousIndex?.records ?? [];
     const previousById = new Map(previousRecords.map((r) => [r.id, r]));
 
     // 只写这一条记录的文件
-    const file = previousById.get(record.id)?.file ?? 
+    const file = previousById.get(record.id)?.file ??
       `${RECORDS_DIR}/${sortableName(record.id, options.labelForRecord(record))}.json`;
-    
-    const recordsRoot = vscode.Uri.joinPath(root, RECORDS_DIR);
-    await vscode.workspace.fs.createDirectory(recordsRoot);
-    await writeJson(vscode.Uri.joinPath(root, ...file.split('/')), {
-      schemaVersion: STORAGE_VERSION,
-      savedAt,
-      [recordKey]: record
-    } as RecordFile<TKey, TRecord>);
 
-    // 更新 index：替换或新增该记录的 updatedAt
-    const nextIndexRecords = previousRecords
-      .filter((r) => r.id !== record.id)
-      .concat([{ id: record.id, file, updatedAt: savedAt }]);
+    try {
+      const recordsRoot = vscode.Uri.joinPath(root, RECORDS_DIR);
+      await vscode.workspace.fs.createDirectory(recordsRoot);
+      await writeJson(vscode.Uri.joinPath(root, ...file.split('/')), {
+        schemaVersion: STORAGE_VERSION,
+        savedAt,
+        [recordKey]: record
+      } as RecordFile<TKey, TRecord>);
 
-    await writeJson(indexUri, {
-      schemaVersion: STORAGE_VERSION,
-      savedAt,
-      records: nextIndexRecords
-    } satisfies RecordsIndexFile);
+      // 更新 index：替换或新增该记录的 updatedAt
+      const nextIndexRecords = previousRecords
+        .filter((r) => r.id !== record.id)
+        .concat([{ id: record.id, file, updatedAt: savedAt }]);
+      const nextIndex: RecordsIndexFile = {
+        schemaVersion: STORAGE_VERSION,
+        savedAt,
+        records: nextIndexRecords
+      };
 
-    // 返回新的 snapshot（必须重新读取才能生成正确的 revision）
-    const updated = await loadRecordStoreSnapshotUnlocked<TRecord, TKey>(root, indexUri, recordKey);
-    if (!updated) {
-      throw new Error(`Failed to reload record store after upsert: ${indexUri.fsPath}`);
+      await writeJson(indexUri, nextIndex);
+
+      const nextRecords = [...(current?.records ?? []).filter((r) => r.id !== record.id), record];
+      const revision = createStorageRevision(nextRecords);
+      await updateRecordStoreCacheAfterWrite(indexUri, recordKey, nextIndex, nextRecords, revision);
+      return {
+        records: cloneRecords(nextRecords),
+        revision
+      };
+    } catch (error) {
+      invalidateRecordStoreCache(indexUri);
+      throw error;
     }
-    return updated;
   });
 }
 
 async function loadRecordStoreSnapshotUnlocked<TRecord extends { id: string }, TKey extends string>(
   root: vscode.Uri,
   indexUri: vscode.Uri,
-  recordKey: TKey
+  recordKey: TKey,
+  computeRevision = true,
+  locked = true
 ): Promise<RecordStoreSnapshot<TRecord> | undefined> {
-  const loaded = await loadRecordStoreUnlocked<TRecord, TKey>(root, indexUri, recordKey);
-  return loaded ? { records: loaded.records, revision: createStorageRevision(loaded.records) } : undefined;
+  const loaded = await loadRecordStoreUnlocked<TRecord, TKey>(root, indexUri, recordKey, computeRevision, locked);
+  if (!loaded) return undefined;
+  return {
+    records: loaded.records,
+    revision: computeRevision ? (loaded.revision ?? createStorageRevision(loaded.records)) : ''
+  };
 }
 
 async function loadRecordStoreUnlocked<TRecord extends { id: string }, TKey extends string>(
   root: vscode.Uri,
   indexUri: vscode.Uri,
-  recordKey: TKey
+  recordKey: TKey,
+  computeRevision = false,
+  locked = true
 ): Promise<LoadedRecordStore<TRecord> | undefined> {
-  const index = await loadRecordsIndex(indexUri, true);
-  if (!index) {
-    const orphanFiles = await listRecordFiles(root);
-    if (orphanFiles.length > 0) {
-      throw new Error(`Record store index is missing while record files still exist: ${indexUri.fsPath}`);
-    }
-    return undefined;
-  }
-
-  const files = await loadRecordFilesInBatches<TRecord, TKey>(root, index.records, recordKey, true);
-  const records = files.filter((record): record is TRecord => record !== undefined);
-  return { index, records };
+  return loadRecordStoreCached<TRecord, TKey>(root, indexUri, recordKey, true, computeRevision, locked);
 }
 
 export async function saveRecordStore<TRecord extends { id: string }, TKey extends string>(
@@ -337,7 +421,15 @@ async function saveRecordStoreUnlocked<TRecord extends { id: string }, TKey exte
   // Compare stored content, not just ids or timestamps. Existing callers may submit a full
   // catalog; unchanged files and index entries must not generate writes or watcher events.
   // Missing/invalid files still get rebuilt by this explicit full-catalog save.
-  const previousIndex = current === undefined ? await loadRecordsIndex(indexUri, false) : current?.index;
+  let cachedCurrent: CachedRecordStore | undefined;
+  if (current === undefined) {
+    cachedCurrent = await loadFreshCompleteCache(indexUri, recordKey);
+  }
+  const previousIndex = current !== undefined
+    ? current?.index
+    : cachedCurrent
+      ? cachedCurrent.index
+      : await loadRecordsIndex(indexUri, false);
   const previousRecords = previousIndex?.records ?? [];
   const previousById = new Map(previousRecords.map((record) => [record.id, record]));
   const unchanged = new Set<string>();
@@ -350,11 +442,35 @@ async function saveRecordStoreUnlocked<TRecord extends { id: string }, TKey exte
       }
       if (offset + LOAD_RECORD_BATCH_SIZE < records.length) await yieldToExtensionHost();
     }
+  } else if (cachedCurrent) {
+    for (let offset = 0; offset < records.length; offset += LOAD_RECORD_BATCH_SIZE) {
+      for (const record of records.slice(offset, offset + LOAD_RECORD_BATCH_SIZE)) {
+        const stored = cachedCurrent.entriesById.get(record.id)?.record;
+        if (stored && sameStorageContent(stored, record)) unchanged.add(record.id);
+      }
+      if (offset + LOAD_RECORD_BATCH_SIZE < records.length) await yieldToExtensionHost();
+    }
   } else {
+    const cacheKey = cacheKeyForIndexUri(indexUri);
+    const staleCache = cacheKey ? recordStoreCache.get(cacheKey) : undefined;
+    const reusableEntries = staleCache?.recordKey === recordKey ? staleCache.entriesById : undefined;
     for (let offset = 0; offset < records.length; offset += LOAD_RECORD_BATCH_SIZE) {
       await Promise.all(records.slice(offset, offset + LOAD_RECORD_BATCH_SIZE).map(async record => {
         const previous = previousById.get(record.id);
         if (!previous) return;
+        const cachedEntry = reusableEntries?.get(record.id);
+        if (
+          cachedEntry
+          && previousIndex
+          && staleCache
+          && cachedEntry.file === previous.file
+          && cachedEntry.updatedAt === previous.updatedAt
+          && previous.updatedAt !== previousIndex.savedAt
+          && cachedEntry.updatedAt !== staleCache.index.savedAt
+        ) {
+          if (sameStorageContent(cachedEntry.record, record)) unchanged.add(record.id);
+          return;
+        }
         const stored = await readJsonStrict<RecordFile<TKey, TRecord>>(vscode.Uri.joinPath(root, ...previous.file.split('/')));
         if (stored.status === 'ioError') throw stored.error;
         if (stored.status === 'ok' && stored.value?.schemaVersion === STORAGE_VERSION && stored.value?.[recordKey]
@@ -363,42 +479,57 @@ async function saveRecordStoreUnlocked<TRecord extends { id: string }, TKey exte
     }
   }
 
-  const nextIndexRecords: RecordIndexRecord[] = [];
-  for (const record of records) {
-    if (unchanged.has(record.id)) {
-      nextIndexRecords.push(previousById.get(record.id)!);
-      continue;
+  try {
+    const nextIndexRecords: RecordIndexRecord[] = [];
+    for (const record of records) {
+      if (unchanged.has(record.id)) {
+        nextIndexRecords.push(previousById.get(record.id)!);
+        continue;
+      }
+      const file = previousById.get(record.id)?.file ?? `${RECORDS_DIR}/${sortableName(record.id, labelForRecord(record))}.json`;
+      await writeJson(vscode.Uri.joinPath(root, ...file.split('/')), {
+        schemaVersion: STORAGE_VERSION,
+        savedAt,
+        [recordKey]: record
+      } as RecordFile<TKey, TRecord>);
+      nextIndexRecords.push({ id: record.id, file, updatedAt: savedAt });
     }
-    const file = previousById.get(record.id)?.file ?? `${RECORDS_DIR}/${sortableName(record.id, labelForRecord(record))}.json`;
-    await writeJson(vscode.Uri.joinPath(root, ...file.split('/')), {
-      schemaVersion: STORAGE_VERSION,
-      savedAt,
-      [recordKey]: record
-    } as RecordFile<TKey, TRecord>);
-    nextIndexRecords.push({ id: record.id, file, updatedAt: savedAt });
-  }
 
-  // 先发布新索引，再清理旧文件；并发读取者只会看到“旧索引 + 完整旧文件”或新索引。
-  if (!previousIndex || previousRecords.length !== nextIndexRecords.length || previousRecords.some((record, index) => {
-    const next = nextIndexRecords[index];
-    return record.id !== next.id || record.file !== next.file || record.updatedAt !== next.updatedAt;
-  })) {
-    await writeJson(indexUri, {
-      schemaVersion: STORAGE_VERSION,
-      savedAt,
-      records: nextIndexRecords
-    } satisfies RecordsIndexFile);
-  }
+    const indexChanged = !previousIndex || previousRecords.length !== nextIndexRecords.length || previousRecords.some((record, index) => {
+      const next = nextIndexRecords[index];
+      return record.id !== next.id || record.file !== next.file || record.updatedAt !== next.updatedAt;
+    });
+    const nextIndex: RecordsIndexFile = indexChanged
+      ? {
+          schemaVersion: STORAGE_VERSION,
+          savedAt,
+          records: nextIndexRecords
+        }
+      : previousIndex;
 
-  if (options.pruneMissing) {
-    const nextFiles = new Set(nextIndexRecords.map((record) => record.file));
-    const existingFiles = await listRecordFiles(root);
-    await Promise.all(existingFiles
-      .filter((file) => !nextFiles.has(file))
-      .map((file) => deleteRecordFile(root, file)));
+    // 先发布新索引，再清理旧文件；并发读取者只会看到“旧索引 + 完整旧文件”或新索引。
+    if (indexChanged) {
+      await writeJson(indexUri, nextIndex);
+    }
+
+    if (options.pruneMissing) {
+      const nextFiles = new Set(nextIndexRecords.map((record) => record.file));
+      const existingFiles = await listRecordFiles(root);
+      await Promise.all(existingFiles
+        .filter((file) => !nextFiles.has(file))
+        .map((file) => deleteRecordFile(root, file)));
+    }
+
+    const changed = !previousIndex || unchanged.size !== records.length || previousRecords.length !== records.length
+      || previousRecords.some((record, index) => record.id !== records[index].id);
+    if (indexChanged || !cachedCurrent) {
+      await updateRecordStoreCacheAfterWrite(indexUri, recordKey, nextIndex, records, changed ? undefined : cachedCurrent?.revision);
+    }
+    return changed;
+  } catch (error) {
+    invalidateRecordStoreCache(indexUri);
+    throw error;
   }
-  return !previousIndex || unchanged.size !== records.length || previousRecords.length !== records.length
-    || previousRecords.some((record, index) => record.id !== records[index].id);
 }
 
 
@@ -425,6 +556,7 @@ async function removeRecordStoreRecordUnlocked(
 
   const removed = readableRecords.find((record) => record.id === id);
   const nextRecords = readableRecords.filter((record) => record.id !== id);
+  invalidateRecordStoreCache(indexUri);
   if (previousIndex && (removed || nextRecords.length !== previousIndex.records.length)) {
     // 删除也先提交索引，避免旧索引在短窗口内指向已删除文件。
     await writeJson(indexUri, {
@@ -478,9 +610,448 @@ async function loadRecordFile<TRecord extends { id: string }, TKey extends strin
   const candidate = recordFile?.schemaVersion === STORAGE_VERSION ? recordFile[recordKey] : undefined;
   const record = isStoreRecord(candidate) ? candidate : undefined;
   if (strict && (!record || expectedId !== undefined && record.id !== expectedId)) {
-    throw new Error(`Indexed record file is missing or invalid: ${fileUri.fsPath}`);
+    const error = new Error(`Indexed record file is missing or invalid: ${fileUri.fsPath}`);
+    if (recordFile === undefined) Object.assign(error, { recordStoreMissingIndexedRecord: true });
+    throw error;
   }
   return record;
+}
+
+function cacheKeyForIndexUri(indexUri: vscode.Uri): string | undefined {
+  return isNodeFsStorageUri(indexUri) ? path.resolve(nodeFsStoragePath(indexUri)) : undefined;
+}
+
+function invalidateRecordStoreCache(indexUri: vscode.Uri): void {
+  const key = cacheKeyForIndexUri(indexUri);
+  if (key) recordStoreCache.delete(key);
+}
+
+function setRecordStoreCache(key: string, entry: CachedRecordStore): void {
+  recordStoreCache.delete(key);
+  recordStoreCache.set(key, entry);
+  while (recordStoreCache.size > RECORD_STORE_CACHE_MAX_STORES) {
+    const oldest = recordStoreCache.keys().next().value;
+    if (oldest === undefined) break;
+    recordStoreCache.delete(oldest);
+  }
+}
+
+function touchRecordStoreCache(key: string, entry: CachedRecordStore): void {
+  recordStoreCache.delete(key);
+  recordStoreCache.set(key, entry);
+}
+
+function sameIndexStat(left: IndexStatStamp, right: IndexStatStamp): boolean {
+  return left.dev === right.dev
+    && left.ino === right.ino
+    && left.size === right.size
+    && left.mtimeNs === right.mtimeNs
+    && left.ctimeNs === right.ctimeNs;
+}
+
+async function statFileStamp(filePath: string): Promise<IndexStatStamp | undefined> {
+  try {
+    const stat = await fs.stat(filePath, { bigint: true });
+    if (!stat.isFile()) return undefined;
+    return {
+      dev: stat.dev,
+      ino: stat.ino,
+      size: stat.size,
+      mtimeNs: stat.mtimeNs,
+      ctimeNs: stat.ctimeNs
+    };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw error;
+  }
+}
+
+function cloneRecord<TRecord>(record: TRecord): TRecord {
+  return structuredClone(record);
+}
+
+function cloneRecords<TRecord>(records: readonly TRecord[]): TRecord[] {
+  return records.map((record) => cloneRecord(record));
+}
+
+function orderedCachedRecords<TRecord extends { id: string }>(cached: CachedRecordStore): TRecord[] {
+  const records: TRecord[] = [];
+  for (const entry of cached.index.records) {
+    const loaded = cached.entriesById.get(entry.id);
+    if (loaded) records.push(cloneRecord(loaded.record as TRecord));
+  }
+  return records;
+}
+
+async function loadFreshCompleteCache(indexUri: vscode.Uri, recordKey: string): Promise<CachedRecordStore | undefined> {
+  const key = cacheKeyForIndexUri(indexUri);
+  if (!key) return undefined;
+  const cached = recordStoreCache.get(key);
+  if (!cached || !cached.complete || cached.recordKey !== recordKey) return undefined;
+  const stat = await statFileStamp(key);
+  if (!stat) {
+    recordStoreCache.delete(key);
+    return undefined;
+  }
+  if (!sameIndexStat(cached.indexStat, stat)) return undefined;
+  touchRecordStoreCache(key, cached);
+  return cached;
+}
+
+function cacheRevisionIfIndexUnchanged(indexUri: vscode.Uri, recordKey: string, revision: string): void {
+  const key = cacheKeyForIndexUri(indexUri);
+  if (!key) return;
+  const cached = recordStoreCache.get(key);
+  if (cached && cached.complete && cached.recordKey === recordKey) {
+    cached.revision = revision;
+  }
+}
+
+async function updateRecordStoreCacheAfterWrite<TRecord extends { id: string }>(
+  indexUri: vscode.Uri,
+  recordKey: string,
+  index: RecordsIndexFile,
+  records: readonly TRecord[],
+  revision?: string
+): Promise<void> {
+  const key = cacheKeyForIndexUri(indexUri);
+  if (!key) return;
+  const stat = await statFileStamp(key);
+  if (!stat) {
+    recordStoreCache.delete(key);
+    return;
+  }
+  const byId = new Map(records.map((record) => [record.id, record]));
+  const entriesById = new Map<string, CachedRecordEntry>();
+  for (const entry of index.records) {
+    const record = byId.get(entry.id);
+    if (record) {
+      entriesById.set(entry.id, {
+        file: entry.file,
+        updatedAt: entry.updatedAt,
+        record: cloneRecord(record)
+      });
+    }
+  }
+  setRecordStoreCache(key, {
+    recordKey,
+    indexStat: stat,
+    index: cloneRecord(index),
+    entriesById,
+    complete: entriesById.size === index.records.length,
+    ...(revision !== undefined ? { revision } : {})
+  });
+}
+
+async function loadRecordStoreCached<TRecord extends { id: string }, TKey extends string>(
+  root: vscode.Uri,
+  indexUri: vscode.Uri,
+  recordKey: TKey,
+  checkOrphans: boolean,
+  computeRevision = false,
+  locked = true
+): Promise<LoadedRecordStore<TRecord> | undefined> {
+  const cacheKey = cacheKeyForIndexUri(indexUri);
+  if (!cacheKey) {
+    const index = await loadRecordsIndex(indexUri, true, locked);
+    if (!index) {
+      if (checkOrphans) {
+        const orphanFiles = await listRecordFiles(root);
+        if (orphanFiles.length > 0) {
+          throw new Error(`Record store index is missing while record files still exist: ${indexUri.fsPath}`);
+        }
+      }
+      return undefined;
+    }
+    const files = await loadRecordFilesInBatches<TRecord, TKey>(root, index.records, recordKey, true);
+    const records = files.filter((record): record is TRecord => record !== undefined);
+    return {
+      index,
+      records,
+      ...(computeRevision ? { revision: createStorageRevision(records) } : {})
+    };
+  }
+
+  const statBefore = await statFileStamp(cacheKey);
+  if (!statBefore) {
+    recordStoreCache.delete(cacheKey);
+    if (checkOrphans && await directoryExists(path.dirname(cacheKey))) {
+      const orphanFiles = await listRecordFiles(root);
+      if (orphanFiles.length > 0) {
+        if (!locked) throw createLockFallbackError('Record store index absent during unlocked read while record files exist');
+        throw new Error(`Record store index is missing while record files still exist: ${indexUri.fsPath}`);
+      }
+    }
+    return undefined;
+  }
+
+  // Warm complete hit is linearizable before any concurrent writer commits index.json.
+  const existing = recordStoreCache.get(cacheKey);
+  if (existing && existing.recordKey === recordKey && existing.complete && sameIndexStat(existing.indexStat, statBefore)) {
+    touchRecordStoreCache(cacheKey, existing);
+    const records = orderedCachedRecords<TRecord>(existing);
+    let revision = existing.revision;
+    if (computeRevision && revision === undefined) {
+      revision = createStorageRevision(records);
+      existing.revision = revision;
+    }
+    return {
+      index: cloneRecord(existing.index),
+      records,
+      ...(computeRevision ? { revision } : {})
+    };
+  }
+
+  // Unlocked cache miss / partial fill must never observe an in-place writer mid-commit.
+  if (!locked && await isRecordStoreLockHeld(indexUri)) {
+    throw createLockFallbackError('Record store lock active before unlocked read');
+  }
+
+  const sameIndexPartial = existing && existing.recordKey === recordKey && sameIndexStat(existing.indexStat, statBefore)
+    ? existing
+    : undefined;
+  const index = sameIndexPartial ? sameIndexPartial.index : await loadRecordsIndex(indexUri, true, locked);
+  if (!index) {
+    recordStoreCache.delete(cacheKey);
+    if (!locked) throw createLockFallbackError('Record store index disappeared during unlocked read');
+    if (checkOrphans && await directoryExists(path.dirname(cacheKey))) {
+      const orphanFiles = await listRecordFiles(root);
+      if (orphanFiles.length > 0) {
+        throw new Error(`Record store index is missing while record files still exist: ${indexUri.fsPath}`);
+      }
+    }
+    return undefined;
+  }
+
+  const reusableSource = existing && existing.recordKey === recordKey ? existing.entriesById : undefined;
+  const existingSavedAt = existing && existing.recordKey === recordKey ? existing.index.savedAt : undefined;
+  const entriesById = new Map<string, CachedRecordEntry>();
+  const toLoad: RecordIndexRecord[] = [];
+  for (const entry of index.records) {
+    const prev = reusableSource?.get(entry.id);
+    const canReuse = prev !== undefined
+      && prev.file === entry.file
+      && prev.updatedAt === entry.updatedAt
+      && (
+        sameIndexPartial !== undefined
+        || (entry.updatedAt !== index.savedAt && prev.updatedAt !== existingSavedAt)
+      );
+    if (canReuse) {
+      entriesById.set(entry.id, prev);
+    } else {
+      toLoad.push(entry);
+    }
+  }
+
+  if (toLoad.length > 0) {
+    const loaded = await loadRecordFilesInBatches<TRecord, TKey>(root, toLoad, recordKey, true);
+    for (let indexPos = 0; indexPos < toLoad.length; indexPos++) {
+      const meta = toLoad[indexPos];
+      const record = loaded[indexPos];
+      if (record) {
+        entriesById.set(meta.id, { file: meta.file, updatedAt: meta.updatedAt, record });
+      }
+    }
+  }
+
+  const statAfter = await statFileStamp(cacheKey);
+  if (!locked) {
+    if (!statAfter || !sameIndexStat(statBefore, statAfter) || await isRecordStoreLockHeld(indexUri)) {
+      throw createLockFallbackError('Record store changed or locked during unlocked read');
+    }
+  }
+
+  const orderedRaw: TRecord[] = [];
+  for (const entry of index.records) {
+    const loaded = entriesById.get(entry.id);
+    if (loaded) orderedRaw.push(loaded.record as TRecord);
+  }
+  const revision = computeRevision ? createStorageRevision(orderedRaw) : undefined;
+
+  if (statAfter && sameIndexStat(statBefore, statAfter)) {
+    setRecordStoreCache(cacheKey, {
+      recordKey,
+      indexStat: statBefore,
+      index: cloneRecord(index),
+      entriesById,
+      complete: entriesById.size === index.records.length,
+      ...(revision !== undefined ? { revision } : {})
+    });
+  }
+
+  return {
+    index: cloneRecord(index),
+    records: cloneRecords(orderedRaw),
+    ...(revision !== undefined ? { revision } : {})
+  };
+}
+
+async function loadRecordStoreSubsetCached<TRecord extends { id: string }, TKey extends string>(
+  root: vscode.Uri,
+  indexUri: vscode.Uri,
+  recordKey: TKey,
+  predicate: (id: string) => boolean,
+  locked = true
+): Promise<TRecord[]> {
+  const cacheKey = cacheKeyForIndexUri(indexUri);
+  if (!cacheKey) {
+    const index = await loadRecordsIndex(indexUri, true, locked);
+    if (!index) return [];
+    const wantedRecords = index.records.filter((record) => predicate(record.id));
+    if (wantedRecords.length === 0) return [];
+    const files = await loadRecordFilesInBatches<TRecord, TKey>(root, wantedRecords, recordKey, true);
+    return files.filter((record): record is TRecord => record !== undefined);
+  }
+
+  const statBefore = await statFileStamp(cacheKey);
+  if (!statBefore) {
+    recordStoreCache.delete(cacheKey);
+    return [];
+  }
+
+  const existing = recordStoreCache.get(cacheKey);
+  const sameStat = existing && existing.recordKey === recordKey && sameIndexStat(existing.indexStat, statBefore)
+    ? existing
+    : undefined;
+
+  if (sameStat) {
+    touchRecordStoreCache(cacheKey, sameStat);
+    const wantedRecords = sameStat.index.records.filter((record) => predicate(record.id));
+    if (wantedRecords.length === 0) return [];
+    const missing: RecordIndexRecord[] = [];
+    for (const entry of wantedRecords) {
+      if (!sameStat.entriesById.has(entry.id)) missing.push(entry);
+    }
+    if (missing.length === 0) {
+      const result: TRecord[] = [];
+      for (const entry of wantedRecords) {
+        const loaded = sameStat.entriesById.get(entry.id);
+        if (loaded) result.push(cloneRecord(loaded.record as TRecord));
+      }
+      return result;
+    }
+
+    if (!locked && await isRecordStoreLockHeld(indexUri)) {
+      throw createLockFallbackError('Record store lock active before unlocked subset read');
+    }
+    const loaded = await loadRecordFilesInBatches<TRecord, TKey>(root, missing, recordKey, true);
+    const statAfter = await statFileStamp(cacheKey);
+    if (!locked) {
+      if (!statAfter || !sameIndexStat(statBefore, statAfter) || await isRecordStoreLockHeld(indexUri)) {
+        throw createLockFallbackError('Record store changed or locked during unlocked subset read');
+      }
+    }
+    const canUpdateCache = statAfter !== undefined && sameIndexStat(statBefore, statAfter);
+    const loadedMap = new Map<string, TRecord>();
+    for (let i = 0; i < missing.length; i++) {
+      const meta = missing[i];
+      const record = loaded[i];
+      if (!record) continue;
+      loadedMap.set(meta.id, record);
+      if (canUpdateCache) {
+        sameStat.entriesById.set(meta.id, { file: meta.file, updatedAt: meta.updatedAt, record });
+      }
+    }
+    if (canUpdateCache && sameStat.entriesById.size === sameStat.index.records.length) {
+      sameStat.complete = true;
+    }
+    const result: TRecord[] = [];
+    for (const entry of wantedRecords) {
+      const record = loadedMap.get(entry.id) ?? (sameStat.entriesById.get(entry.id)?.record as TRecord | undefined);
+      if (record) result.push(cloneRecord(record));
+    }
+    return result;
+  }
+
+  if (!locked && await isRecordStoreLockHeld(indexUri)) {
+    throw createLockFallbackError('Record store lock active before unlocked index read');
+  }
+
+  const index = await loadRecordsIndex(indexUri, true, locked);
+  if (!index) {
+    recordStoreCache.delete(cacheKey);
+    if (!locked) throw createLockFallbackError('Record store index disappeared during unlocked subset read');
+    return [];
+  }
+
+  const reusableSource = existing && existing.recordKey === recordKey ? existing.entriesById : undefined;
+  const existingSavedAt = existing && existing.recordKey === recordKey ? existing.index.savedAt : undefined;
+  const entriesById = new Map<string, CachedRecordEntry>();
+  // Preserve unchanged entries from previous cache so we do not lose warm records on a 1-record write.
+  if (reusableSource) {
+    for (const entry of index.records) {
+      const prev = reusableSource.get(entry.id);
+      if (
+        prev
+        && prev.file === entry.file
+        && prev.updatedAt === entry.updatedAt
+        && entry.updatedAt !== index.savedAt
+        && prev.updatedAt !== existingSavedAt
+      ) {
+        entriesById.set(entry.id, prev);
+      }
+    }
+  }
+
+  const wantedRecords = index.records.filter((record) => predicate(record.id));
+  const toLoad = wantedRecords.filter((entry) => !entriesById.has(entry.id));
+  if (toLoad.length > 0) {
+    const loaded = await loadRecordFilesInBatches<TRecord, TKey>(root, toLoad, recordKey, true);
+    for (let i = 0; i < toLoad.length; i++) {
+      const meta = toLoad[i];
+      const record = loaded[i];
+      if (record) {
+        entriesById.set(meta.id, { file: meta.file, updatedAt: meta.updatedAt, record });
+      }
+    }
+  }
+
+  const statAfter = await statFileStamp(cacheKey);
+  if (!locked) {
+    if (!statAfter || !sameIndexStat(statBefore, statAfter) || await isRecordStoreLockHeld(indexUri)) {
+      throw createLockFallbackError('Record store changed or locked during unlocked subset read');
+    }
+  }
+
+  if (statAfter && sameIndexStat(statBefore, statAfter)) {
+    setRecordStoreCache(cacheKey, {
+      recordKey,
+      indexStat: statBefore,
+      index: cloneRecord(index),
+      entriesById,
+      complete: entriesById.size === index.records.length
+    });
+  }
+
+  const result: TRecord[] = [];
+  for (const entry of wantedRecords) {
+    const loaded = entriesById.get(entry.id);
+    if (loaded) result.push(cloneRecord(loaded.record as TRecord));
+  }
+  return result;
+}
+
+function createLockFallbackError(message: string): Error {
+  return Object.assign(new Error(message), { recordStoreLockFallback: true });
+}
+
+function isRecordStoreLockFallbackError(error: unknown): boolean {
+  const candidate = error as { recordStoreLockFallback?: unknown; recordStoreMissingIndexedRecord?: unknown };
+  return candidate?.recordStoreLockFallback === true
+    || candidate?.recordStoreMissingIndexedRecord === true
+    || isFileNotFound(error);
+}
+
+async function recordStoreLockExists(lockPath: string): Promise<boolean> {
+  try {
+    await fs.lstat(lockPath);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
+    throw error;
+  }
 }
 
 async function listRecordFiles(root: vscode.Uri): Promise<string[]> {
@@ -796,12 +1367,15 @@ async function readableIndexRecords<TRecord extends { id: string }, TKey extends
   return records.filter((record, index) => loaded[index]?.id === record.id);
 }
 
-async function loadRecordsIndex(indexUri: vscode.Uri, strict: boolean): Promise<RecordsIndexFile | undefined> {
+async function loadRecordsIndex(indexUri: vscode.Uri, strict: boolean, allowRepair = true): Promise<RecordsIndexFile | undefined> {
   const index = await readJson<RecordsIndexFile>(indexUri, { throwOnError: strict });
   if (index === undefined) return undefined;
   const normalized = normalizeRecordsIndexFile(index);
   if (normalized) {
-    if (normalized.repaired) await writeJson(indexUri, normalized.index);
+    if (normalized.repaired) {
+      if (!allowRepair) throw createLockFallbackError(`Record store index requires locked repair: ${indexUri.fsPath}`);
+      await writeJson(indexUri, normalized.index);
+    }
     return normalized.index;
   }
   if (strict) throw new Error(`Record store index is invalid: ${indexUri.fsPath}`);

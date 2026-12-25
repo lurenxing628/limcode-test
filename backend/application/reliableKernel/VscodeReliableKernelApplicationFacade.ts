@@ -117,6 +117,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   private readonly historyLeaseSignatures = new Map<string, { signature: string; expiresAtMs: number }>();
   private historyEntries: SidebarConversationHistoryEntry[] = [];
   private originLinks: ConversationOriginLinkRecord[] = [];
+  private conversationTitleById: Map<string, string> | undefined;
   private readonly historyPreviewByRevisionId = new Map<string, string>();
   private readonly historyTitleByRevisionId = new Map<string, string>();
   private historyContentReader: ConversationHistoryContentReader | undefined;
@@ -283,7 +284,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
             authority, runtimePlacement, holdForRelocatedWork,
             onConfigurationChanged: async () => {
               await facade?.commandRouter.refreshConfiguration();
-              await facade?.refreshConversationHistory();
+              if (facade && !facade.disposed) facade.historyEmitter.fire();
             }
           });
           // From its Host liveness on, other windows' maintenance sees this window as opening (busy)
@@ -369,7 +370,23 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
             })
           : [])
       ]);
-      await this.refreshConversationHistory();
+      const createdMs = timestampMs(now);
+      this.upsertLightweightHistoryEntry({
+        id: conversationId,
+        title: DEFAULT_CONVERSATION_TITLE,
+        preview: '',
+        previewState: 'empty',
+        messageCount: 0,
+        status: 'empty',
+        createdAt: createdMs,
+        updatedAt: createdMs,
+        ...(projectFolder ? {
+          projectFolderUri: projectFolder.uri.toString(),
+          projectName: projectFolder.name
+        } : {}),
+        isRunning: false
+      });
+      if (!this.disposed) this.historyEmitter.fire();
     });
     this.historyRevealEmitter.fire({
       conversationId,
@@ -390,7 +407,24 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       expectedRevisionId: request.expectedRevisionId,
       commandId: requireText(request.command?.commandId, 'Conversation fork commandId')
     });
-    await this.refreshConversationHistory();
+    const forkedRow = await this.maybeRow('Conversation', result.conversationId);
+    if (forkedRow) {
+      const title = typeof forkedRow.title === 'string' ? forkedRow.title : '';
+      const createdMs = timestampMs(forkedRow.created_at);
+      const updatedMs = timestampMs(forkedRow.updated_at) || createdMs;
+      this.upsertLightweightHistoryEntry({
+        id: result.conversationId,
+        title: displayConversationTitle({ id: result.conversationId, title }),
+        preview: '',
+        previewState: 'pending',
+        messageCount: 0,
+        status: 'empty',
+        createdAt: createdMs,
+        updatedAt: updatedMs,
+        isRunning: false
+      });
+    }
+    if (!this.disposed) this.historyEmitter.fire();
     await this.revealConversationHistoryTop(result.conversationId);
     return result;
   }
@@ -454,7 +488,8 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   public getConversationDisplayTitle(conversationId: string | undefined): string {
     if (!conversationId) return DEFAULT_CONVERSATION_TITLE;
     const entry = this.historyEntries.find((candidate) => candidate.id === conversationId);
-    return displayConversationTitle({ id: conversationId, title: entry?.title });
+    const title = entry?.title ?? this.conversationTitleById?.get(conversationId);
+    return displayConversationTitle({ id: conversationId, title });
   }
 
   public renameConversationTitle(conversationId: string, title: string): Promise<boolean> {
@@ -468,13 +503,15 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       if (!existing) return false;
       const normalized = title.trim();
       if (!normalized) throw new TypeError('Conversation 标题不能为空。');
+      const now = new Date().toISOString();
       await this.product.application.database.transaction([
         DOMAIN_REPOSITORIES.domain('Conversation').update(conversationId, {
           title: normalized,
-          updated_at: new Date().toISOString()
+          updated_at: now
         })
       ]);
-      await this.refreshConversationHistory();
+      this.rememberConversationTitle(conversationId, normalized, timestampMs(now));
+      if (!this.disposed) this.historyEmitter.fire();
       return true;
     });
   }
@@ -530,7 +567,10 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
         void vscode.window.showWarningMessage(`${EXTENSION_BRAND}：对话已删除，但没能记下删除记录，以后合并旧拷贝时这些对话可能会回来。`
           + `（${deleted.deletionRecordError}）`);
       }
-      await this.refreshConversationHistory();
+      for (const deletedId of deleted.deletedConversationIds) {
+        this.forgetConversationCache(deletedId);
+      }
+      if (!this.disposed) this.historyEmitter.fire();
       return deleted.deletedConversationIds;
     } finally {
       finishProgress?.();
@@ -886,6 +926,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       this.activeEditorSubscription = undefined;
       this.externalHistoryWatcher.cancel();
       this.historyContentReader = undefined;
+      this.conversationTitleById?.clear();
       this.historyPreviewByRevisionId.clear();
       this.historyTitleByRevisionId.clear();
       // Host handoff must not wait behind a projection read which the old Host no longer needs.
@@ -927,6 +968,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     }
     const leaseAcquired = this.interactionLeaseEdges.observe(commit);
     if (leaseAcquired || runtimeCommitNeedsInteractionAttention(commit)) this.scheduleInteractionAttentionRefresh();
+    this.applyConversationCommitChanges(commit);
     const historyLeaseChanged = this.observeHistoryLeaseChanges(commit);
     if (!historyLeaseChanged && !commit.changes.some((change) => [
       'Conversation',
@@ -948,13 +990,78 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       'PendingTurnInput'
     ].includes(change.domain))) return;
     // Preserve the first deadline; sustained commits must not starve the sidebar.
+    // Notify listeners directly so the visible sidebar fetches its own bounded page instead of
+    // running a duplicate eager 50-conversation all-scope projection here every 25ms.
     if (this.historyRefreshTimer !== undefined) return;
     this.historyRefreshTimer = setTimeout(() => {
       this.historyRefreshTimer = undefined;
-      void this.refreshConversationHistory().catch((error) => {
-        console.error('[LimCode] Reliable conversation history refresh failed.', error);
-      });
+      if (!this.disposed) this.historyEmitter.fire();
     }, 25);
+  }
+
+  private applyConversationCommitChanges(commit: Pick<RuntimeCommitResult, 'changes'>): void {
+    for (const change of commit.changes) {
+      if (change.domain !== 'Conversation') continue;
+      if (change.kind === 'remove') {
+        this.forgetConversationCache(change.id);
+        continue;
+      }
+      const record = change.record;
+      if (!record) continue;
+      const title = typeof record.title === 'string' ? record.title : undefined;
+      const updatedMs = timestampMs(record.updated_at);
+      this.rememberConversationTitle(change.id, title, updatedMs || undefined);
+    }
+  }
+
+  private rememberConversationTitle(conversationId: string, title: string | undefined, updatedAt?: number): void {
+    const cache = (this.conversationTitleById ??= new Map<string, string>());
+    if (title !== undefined) {
+      if (!cache.has(conversationId) || hasExplicitConversationTitle(title, conversationId)) {
+        cache.delete(conversationId);
+        cache.set(conversationId, title);
+        while (cache.size > HISTORY_CACHE_LIMIT * 2) {
+          const oldest = cache.keys().next().value;
+          if (oldest === undefined) break;
+          cache.delete(oldest);
+        }
+      }
+    }
+    const index = this.historyEntries.findIndex((entry) => entry.id === conversationId);
+    if (index < 0) return;
+    const current = this.historyEntries[index];
+    const nextTitle = title !== undefined && hasExplicitConversationTitle(title, conversationId)
+      ? displayConversationTitle({ id: conversationId, title })
+      : current.title;
+    const updated: SidebarConversationHistoryEntry = {
+      ...current,
+      title: nextTitle,
+      ...(updatedAt && updatedAt > current.updatedAt ? { updatedAt } : {})
+    };
+    if (updatedAt && updatedAt > current.updatedAt && index > 0) {
+      this.historyEntries.splice(index, 1);
+      this.historyEntries.unshift(updated);
+    } else {
+      this.historyEntries[index] = updated;
+    }
+  }
+
+  private upsertLightweightHistoryEntry(entry: SidebarConversationHistoryEntry): void {
+    this.rememberConversationTitle(entry.id, entry.title, entry.updatedAt);
+    this.historyEntries = [
+      entry,
+      ...this.historyEntries.filter((candidate) => candidate.id !== entry.id)
+    ].slice(0, HISTORY_CACHE_LIMIT);
+  }
+
+  private forgetConversationCache(conversationId: string): void {
+    this.conversationTitleById?.delete(conversationId);
+    if (this.historyEntries.length > 0) {
+      this.historyEntries = this.historyEntries.filter((entry) => entry.id !== conversationId);
+    }
+    if (this.originLinks.length > 0) {
+      this.originLinks = this.originLinks.filter((link) => link.conversationId !== conversationId);
+    }
   }
 
   private observeHistoryLeaseChanges(commit: Pick<RuntimeCommitResult, 'changes'>): boolean {
@@ -1075,6 +1182,10 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     if (this.disposed) return;
     this.historyEntries = page.entries;
     this.originLinks = page.originLinks;
+    const cache = (this.conversationTitleById ??= new Map<string, string>());
+    for (const entry of page.entries) {
+      cache.set(entry.id, entry.title);
+    }
     this.historyEmitter.fire();
   }
 
@@ -1268,6 +1379,16 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     entries: SidebarConversationHistoryEntry[],
     origins: ConversationOriginLinkRecord[]
   ): void {
+    const cache = (this.conversationTitleById ??= new Map<string, string>());
+    for (const entry of entries) {
+      cache.delete(entry.id);
+      cache.set(entry.id, entry.title);
+    }
+    while (cache.size > HISTORY_CACHE_LIMIT * 2) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
     const entryIds = new Set(entries.map((entry) => entry.id));
     this.historyEntries = [
       ...entries.map((entry) => ({ ...entry })),

@@ -148,6 +148,8 @@ export class VscodeReliableKernelCommandRouter {
   private configurationMutationQueue: Promise<void> = Promise.resolve();
   private readonly clientIdByWebview = new WeakMap<vscode.Webview, string>();
   private readonly settingsSaveBarrier = new GlobalSettingsSaveBarrier();
+  private capabilityRefreshInFlight = false;
+  private capabilityRefreshDirty = false;
   private closing = false;
 
   public constructor(
@@ -156,12 +158,28 @@ export class VscodeReliableKernelCommandRouter {
   ) {
     this.product.debugCapture.setListener(state => this.options.broadcast?.({ id: randomUUID(), type: BridgeMessageType.DebugCaptureResult, channel: 'diagnostics', payload: { state } }));
     this.product.toolHost.setStateChangeListener(() => {
-      if (this.closing || !this.options.broadcast) return;
-      void this.product.ensureCapabilitiesReady()
-        .then(() => this.closing ? undefined : this.configurationSnapshot())
-        .then((snapshot) => { if (snapshot && !this.closing) this.options.broadcast?.(snapshot); })
-        .catch((error) => console.warn('[LimCode] Failed to publish refreshed capability catalog.', error));
+      this.scheduleCapabilityCatalogBroadcast();
     });
+  }
+
+  private scheduleCapabilityCatalogBroadcast(): void {
+    if (this.closing || !this.options.broadcast) return;
+    if (this.capabilityRefreshInFlight) {
+      this.capabilityRefreshDirty = true;
+      return;
+    }
+    this.capabilityRefreshInFlight = true;
+    void this.product.ensureCapabilitiesReady()
+      .then(() => this.closing ? undefined : this.configurationSnapshot())
+      .then((snapshot) => { if (snapshot && !this.closing) this.options.broadcast?.(snapshot); })
+      .catch((error) => console.warn('[LimCode] Failed to publish refreshed capability catalog.', error))
+      .finally(() => {
+        this.capabilityRefreshInFlight = false;
+        if (this.capabilityRefreshDirty && !this.closing) {
+          this.capabilityRefreshDirty = false;
+          this.scheduleCapabilityCatalogBroadcast();
+        }
+      });
   }
 
   /** Reply through the existing typed rejection paths without dispatching against a retired Runtime. */

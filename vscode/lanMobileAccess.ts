@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -248,6 +249,15 @@ interface MobileSession {
 export class LanMobileAccessServer {
   private server: http.Server | undefined;
   private readonly sessions = new Map<string, MobileSession>();
+  private cachedIndexHtml: {
+    path: string;
+    dev: bigint;
+    ino: bigint;
+    size: bigint;
+    mtimeNs: bigint;
+    ctimeNs: bigint;
+    content: string;
+  } | undefined;
 
   public constructor(private readonly host: LanMobileAccessHost) {}
 
@@ -331,7 +341,7 @@ export class LanMobileAccessServer {
       case '/index.html': return this.sendIndex(response);
     }
     if (url.pathname.startsWith(`${LOCAL_IMAGE_ROUTE}/`)) return this.sendLocalImage(response, url.pathname.slice(LOCAL_IMAGE_ROUTE.length));
-    this.sendAsset(response, url.pathname);
+    return this.sendAsset(response, url.pathname);
   }
 
   private async status(application: ApplicationFacade, params: URLSearchParams): Promise<LanMobileStatus> {
@@ -482,22 +492,53 @@ export class LanMobileAccessServer {
     this.sendJson(response, { ok: true });
   }
 
-  private sendIndex(response: http.ServerResponse): void {
+  private async sendIndex(response: http.ServerResponse): Promise<void> {
     const indexPath = path.join(this.host.webviewRoot, 'index.html');
-    if (!fs.existsSync(indexPath)) {
+    const stat = await fsp.stat(indexPath, { bigint: true }).catch(() => undefined);
+    if (!stat || !stat.isFile()) {
       response.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }).end('没有找到 webview 构建产物');
       return;
     }
-    const html = fs.readFileSync(indexPath, 'utf8')
+    let rawHtml: string;
+    if (
+      this.cachedIndexHtml
+      && this.cachedIndexHtml.path === indexPath
+      && this.cachedIndexHtml.dev === stat.dev
+      && this.cachedIndexHtml.ino === stat.ino
+      && this.cachedIndexHtml.size === stat.size
+      && this.cachedIndexHtml.mtimeNs === stat.mtimeNs
+      && this.cachedIndexHtml.ctimeNs === stat.ctimeNs
+    ) {
+      rawHtml = this.cachedIndexHtml.content;
+    } else {
+      rawHtml = await fsp.readFile(indexPath, 'utf8');
+      this.cachedIndexHtml = {
+        path: indexPath,
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size,
+        mtimeNs: stat.mtimeNs,
+        ctimeNs: stat.ctimeNs,
+        content: rawHtml
+      };
+    }
+    const html = rawHtml
       .replace('<head>', () => `<head>${localImageMappingsMeta()}<style>${VSCODE_DARK_VARS_CSS}</style><script>${mobileShim(this.host.activeConversationId() ?? '', this.host.workspaceName())}</script>`)
       .replace('</head>', () => `<style>${MOBILE_LAYOUT_CSS}</style></head>`);
     response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }).end(html);
   }
 
-  private sendAsset(response: http.ServerResponse, pathname: string): void {
+  private async sendAsset(response: http.ServerResponse, pathname: string): Promise<void> {
     const root = path.resolve(this.host.webviewRoot);
-    const file = path.resolve(root, `.${decodeURIComponent(pathname)}`);
-    if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    let decoded: string;
+    try { decoded = decodeURIComponent(pathname); } catch { decoded = ''; }
+    const file = path.resolve(root, `.${decoded}`);
+    if (!decoded || !file.startsWith(root + path.sep)) {
+      response.writeHead(404).end();
+      return;
+    }
+    const stat = await fsp.stat(file).catch(() => undefined);
+    if (!stat || !stat.isFile()) {
       response.writeHead(404).end();
       return;
     }
@@ -511,7 +552,12 @@ export class LanMobileAccessServer {
     // Windows 上映射成 `/E:/...`，去掉开头的斜杠才是盘符路径。
     const file = path.resolve(process.platform === 'win32' ? decoded.replace(/^\/+/, '') : decoded);
     const type = LOCAL_IMAGE_TYPES[path.extname(file).toLowerCase()];
-    if (!decoded || !type || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    if (!decoded || !type) {
+      response.writeHead(404).end();
+      return;
+    }
+    const stat = await fsp.stat(file).catch(() => undefined);
+    if (!stat || !stat.isFile()) {
       response.writeHead(404).end();
       return;
     }

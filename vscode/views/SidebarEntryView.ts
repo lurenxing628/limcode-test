@@ -87,6 +87,7 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   private lastProjectFolderUri: string | undefined;
   private lastCursor: string | undefined;
   private activeWebview: vscode.Webview | undefined;
+  private webviewVisible = false;
   private historyRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   private historyRefreshDirty = false;
   private historyRefreshInFlight = false;
@@ -144,13 +145,39 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     this.historyRevealSubscription?.dispose();
     this.historyRevealSubscription = undefined;
     this.activeWebview = undefined;
+    this.webviewVisible = false;
   }
 
   public resolveWebviewView(webviewView: vscode.WebviewView): void {
     this.activeWebview = webviewView.webview;
+    this.webviewVisible = webviewView.visible !== false;
+    webviewView.onDidChangeVisibility?.(() => {
+      if (this.activeWebview !== webviewView.webview) return;
+      const visible = webviewView.visible !== false;
+      if (this.webviewVisible === visible) return;
+      this.webviewVisible = visible;
+      if (!visible) {
+        if (this.historyRefreshTimer !== undefined) {
+          clearTimeout(this.historyRefreshTimer);
+          this.historyRefreshTimer = undefined;
+          this.historyRefreshDirty = true;
+        }
+        return;
+      }
+      if (this.historyRefreshDirty && !this.historyRefreshInFlight && !this.disposed) {
+        this.historyRefreshDirty = false;
+        this.historyRefreshInFlight = true;
+        void this.postSidebarStateWhenReady(webviewView.webview, this.lastScopeKind, this.lastCursor, undefined, this.lastProjectFolderUri)
+          .finally(() => {
+            this.historyRefreshInFlight = false;
+            if (this.historyRefreshDirty && this.webviewVisible) this.scheduleConversationHistoryRefresh();
+          });
+      }
+    });
     webviewView.onDidDispose(() => {
       if (this.activeWebview !== webviewView.webview) return;
       this.activeWebview = undefined;
+      this.webviewVisible = false;
       this.historyRequestSeq += 1;
       this.historyRefreshDirty = false;
       if (this.historyRefreshTimer !== undefined) clearTimeout(this.historyRefreshTimer);
@@ -272,6 +299,21 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   }
 
   public refreshWorkspaceContext(): void {
+    if (
+      this.lastStateMessage
+      && this.backendApp
+      && !this.historyRefreshInFlight
+      && this.historyRefreshTimer === undefined
+    ) {
+      const nextScope = this.backendApp.getCurrentProjectHistoryScope();
+      const nextFolders = this.backendApp.getProjectFolderCandidates();
+      if (
+        sameHistoryScope(this.lastStateMessage.currentProjectScope, nextScope)
+        && sameProjectFolders(this.lastStateMessage.projectFolders, nextFolders)
+      ) {
+        return;
+      }
+    }
     // A current-project cursor is scoped to the previously active folder. Reset it before resolving
     // the new active editor/workspace folder so an opaque tree cursor cannot cross project scopes.
     if (this.lastScopeKind === 'currentProject') {
@@ -296,19 +338,21 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   private scheduleConversationHistoryRefresh(): void {
     if (this.disposed || !this.activeWebview) return;
     this.historyRefreshDirty = true;
+    // Pause background sidebar queries while the view is hidden; onDidChangeVisibility flushes on reveal.
+    if (!this.webviewVisible) return;
     // Keep the first deadline: a continuous event stream must not postpone the visible refresh.
     // Serialize automatic reads too, so slow reads are not perpetually superseded by newer ones.
     if (this.historyRefreshTimer !== undefined || this.historyRefreshInFlight) return;
     this.historyRefreshTimer = setTimeout(() => {
       this.historyRefreshTimer = undefined;
       const target = this.activeWebview;
-      if (this.disposed || !target) return;
+      if (this.disposed || !target || !this.webviewVisible) return;
       this.historyRefreshDirty = false;
       this.historyRefreshInFlight = true;
       void this.postSidebarStateWhenReady(target, this.lastScopeKind, this.lastCursor, undefined, this.lastProjectFolderUri)
         .finally(() => {
           this.historyRefreshInFlight = false;
-          if (this.historyRefreshDirty) this.scheduleConversationHistoryRefresh();
+          if (this.historyRefreshDirty && this.webviewVisible) this.scheduleConversationHistoryRefresh();
         });
     }, 180);
   }
@@ -489,6 +533,24 @@ class SidebarEntryViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       openConversations: MainPanel.getOpenConversationPanelStates()
     };
   }
+}
+
+function sameHistoryScope(left: ConversationHistoryScope, right: ConversationHistoryScope): boolean {
+  if (left.kind !== right.kind) return false;
+  return left.kind !== 'project' || right.kind !== 'project' || left.folderUri === right.folderUri;
+}
+
+function sameProjectFolders(
+  left: readonly ProjectFolderCandidateRecord[],
+  right: readonly ProjectFolderCandidateRecord[]
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i].uri !== right[i].uri || left[i].name !== right[i].name || left[i].index !== right[i].index) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function conversationHistoryScopeContains(scope: ConversationHistoryScope, projectFolderUri: string | undefined): boolean {

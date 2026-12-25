@@ -60,6 +60,23 @@ export interface LlmProviderConfigsSettingsResult {
   previousSettings?: LlmProviderConfigsRecord;
 }
 
+/** Fast read-only loader for internal callers that do not check `storageRevision` (skips SHA256). */
+export async function loadLlmProviderConfigs(paths: StoragePaths): Promise<LlmProviderConfigRecord[]> {
+  const root = configsRootUri(paths);
+  const indexUri = configsIndexUri(paths);
+  if (!await storageDirectoryExists(paths.settingsRootUri)) {
+    return providerSettingsFromRecords([createBootstrapProviderConfig(indexUri, false)]).configs;
+  }
+  const snapshot = await loadRecordStoreSnapshot<LlmProviderConfigRecord, typeof RECORD_KEY>(
+    root,
+    indexUri,
+    RECORD_KEY,
+    { computeRevision: false }
+  );
+  if (snapshot && snapshot.records.length > 0) return providerSettingsFromRecords(snapshot.records).configs;
+  return (await loadLlmProviderConfigsSettings(paths)).settings.configs;
+}
+
 export async function loadLlmProviderConfigsSettings(paths: StoragePaths): Promise<LlmProviderConfigsSettingsResult> {
   const root = configsRootUri(paths);
   const indexUri = configsIndexUri(paths);

@@ -92,58 +92,168 @@ export async function readPendingInteractionAttention(
   hostBootId: string,
   contentStore?: ContentAddressedStore
 ): Promise<PendingInteractionAttention[]> {
-  const requests = await listRows(database, 'InteractionRequest', { status: 'pending' }, 1000);
-  const resolved = await Promise.all(requests.map((request) => resolvePendingInteractionAttention(
-    database,
-    hostBootId,
-    request,
-    contentStore
-  )));
-  return resolved.filter((request): request is PendingInteractionAttention => request !== undefined);
+  const initialSnapshot = await database.snapshot([
+    DOMAIN_REPOSITORIES.domain('InteractionRequest').list({ where: { status: 'pending' }, limit: 1000 }),
+    DOMAIN_REPOSITORIES.domain('ExecutionLease').list({ where: { host_boot_id: hostBootId }, limit: 1000 })
+  ]);
+  const requests = requireRowList(initialSnapshot.snapshot[0], 'InteractionRequest');
+  const hostLeases = requireRowList(initialSnapshot.snapshot[1], 'ExecutionLease');
+  if (requests.length === 0 || hostLeases.length === 0) return [];
+
+  const candidates: Array<{
+    requestId: string;
+    kind: InteractionAttentionKind;
+    createdAt: number;
+  }> = [];
+  for (const request of requests) {
+    const kind = interactionAttentionKind(request.request_kind);
+    if (!kind) continue;
+    candidates.push({
+      requestId: requireText(request.id, 'InteractionRequest.id'),
+      kind,
+      createdAt: timestampMs(request.created_at)
+    });
+  }
+  if (candidates.length === 0) return [];
+
+  const ownerSnapshot = await database.snapshot(
+    candidates.map((candidate) =>
+      DOMAIN_REPOSITORIES.domain('InteractionOwnerLink').list({ where: { request_id: candidate.requestId }, limit: 2 })
+    )
+  );
+  // Pre-filter by this Host's leases when the initial lease page is complete (< 1000).
+  const hostLeaseTurnIds = hostLeases.length < 1000
+    ? new Set(hostLeases.map((lease) => String(lease.turn_id)))
+    : undefined;
+
+  const ownedCandidates: Array<{
+    requestId: string;
+    kind: InteractionAttentionKind;
+    createdAt: number;
+    turnId: string;
+  }> = [];
+  const uniqueTurnIds: string[] = [];
+  const seenTurnIds = new Set<string>();
+  for (let i = 0; i < candidates.length; i++) {
+    const owners = requireRowList(ownerSnapshot.snapshot[i], 'InteractionOwnerLink');
+    if (owners.length !== 1) continue;
+    const turnId = requireText(owners[0].turn_id, 'InteractionOwnerLink.turn_id');
+    if (hostLeaseTurnIds && !hostLeaseTurnIds.has(turnId)) continue;
+    ownedCandidates.push({ ...candidates[i], turnId });
+    if (!seenTurnIds.has(turnId)) {
+      seenTurnIds.add(turnId);
+      uniqueTurnIds.push(turnId);
+    }
+  }
+  if (uniqueTurnIds.length === 0) return [];
+
+  // Batch ExecutionLease, Turn and ChildExecutionTurnLink per unique Turn before checking child-task lineage.
+  const turnReads = uniqueTurnIds.flatMap((turnId) => [
+    DOMAIN_REPOSITORIES.domain('ExecutionLease').list({ where: { turn_id: turnId }, limit: 2 }),
+    DOMAIN_REPOSITORIES.domain('Turn').get(turnId),
+    DOMAIN_REPOSITORIES.domain('ChildExecutionTurnLink').list({ where: { turn_id: turnId }, limit: 2 })
+  ]);
+  const turnSnapshot = await database.snapshot(turnReads);
+  const turnInfoById = new Map<string, {
+    conversationId: string;
+    childMembershipCount: number;
+  }>();
+  for (let i = 0; i < uniqueTurnIds.length; i++) {
+    const turnId = uniqueTurnIds[i];
+    const leases = requireRowList(turnSnapshot.snapshot[i * 3], 'ExecutionLease');
+    const turn = asRowOrNull(turnSnapshot.snapshot[i * 3 + 1]);
+    const childMemberships = requireRowList(turnSnapshot.snapshot[i * 3 + 2], 'ChildExecutionTurnLink');
+    if (leases.length !== 1 || leases[0].host_boot_id !== hostBootId || !turn) continue;
+    turnInfoById.set(turnId, {
+      conversationId: requireText(turn.conversation_id, 'Turn.conversation_id'),
+      childMembershipCount: childMemberships.length
+    });
+  }
+  if (turnInfoById.size === 0) return [];
+
+  // Only check child-task lineage for ask_user Turns leased by THIS Host that actually belong to a ChildExecution.
+  const childTaskCheckTurnIds = new Set<string>();
+  for (const candidate of ownedCandidates) {
+    if (candidate.kind !== 'ask_user') continue;
+    const info = turnInfoById.get(candidate.turnId);
+    if (info && info.childMembershipCount === 1) childTaskCheckTurnIds.add(candidate.turnId);
+  }
+  const childTaskTurnResult = new Map<string, boolean>();
+  if (childTaskCheckTurnIds.size > 0) {
+    const entries = await Promise.all([...childTaskCheckTurnIds].map(async (turnId) => {
+      // Only suppress VS Code attention toasts for parent-dispatched child-task Turns (which route
+      // ask_user to the direct parent Agent). A user-authored Turn started directly inside a child
+      // conversation tab still belongs to the human user and must keep its toast.
+      const isTaskTurn = contentStore
+        ? await isChildTaskTurn(database, contentStore, turnId)
+        : await isChildTaskTurnWithoutContentStore(database, turnId);
+      return [turnId, isTaskTurn] as const;
+    }));
+    for (const [turnId, isTaskTurn] of entries) {
+      childTaskTurnResult.set(turnId, isTaskTurn);
+    }
+  }
+
+  const surviving: Array<{
+    requestId: string;
+    kind: InteractionAttentionKind;
+    createdAt: number;
+    conversationId: string;
+  }> = [];
+  const uniqueConversationIds: string[] = [];
+  const seenConversationIds = new Set<string>();
+  for (const candidate of ownedCandidates) {
+    const info = turnInfoById.get(candidate.turnId);
+    if (!info) continue;
+    if (candidate.kind === 'plan_review' && info.childMembershipCount > 0) continue;
+    if (candidate.kind === 'ask_user' && childTaskTurnResult.get(candidate.turnId) === true) continue;
+    surviving.push({
+      requestId: candidate.requestId,
+      kind: candidate.kind,
+      createdAt: candidate.createdAt,
+      conversationId: info.conversationId
+    });
+    if (!seenConversationIds.has(info.conversationId)) {
+      seenConversationIds.add(info.conversationId);
+      uniqueConversationIds.push(info.conversationId);
+    }
+  }
+  if (surviving.length === 0) return [];
+
+  const conversationSnapshot = await database.snapshot(
+    uniqueConversationIds.map((conversationId) => DOMAIN_REPOSITORIES.domain('Conversation').get(conversationId))
+  );
+  const conversationById = new Map<string, DomainRow>();
+  for (let i = 0; i < uniqueConversationIds.length; i++) {
+    const conversation = asRowOrNull(conversationSnapshot.snapshot[i]);
+    if (conversation) conversationById.set(uniqueConversationIds[i], conversation);
+  }
+
+  const results: PendingInteractionAttention[] = [];
+  for (const item of surviving) {
+    const conversation = conversationById.get(item.conversationId);
+    if (!conversation) continue;
+    results.push({
+      requestId: item.requestId,
+      kind: item.kind,
+      conversationId: item.conversationId,
+      conversationTitle: displayConversationTitle({
+        id: item.conversationId,
+        title: typeof conversation.title === 'string' ? conversation.title : ''
+      }),
+      createdAt: item.createdAt
+    });
+  }
+  return results;
 }
 
-async function resolvePendingInteractionAttention(
-  database: RuntimeDatabase,
-  hostBootId: string,
-  request: DomainRow,
-  contentStore?: ContentAddressedStore
-): Promise<PendingInteractionAttention | undefined> {
-  const kind = interactionAttentionKind(request.request_kind);
-  if (!kind) return undefined;
-  const requestId = requireText(request.id, 'InteractionRequest.id');
-  const owners = await listRows(database, 'InteractionOwnerLink', { request_id: requestId }, 2);
-  if (owners.length !== 1) return undefined;
-  const turnId = requireText(owners[0].turn_id, 'InteractionOwnerLink.turn_id');
-  if (kind === 'plan_review') {
-    const childMemberships = await listRows(database, 'ChildExecutionTurnLink', { turn_id: turnId }, 1);
-    if (childMemberships.length > 0) return undefined;
-  } else if (kind === 'ask_user') {
-    // Only suppress VS Code attention toasts for parent-dispatched child-task Turns (which route
-    // ask_user to the direct parent Agent). A user-authored Turn started directly inside a child
-    // conversation tab still belongs to the human user and must keep its toast.
-    const isTaskTurn = contentStore
-      ? await isChildTaskTurn(database, contentStore, turnId)
-      : await isChildTaskTurnWithoutContentStore(database, turnId);
-    if (isTaskTurn) return undefined;
-  }
-  const leases = await listRows(database, 'ExecutionLease', { turn_id: turnId }, 2);
-  if (leases.length !== 1 || leases[0].host_boot_id !== hostBootId) return undefined;
-  const turn = await maybeRow(database, 'Turn', turnId);
-  if (!turn) return undefined;
-  const conversationId = requireText(turn.conversation_id, 'Turn.conversation_id');
-  const conversation = await maybeRow(database, 'Conversation', conversationId);
-  if (!conversation) return undefined;
-  const conversationTitle = displayConversationTitle({
-    id: conversationId,
-    title: typeof conversation.title === 'string' ? conversation.title : ''
-  });
-  return {
-    requestId,
-    kind,
-    conversationId,
-    conversationTitle,
-    createdAt: timestampMs(request.created_at)
-  };
+function requireRowList(value: DomainRow | DomainRow[] | null, domain: string): DomainRow[] {
+  if (!Array.isArray(value)) throw new TypeError(`${domain} list 未返回数组。`);
+  return value;
+}
+
+function asRowOrNull(value: DomainRow | DomainRow[] | null): DomainRow | null {
+  return value && !Array.isArray(value) ? value : null;
 }
 
 /** Extension Host-local notification dedupe; reliable Interaction rows remain the decision authority. */

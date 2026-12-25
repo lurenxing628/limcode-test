@@ -7,7 +7,7 @@ import { canonicalModelProfile, loadScopedModelProfiles } from './scopedModelPro
 import { canonicalLlmProviderKind } from '../../shared/protocol';
 import { resolveSavedSessionThinkingOverride, validateSessionThinkingOverride } from '../../shared/sessionThinking';
 import { compatibleChildThinkingOverride } from './childThinkingInheritance';
-import { loadLlmProviderConfigsSettings } from '../capabilities/vscodeStorage/llmProviderConfigs';
+import { loadLlmProviderConfigs } from '../capabilities/vscodeStorage/llmProviderConfigs';
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import type {
@@ -58,8 +58,13 @@ import {
 } from '../../shared/workEnvironmentCatalog';
 import type { StoragePaths } from '../capabilities/vscodeStorage/paths';
 import {
+  isRecordStoreLockHeld,
   loadRecordStore,
+  loadRecordStoreByIds,
+  loadRecordStoreMatchingIndexIds,
+  sameRecordStoreIndexStat,
   saveRecordStore,
+  statRecordStoreIndex,
   withRecordStoreTransaction
 } from '../capabilities/vscodeStorage/recordStore';
 import { createDefaultAgentBlueprints } from '../world/modules/agent/blueprints';
@@ -99,6 +104,9 @@ interface StoreSpec<TRecord extends { id: string }, TKey extends string> {
   key: TKey;
   idPrefix: string;
   label(record: TRecord): string;
+  /** Canonical prefix & deterministic id for scoped link stores so index-level prefiltering skips unrelated conversations. */
+  scopeLinkPrefix?: string;
+  scopeLinkId?(scope: ScopeRef): string;
   /** 读取时规范化旧格式记录（例如原 DeepSeek 渠道类型）。 */
   normalize?(record: TRecord): TRecord;
 }
@@ -170,14 +178,46 @@ export class VscodeConfigurationMutations {
       ...(receipt ?? {}), outcome: receipt ? 'committed' : 'observed' };
   }
 
-  public readModelProfileScope(capture: ModelProfileRootCapture, input: ModelProfileScopeReadPayload, effective?: () => Promise<ChatModelOverrideRecord | undefined>, externalFence?: () => void): Promise<ModelProfileScopeSnapshotPayload> {
+  public async readModelProfileScope(capture: ModelProfileRootCapture, input: ModelProfileScopeReadPayload, effective?: () => Promise<ChatModelOverrideRecord | undefined>, externalFence?: () => void): Promise<ModelProfileScopeSnapshotPayload> {
     const scope = normalizeScope(input.scopeKind, input.scopeId);
-    return withRecordStoreTransaction(vscode.Uri.joinPath(capture.paths.settingsRootUri, CONFIGURATION_MUTATION_LOCK), async () => {
-      this.assertModelProfileRoot(capture); externalFence?.();
+    const lockUri = vscode.Uri.joinPath(capture.paths.settingsRootUri, CONFIGURATION_MUTATION_LOCK);
+    const readLocked = () => withRecordStoreTransaction(lockUri, async () => {
+      this.assertModelProfileRoot(capture);
+      externalFence?.();
       const observed = await this.modelProfileObservation(capture, scope, effective);
       externalFence?.();
       return observed;
     });
+    // Record-first set and link-first clear allow lock-free reads ONLY when no configuration
+    // mutation lock is held before/after and neither profile nor link index flipped mid-read.
+    this.assertModelProfileRoot(capture);
+    externalFence?.();
+    const [lockHeldBefore, linksStatBefore, profilesStatBefore] = await Promise.all([
+      isRecordStoreLockHeld(lockUri),
+      statRecordStoreIndex(capture.paths.modelProfileScopeLinksIndexUri),
+      statRecordStoreIndex(capture.paths.modelProfilesIndexUri)
+    ]);
+    if (lockHeldBefore) return readLocked();
+    try {
+      const observed = await this.modelProfileObservation(capture, scope, effective);
+      const [lockHeldAfter, linksStatAfter, profilesStatAfter] = await Promise.all([
+        isRecordStoreLockHeld(lockUri),
+        statRecordStoreIndex(capture.paths.modelProfileScopeLinksIndexUri),
+        statRecordStoreIndex(capture.paths.modelProfilesIndexUri)
+      ]);
+      if (
+        lockHeldAfter
+        || !sameRecordStoreIndexStat(linksStatBefore, linksStatAfter)
+        || !sameRecordStoreIndexStat(profilesStatBefore, profilesStatAfter)
+      ) {
+        return readLocked();
+      }
+      externalFence?.();
+      return observed;
+    } catch (error) {
+      if (!isRetryableModelProfileReadRaceError(error)) throw error;
+      return readLocked();
+    }
   }
 
   /** External UI CAS only. Internal child initialization/Fork keep their existing locked methods. */
@@ -243,8 +283,8 @@ export class VscodeConfigurationMutations {
         }
       }
       if (profile?.thinkingOverride) {
-        const providers = await loadLlmProviderConfigsSettings(capture.paths);
-        const provider = providers.settings.configs.find(item => item.id === profile!.providerConfigId);
+        const providerConfigs = await loadLlmProviderConfigs(capture.paths);
+        const provider = providerConfigs.find(item => item.id === profile!.providerConfigId);
         if (!provider || provider.provider !== profile.provider || !(provider.model === profile.model || provider.models.some(item => item.id === profile!.model))) throw new Error('思维覆盖模型已改变。');
         const modelConfig = provider.modelConfigs.find(item => item.modelId === profile!.model);
         const body = modelConfig ? modelConfig.requestBody : provider.requestBody;
@@ -454,8 +494,8 @@ export class VscodeConfigurationMutations {
       let thinkingOverride: SessionThinkingOverride | undefined;
       if (payload.thinkingOverride != null) {
         if (scope.scopeKind !== 'conversation') throw new Error('思维覆盖仅限当前对话。');
-        const providers = await loadLlmProviderConfigsSettings(paths);
-        const provider = providers.settings.configs.find((item) => item.id === payload.providerConfigId);
+        const providerConfigs = await loadLlmProviderConfigs(paths);
+        const provider = providerConfigs.find((item) => item.id === payload.providerConfigId);
         if (!provider || provider.provider !== canonicalLlmProviderKind(payload.provider) || !(provider.model === model || provider.models.some((item) => item.id === model))) throw new Error('思维覆盖的渠道或模型不存在。');
         const modelConfig = provider.modelConfigs.find((item) => item.modelId === model);
         if (hasThinkingBodyConflict(provider.provider, modelConfig ? modelConfig.requestBody : provider.requestBody)) throw new Error('自定义请求体控制思维或输出参数；请先在渠道设置中解除冲突。');
@@ -509,25 +549,26 @@ export class VscodeConfigurationMutations {
     return this.mutate(async (paths) => {
       const recordStore = modelProfileStore(paths);
       const linkStore = modelProfileLinkStore(paths);
-      const [records, links] = await Promise.all([loadStore(recordStore), loadStore(linkStore)]);
-      const matching = links.filter((link) => scopeMatches(link, scope));
+      const matching = await loadMatchingScopeLinks(linkStore, scope);
       if (matching.length > 1) {
         throw new Error(`Conversation ${scope.scopeId} 存在多个 active ModelProfileScopeLink。`);
       }
       if (matching.length === 1) {
         const recordId = matching[0].modelProfileId;
-        if (!records.some((record) => record.id === recordId)) {
+        const found = await loadRecordStoreByIds(recordStore.root, recordStore.index, recordStore.key, [recordId]);
+        if (found.length === 0) {
           throw new Error(`Conversation ${scope.scopeId} 的 ModelProfileScopeLink 指向不存在的记录。`);
         }
         return { created: false };
       }
 
+      const [records, links] = await Promise.all([loadStore(recordStore), loadStore(linkStore)]);
       const now = Date.now();
       const providerConfigId = normalizedOptionalText(input.providerConfigId);
-       let thinkingOverride: SessionThinkingOverride | undefined;
-       if (input.thinkingOverride) {
-         const providers = await loadLlmProviderConfigsSettings(paths);
-         const provider = providers.settings.configs.find((item) => item.id === providerConfigId);
+      let thinkingOverride: SessionThinkingOverride | undefined;
+      if (input.thinkingOverride) {
+        const providerConfigs = await loadLlmProviderConfigs(paths);
+        const provider = providerConfigs.find((item) => item.id === providerConfigId);
          if (!provider || provider.provider !== canonicalLlmProviderKind(input.provider) || !(provider.model === model || provider.models.some((item) => item.id === model))) {
            throw new Error('子会话思维覆盖的渠道或模型不存在。');
          }
@@ -903,12 +944,18 @@ export class VscodeConfigurationMutations {
       const conversationId = requireId(conversationIdInput, 'conversationId');
       const workEnvironmentId = requireId(workEnvironmentIdInput, 'workEnvironmentId');
       const spec = conversationWorkEnvironmentLinkStore(paths);
-      const records = await loadStore(spec);
-      if (records.some((record) => record.conversationId === conversationId && record.role === 'active')) {
+      const existing = await loadRecordStoreMatchingIndexIds<ConversationWorkEnvironmentLinkRecord, 'link'>(
+        spec.root,
+        spec.index,
+        spec.key,
+        (id) => id === `conversation-work-environment:${conversationId}` || !id.startsWith('conversation-work-environment:')
+      );
+      if (existing.some((record) => record.conversationId === conversationId && record.role === 'active')) {
         return { created: false };
       }
       const environment = (await loadStore(workEnvironmentStore(paths))).find((record) => record.id === workEnvironmentId);
       if (!environment?.available) throw new Error(`工作环境不可用：${workEnvironmentId}`);
+      const records = await loadStore(spec);
       const now = Date.now();
       const record: ConversationWorkEnvironmentLinkRecord = {
         id: `conversation-work-environment:${conversationId}`,
@@ -967,14 +1014,24 @@ export class VscodeConfigurationMutations {
         (link, checkpointPolicyId, now) => ({ ...link, id: scopeLinkId('checkpoint-policy', target), ...target, checkpointPolicyId, createdAt: now, updatedAt: now }));
 
       const workflowStore = conversationWorkflowSelectionStore(paths);
-      const workflowSelections = await loadStore(workflowStore);
-      const sourceWorkflow = latest(workflowSelections.filter((record) =>
+      const matchedWorkflows = await loadRecordStoreMatchingIndexIds<ConversationWorkflowSelectionRecord, 'selection'>(
+        workflowStore.root,
+        workflowStore.index,
+        workflowStore.key,
+        (id) => !id.startsWith('conversation-workflow:')
+          || id === `conversation-workflow:global:${sourceConversationId}`
+          || id.startsWith(`conversation-workflow:workflow:${sourceConversationId}:`)
+          || id === `conversation-workflow:global:${targetConversationId}`
+          || id.startsWith(`conversation-workflow:workflow:${targetConversationId}:`)
+      );
+      const sourceWorkflow = latest(matchedWorkflows.filter((record) =>
         record.conversationId === sourceConversationId && record.role === 'active'
       ));
-      const targetWorkflow = latest(workflowSelections.filter((record) =>
+      const targetWorkflow = latest(matchedWorkflows.filter((record) =>
         record.conversationId === targetConversationId && record.role === 'active'
       ));
       if (sourceWorkflow && !targetWorkflow) {
+        const workflowSelections = await loadStore(workflowStore);
         const now = Date.now();
         const copy: ConversationWorkflowSelectionRecord = {
           ...plainClone(sourceWorkflow),
@@ -989,14 +1046,22 @@ export class VscodeConfigurationMutations {
       }
 
       const environmentStore = conversationWorkEnvironmentLinkStore(paths);
-      const environmentLinks = await loadStore(environmentStore);
-      const sourceEnvironment = latest(environmentLinks.filter((record) =>
+      const matchedEnvironments = await loadRecordStoreMatchingIndexIds<ConversationWorkEnvironmentLinkRecord, 'link'>(
+        environmentStore.root,
+        environmentStore.index,
+        environmentStore.key,
+        (id) => !id.startsWith('conversation-work-environment:')
+          || id === `conversation-work-environment:${sourceConversationId}`
+          || id === `conversation-work-environment:${targetConversationId}`
+      );
+      const sourceEnvironment = latest(matchedEnvironments.filter((record) =>
         record.conversationId === sourceConversationId && record.role === 'active'
       ));
-      const targetEnvironment = latest(environmentLinks.filter((record) =>
+      const targetEnvironment = latest(matchedEnvironments.filter((record) =>
         record.conversationId === targetConversationId && record.role === 'active'
       ));
       if (sourceEnvironment && !targetEnvironment) {
+        const environmentLinks = await loadStore(environmentStore);
         const now = Date.now();
         const copy: ConversationWorkEnvironmentLinkRecord = {
           ...plainClone(sourceEnvironment),
@@ -1021,13 +1086,28 @@ export class VscodeConfigurationMutations {
     return this.mutate(async (paths) => {
       await this.clearOwnerScopes(paths, 'conversation', conversationId);
       const workflowStore = conversationWorkflowSelectionStore(paths);
-      const workflowSelections = await loadStore(workflowStore);
-      if (workflowSelections.some((record) => record.conversationId === conversationId)) {
+      const matchedWorkflows = await loadRecordStoreMatchingIndexIds<ConversationWorkflowSelectionRecord, 'selection'>(
+        workflowStore.root,
+        workflowStore.index,
+        workflowStore.key,
+        (id) => !id.startsWith('conversation-workflow:')
+          || id === `conversation-workflow:global:${conversationId}`
+          || id.startsWith(`conversation-workflow:workflow:${conversationId}:`)
+      );
+      if (matchedWorkflows.some((record) => record.conversationId === conversationId)) {
+        const workflowSelections = await loadStore(workflowStore);
         await saveStore(workflowStore, workflowSelections.filter((record) => record.conversationId !== conversationId));
       }
       const environmentStore = conversationWorkEnvironmentLinkStore(paths);
-      const environmentLinks = await loadStore(environmentStore);
-      if (environmentLinks.some((record) => record.conversationId === conversationId)) {
+      const matchedEnvironments = await loadRecordStoreMatchingIndexIds<ConversationWorkEnvironmentLinkRecord, 'link'>(
+        environmentStore.root,
+        environmentStore.index,
+        environmentStore.key,
+        (id) => !id.startsWith('conversation-work-environment:')
+          || id === `conversation-work-environment:${conversationId}`
+      );
+      if (matchedEnvironments.some((record) => record.conversationId === conversationId)) {
+        const environmentLinks = await loadStore(environmentStore);
         await saveStore(environmentStore, environmentLinks.filter((record) => record.conversationId !== conversationId));
       }
     });
@@ -1070,9 +1150,10 @@ export class VscodeConfigurationMutations {
     linkedRecordId: (link: TLink) => string,
     buildLink: (source: TLink, recordId: string, now: number) => TLink
   ): Promise<void> {
+    const matchedLinks = await loadMatchingScopeLinks(linkStore, source, target);
+    const sourceLink = latest(matchedLinks.filter((link) => scopeMatches(link, source)));
+    if (!sourceLink || matchedLinks.some((link) => scopeMatches(link, target))) return;
     const [records, links] = await Promise.all([loadStore(recordStore), loadStore(linkStore)]);
-    const sourceLink = latest(links.filter((link) => scopeMatches(link, source)));
-    if (!sourceLink || links.some((link) => scopeMatches(link, target))) return;
     const sourceRecord = records.find((record) => record.id === linkedRecordId(sourceLink));
     if (!sourceRecord) throw new Error(`配置 Link ${sourceLink.id} 指向不存在的记录。`);
     const recordId = scopeRecordId(recordStore.idPrefix, target);
@@ -1120,6 +1201,8 @@ export class VscodeConfigurationMutations {
     linkedRecordId: (link: TLink) => string,
     guard: () => void = () => undefined
   ): Promise<void> {
+    const matchedLinks = await loadMatchingScopeLinks(linkStore, scope);
+    if (matchedLinks.length === 0) return;
     const [records, links] = await Promise.all([loadStore(recordStore), loadStore(linkStore)]);
     const removed = links.filter((link) => scopeMatches(link, scope));
     if (removed.length === 0) return;
@@ -1150,7 +1233,15 @@ function modelProfileStore(paths: StoragePaths): StoreSpec<ModelProfileRecord, '
 }
 
 function modelProfileLinkStore(paths: StoragePaths): StoreSpec<ModelProfileScopeLinkRecord, 'link'> {
-  return { root: paths.modelProfileScopeLinksRootUri, index: paths.modelProfileScopeLinksIndexUri, key: 'link', idPrefix: 'link', label: (record) => record.id };
+  return {
+    root: paths.modelProfileScopeLinksRootUri,
+    index: paths.modelProfileScopeLinksIndexUri,
+    key: 'link',
+    idPrefix: 'link',
+    label: (record) => record.id,
+    scopeLinkPrefix: 'model-profile-scope:',
+    scopeLinkId: (scope) => scopeLinkId('model-profile', scope)
+  };
 }
 
 function planReviewPolicyStore(paths: StoragePaths): StoreSpec<PlanReviewPolicyRecord, 'policy'> {
@@ -1158,7 +1249,15 @@ function planReviewPolicyStore(paths: StoragePaths): StoreSpec<PlanReviewPolicyR
 }
 
 function planReviewPolicyLinkStore(paths: StoragePaths): StoreSpec<PlanReviewPolicyScopeLinkRecord, 'link'> {
-  return { root: paths.planReviewPolicyScopeLinksRootUri, index: paths.planReviewPolicyScopeLinksIndexUri, key: 'link', idPrefix: 'link', label: (record) => record.id };
+  return {
+    root: paths.planReviewPolicyScopeLinksRootUri,
+    index: paths.planReviewPolicyScopeLinksIndexUri,
+    key: 'link',
+    idPrefix: 'link',
+    label: (record) => record.id,
+    scopeLinkPrefix: 'plan-review-policy-link:',
+    scopeLinkId: planReviewScopeLinkId
+  };
 }
 
 function toolPolicyStore(paths: StoragePaths): StoreSpec<ToolPolicyRecord, 'toolPolicy'> {
@@ -1166,7 +1265,15 @@ function toolPolicyStore(paths: StoragePaths): StoreSpec<ToolPolicyRecord, 'tool
 }
 
 function toolPolicyLinkStore(paths: StoragePaths): StoreSpec<ToolPolicyScopeLinkRecord, 'link'> {
-  return { root: paths.toolPolicyScopeLinksRootUri, index: paths.toolPolicyScopeLinksIndexUri, key: 'link', idPrefix: 'link', label: (record) => record.id };
+  return {
+    root: paths.toolPolicyScopeLinksRootUri,
+    index: paths.toolPolicyScopeLinksIndexUri,
+    key: 'link',
+    idPrefix: 'link',
+    label: (record) => record.id,
+    scopeLinkPrefix: 'tool-policy-scope:',
+    scopeLinkId: (scope) => scopeLinkId('tool-policy', scope)
+  };
 }
 
 function skillPolicyStore(paths: StoragePaths): StoreSpec<SkillPolicyRecord, 'skillPolicy'> {
@@ -1174,7 +1281,15 @@ function skillPolicyStore(paths: StoragePaths): StoreSpec<SkillPolicyRecord, 'sk
 }
 
 function skillPolicyLinkStore(paths: StoragePaths): StoreSpec<SkillPolicyScopeLinkRecord, 'link'> {
-  return { root: paths.skillPolicyScopeLinksRootUri, index: paths.skillPolicyScopeLinksIndexUri, key: 'link', idPrefix: 'link', label: (record) => record.id };
+  return {
+    root: paths.skillPolicyScopeLinksRootUri,
+    index: paths.skillPolicyScopeLinksIndexUri,
+    key: 'link',
+    idPrefix: 'link',
+    label: (record) => record.id,
+    scopeLinkPrefix: 'skill-policy-scope:',
+    scopeLinkId: (scope) => scopeLinkId('skill-policy', scope)
+  };
 }
 
 function systemPromptStore(paths: StoragePaths): StoreSpec<SystemPromptRecord, 'systemPrompt'> {
@@ -1182,7 +1297,15 @@ function systemPromptStore(paths: StoragePaths): StoreSpec<SystemPromptRecord, '
 }
 
 function systemPromptLinkStore(paths: StoragePaths): StoreSpec<SystemPromptScopeLinkRecord, 'link'> {
-  return { root: paths.systemPromptScopeLinksRootUri, index: paths.systemPromptScopeLinksIndexUri, key: 'link', idPrefix: 'link', label: (record) => record.id };
+  return {
+    root: paths.systemPromptScopeLinksRootUri,
+    index: paths.systemPromptScopeLinksIndexUri,
+    key: 'link',
+    idPrefix: 'link',
+    label: (record) => record.id,
+    scopeLinkPrefix: 'system-prompt-scope:',
+    scopeLinkId: (scope) => scopeLinkId('system-prompt', scope)
+  };
 }
 
 function runtimeContextStore(paths: StoragePaths): StoreSpec<RuntimeContextRecord, 'runtimeContext'> {
@@ -1190,7 +1313,15 @@ function runtimeContextStore(paths: StoragePaths): StoreSpec<RuntimeContextRecor
 }
 
 function runtimeContextLinkStore(paths: StoragePaths): StoreSpec<RuntimeContextScopeLinkRecord, 'link'> {
-  return { root: paths.runtimeContextScopeLinksRootUri, index: paths.runtimeContextScopeLinksIndexUri, key: 'link', idPrefix: 'link', label: (record) => record.id };
+  return {
+    root: paths.runtimeContextScopeLinksRootUri,
+    index: paths.runtimeContextScopeLinksIndexUri,
+    key: 'link',
+    idPrefix: 'link',
+    label: (record) => record.id,
+    scopeLinkPrefix: 'runtime-context-scope:',
+    scopeLinkId: (scope) => scopeLinkId('runtime-context', scope)
+  };
 }
 
 function workEnvironmentStore(paths: StoragePaths): StoreSpec<WorkEnvironmentRecord, 'workEnvironment'> {
@@ -1202,7 +1333,15 @@ function workEnvironmentPolicyStore(paths: StoragePaths): StoreSpec<WorkEnvironm
 }
 
 function workEnvironmentPolicyLinkStore(paths: StoragePaths): StoreSpec<WorkEnvironmentPolicyScopeLinkRecord, 'link'> {
-  return { root: paths.workEnvironmentPolicyScopeLinksRootUri, index: paths.workEnvironmentPolicyScopeLinksIndexUri, key: 'link', idPrefix: 'link', label: (record) => record.id };
+  return {
+    root: paths.workEnvironmentPolicyScopeLinksRootUri,
+    index: paths.workEnvironmentPolicyScopeLinksIndexUri,
+    key: 'link',
+    idPrefix: 'link',
+    label: (record) => record.id,
+    scopeLinkPrefix: 'work-environment-policy-scope:',
+    scopeLinkId: (scope) => scopeLinkId('work-environment-policy', scope)
+  };
 }
 
 function checkpointPolicyStore(paths: StoragePaths): StoreSpec<CheckpointPolicyRecord, 'policy'> {
@@ -1210,7 +1349,15 @@ function checkpointPolicyStore(paths: StoragePaths): StoreSpec<CheckpointPolicyR
 }
 
 function checkpointPolicyLinkStore(paths: StoragePaths): StoreSpec<CheckpointPolicyScopeLinkRecord, 'link'> {
-  return { root: paths.checkpointPolicyScopeLinksRootUri, index: paths.checkpointPolicyScopeLinksIndexUri, key: 'link', idPrefix: 'link', label: (record) => record.id };
+  return {
+    root: paths.checkpointPolicyScopeLinksRootUri,
+    index: paths.checkpointPolicyScopeLinksIndexUri,
+    key: 'link',
+    idPrefix: 'link',
+    label: (record) => record.id,
+    scopeLinkPrefix: 'checkpoint-policy-scope:',
+    scopeLinkId: (scope) => scopeLinkId('checkpoint-policy', scope)
+  };
 }
 
 function conversationWorkflowSelectionStore(paths: StoragePaths): StoreSpec<ConversationWorkflowSelectionRecord, 'selection'> {
@@ -1238,6 +1385,34 @@ async function loadStore<TRecord extends { id: string }, TKey extends string>(
 ): Promise<TRecord[]> {
   const records = (await loadRecordStore<TRecord, TKey>(spec.root, spec.index, spec.key)) ?? [];
   return spec.normalize ? records.map((record) => spec.normalize!(record)) : records;
+}
+
+async function loadMatchingScopeLinks<TLink extends ScopeLinkBase, TKey extends string>(
+  spec: StoreSpec<TLink, TKey>,
+  ...scopes: ScopeRef[]
+): Promise<TLink[]> {
+  const records = spec.scopeLinkPrefix && spec.scopeLinkId
+    ? await (async () => {
+        const prefix = spec.scopeLinkPrefix!;
+        const wantedIds = new Set(scopes.map((scope) => spec.scopeLinkId!(scope)));
+        return loadRecordStoreMatchingIndexIds<TLink, TKey>(
+          spec.root,
+          spec.index,
+          spec.key,
+          (id) => wantedIds.has(id) || !id.startsWith(prefix)
+        );
+      })()
+    : await loadStore(spec);
+  return records.filter((link) => scopes.some((scope) => scopeMatches(link, scope)));
+}
+
+function isRetryableModelProfileReadRaceError(error: unknown): boolean {
+  const candidate = error as { code?: unknown; message?: unknown; recordStoreMissingIndexedRecord?: unknown };
+  if (candidate?.recordStoreMissingIndexedRecord === true) return true;
+  if (candidate?.code === 'ENOENT') return true;
+  return typeof candidate?.message === 'string'
+    && (candidate.message.includes('ModelProfile scope link 指向缺失记录')
+      || candidate.message.includes('Indexed record file is missing or invalid'));
 }
 
 async function saveStore<TRecord extends { id: string }, TKey extends string>(

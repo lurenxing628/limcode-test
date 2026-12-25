@@ -39,6 +39,23 @@ export interface LlmCompressionConfigsSettingsResult {
   previousSettings?: LlmCompressionConfigsRecord;
 }
 
+/** Fast read-only loader for internal callers that do not check `storageRevision` (skips SHA256). */
+export async function loadLlmCompressionConfigs(paths: StoragePaths): Promise<LlmCompressionConfigRecord[]> {
+  const root = configsRootUri(paths);
+  const indexUri = configsIndexUri(paths);
+  if (!await storageDirectoryExists(paths.settingsRootUri)) {
+    return compressionSettingsFromRecords([createBootstrapCompressionConfig(indexUri, false)]).configs;
+  }
+  const snapshot = await loadRecordStoreSnapshot<LlmCompressionConfigRecord, typeof RECORD_KEY>(
+    root,
+    indexUri,
+    RECORD_KEY,
+    { computeRevision: false }
+  );
+  if (snapshot && snapshot.records.length > 0) return compressionSettingsFromRecords(snapshot.records).configs;
+  return (await loadLlmCompressionConfigsSettings(paths)).settings.configs;
+}
+
 export async function loadLlmCompressionConfigsSettings(paths: StoragePaths): Promise<LlmCompressionConfigsSettingsResult> {
   const root = configsRootUri(paths);
   const indexUri = configsIndexUri(paths);
