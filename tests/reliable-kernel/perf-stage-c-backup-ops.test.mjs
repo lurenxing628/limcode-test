@@ -3,8 +3,10 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
+import { Worker } from 'node:worker_threads';
 import { openStopFixture, load, repo } from './stop-control-fixture.mjs';
 
 const require = createRequire(import.meta.url);
@@ -885,4 +887,36 @@ test('subscribeExternalDataVersion supports true-idle slowdown and coalesced zer
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.ok(observed.length >= 2, `Expected fast polling to resume after setIdle(false), got ${observed.length} observations`);
   sub();
+});
+
+test('loading runtimeDatabase inside a non-main Worker thread does not execute runtimeBackupWorker or close parentPort', async () => {
+  const compiled = path.resolve(process.env.LIMCODE_TEST_EXTENSION_ROOT || 'dist/extension');
+  const worker = new Worker(`
+    const path = require('node:path');
+    const { parentPort, workerData } = require('node:worker_threads');
+    const runtimeDatabasePath = path.join(workerData.compiled, 'backend/reliableKernel/runtimeDatabase.js');
+    const backupWorkerPath = path.join(workerData.compiled, 'backend/reliableKernel/runtimeBackupWorker.js');
+    const { RuntimeDatabase } = require(runtimeDatabasePath);
+    const loadedBackupWorker = Boolean(require.cache[require.resolve(backupWorkerPath)]);
+    parentPort.on('message', (msg) => {
+      if (msg === 'ping') {
+        parentPort.postMessage({ kind: 'pong', hasRuntimeDatabase: typeof RuntimeDatabase === 'function', loadedBackupWorker });
+        parentPort.close();
+      }
+    });
+    parentPort.postMessage({ kind: 'ready', loadedBackupWorker });
+  `, { eval: true, workerData: { compiled } });
+  const exited = once(worker, 'exit');
+  try {
+    const [ready] = await once(worker, 'message');
+    assert.deepEqual(ready, { kind: 'ready', loadedBackupWorker: false });
+    const pongPromise = once(worker, 'message');
+    worker.postMessage('ping');
+    const [pong] = await pongPromise;
+    assert.deepEqual(pong, { kind: 'pong', hasRuntimeDatabase: true, loadedBackupWorker: false });
+    const [exitCode] = await exited;
+    assert.equal(exitCode, 0);
+  } finally {
+    await worker.terminate().catch(() => undefined);
+  }
 });

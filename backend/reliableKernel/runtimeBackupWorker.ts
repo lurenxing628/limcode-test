@@ -1,11 +1,9 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import { isMainThread, parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { isPathBelow } from '../capabilities/filesystem/pathContainment';
 import type { RootBinding } from './contracts';
 import { assertDatabaseBinding, configureReaderConnection } from './databaseSchema';
 import type { SerializedWorkerError } from './databaseWorkerProtocol';
+import { requireBackupDestination } from './runtimeBackupDestination';
 import { toSqliteFilePath } from './sqliteFilePath';
 
 export interface RuntimeBackupWorkerData {
@@ -16,23 +14,6 @@ export interface RuntimeBackupWorkerData {
 export type RuntimeBackupWorkerResponse =
   | { ok: true }
   | { ok: false; error: SerializedWorkerError };
-
-export function requireBackupDestination(value: unknown, dataRootPath: string): string {
-  if (typeof value !== 'string' || !path.isAbsolute(value)) {
-    throw new TypeError('Backup destination must be an absolute path.');
-  }
-  const destination = path.resolve(value);
-  const controlRoot = path.dirname(path.resolve(dataRootPath));
-  if (
-    !isPathBelow(controlRoot, destination)
-    || isPathBelow(path.resolve(dataRootPath), destination)
-    || destination === path.resolve(dataRootPath)
-  ) {
-    throw new Error('Backup destination must stay inside the control root, outside the active data root.');
-  }
-  if (fs.existsSync(destination)) throw new Error('Backup destination already exists.');
-  return destination;
-}
 
 function serializeBackupError(error: unknown): SerializedWorkerError {
   const value = error as {
@@ -71,7 +52,7 @@ async function runBackupWorker(data: RuntimeBackupWorkerData): Promise<void> {
   }
 }
 
-if (!isMainThread && parentPort) {
+if (!isMainThread && parentPort && require.main === module) {
   const port = parentPort;
   const data = workerData as RuntimeBackupWorkerData;
   void runBackupWorker(data)

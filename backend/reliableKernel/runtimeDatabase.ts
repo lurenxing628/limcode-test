@@ -65,10 +65,10 @@ import type {
   SerializedWorkerError,
   ToolFactsSnapshot
 } from './databaseWorkerProtocol';
-import {
-  requireBackupDestination,
-  type RuntimeBackupWorkerData,
-  type RuntimeBackupWorkerResponse
+import { requireBackupDestination } from './runtimeBackupDestination';
+import type {
+  RuntimeBackupWorkerData,
+  RuntimeBackupWorkerResponse
 } from './runtimeBackupWorker';
 import type { ConversationChildTaskFacts } from './childTaskFactsSnapshot';
 import type { ContextHandleEvidenceFrontier } from './contextHandleEvidenceFrontier';
