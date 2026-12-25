@@ -124,12 +124,6 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   private historyContentReader: ConversationHistoryContentReader | undefined;
   private historyPageInFlight: Map<string, { generation: number; promise: Promise<ConversationHistoryPageRecord> }> | undefined;
   private historyMutationGeneration = 0;
-  private freshAllHistoryPage: {
-    dataSetKey: string;
-    generation: number;
-    externalDataVersion: string;
-    page: ConversationHistoryPageRecord;
-  } | undefined;
   private historyRefresh: Promise<void> | undefined;
   private historyRefreshPending: {
     promise: Promise<void>;
@@ -947,7 +941,6 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       this.historyContentReader?.clear();
       this.historyContentReader = undefined;
       this.historyPageInFlight?.clear();
-      this.freshAllHistoryPage = undefined;
       this.conversationTitleById?.clear();
       this.historyPreviewByRevisionId.clear();
       this.historyTitleByRevisionId.clear();
@@ -981,7 +974,6 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   private invalidateHistoryPageDedup(): void {
     this.historyMutationGeneration = (this.historyMutationGeneration ?? 0) + 1;
     this.historyPageInFlight?.clear();
-    this.freshAllHistoryPage = undefined;
   }
 
   private onRuntimeCommit(commit: RuntimeCommitResult): void {
@@ -1211,8 +1203,6 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   }
 
   private async readConversationHistory(notifyListeners = true): Promise<void> {
-    const generationAtStart = this.historyMutationGeneration ?? 0;
-    const externalVersionAtStart = this.product.application.database.lastObservedExternalDataVersion?.();
     const page = await this.queryConversationHistoryPage({ kind: 'all' }, undefined, DEFAULT_HISTORY_PAGE_SIZE);
     if (this.disposed) return;
     this.historyEntries = page.entries;
@@ -1221,22 +1211,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     for (const entry of page.entries) {
       cache.set(entry.id, entry.title);
     }
-    if (notifyListeners) {
-      if (
-        this.unsubscribeCommit
-        && externalVersionAtStart !== undefined
-        && (this.historyMutationGeneration ?? 0) === generationAtStart
-        && this.product.application.database.lastObservedExternalDataVersion?.() === externalVersionAtStart
-      ) {
-        this.freshAllHistoryPage = {
-          dataSetKey: historyCursorDataSetKey(this.product.application.database.binding),
-          generation: generationAtStart,
-          externalDataVersion: externalVersionAtStart,
-          page: cloneConversationHistoryPage(page)
-        };
-      }
-      this.historyEmitter?.fire();
-    }
+    if (notifyListeners) this.historyEmitter?.fire();
   }
 
   private async queryConversationHistoryPage(
@@ -1248,24 +1223,6 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     const dataSetKey = historyCursorDataSetKey(this.product.application.database.binding);
     const position = decodeHistoryPageCursor(cursor, scopeKey, limit, dataSetKey);
     const generation = this.historyMutationGeneration ?? 0;
-    if (
-      scope.kind === 'all'
-      && position.pageIndex === 0
-      && limit === DEFAULT_HISTORY_PAGE_SIZE
-      && this.freshAllHistoryPage
-    ) {
-      const fresh = this.freshAllHistoryPage;
-      const currentExternalVersion = this.product.application.database.lastObservedExternalDataVersion?.();
-      this.freshAllHistoryPage = undefined;
-      if (
-        fresh.dataSetKey === dataSetKey
-        && fresh.generation === generation
-        && currentExternalVersion !== undefined
-        && fresh.externalDataVersion === currentExternalVersion
-      ) {
-        return cloneConversationHistoryPage(fresh.page);
-      }
-    }
     const flightKey = historyPageFlightKey(dataSetKey, scopeKey, limit, position);
     const inFlight = (this.historyPageInFlight ??= new Map());
     const existing = inFlight.get(flightKey);

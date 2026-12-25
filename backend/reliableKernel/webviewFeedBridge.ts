@@ -653,7 +653,12 @@ export class ReliableKernelWebviewFeedBridge {
     try {
       if (!this.history) throw new Error('当前 Runtime 未配置历史消息读取器。');
       const page = await this.history.visibleMessages(request);
-      if (client.closed || client.navigationGeneration !== navigationGeneration) return;
+      if (
+        client.closed
+        || !client.ready
+        || !client.visible
+        || client.navigationGeneration !== navigationGeneration
+      ) return;
       this.post(client, {
         type: RELIABLE_KERNEL_HISTORY_PAGE_RESULT_MESSAGE,
         requestId: request.requestId,
