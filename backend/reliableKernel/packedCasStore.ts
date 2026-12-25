@@ -425,7 +425,7 @@ function configure(database: Database.Database, readOnly: boolean, creating = fa
   else {
     database.pragma('synchronous = FULL');
     if (database.pragma('synchronous', { simple: true }) !== 2) throw new Error('Packed CAS requires synchronous=FULL.');
-    database.pragma('wal_autocheckpoint = 256');
+    database.pragma('wal_autocheckpoint = 1000');
     database.pragma('journal_size_limit = 8388608');
   }
 }
