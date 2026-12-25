@@ -287,7 +287,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
             authority, runtimePlacement, holdForRelocatedWork,
             onConfigurationChanged: async () => {
               await facade?.commandRouter.refreshConfiguration();
-              if (facade && !facade.disposed) facade.historyEmitter.fire();
+              if (facade && !facade.disposed) facade.historyEmitter?.fire();
             }
           });
           // From its Host liveness on, other windows' maintenance sees this window as opening (busy)
@@ -389,9 +389,9 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
         } : {}),
         isRunning: false
       });
-      if (!this.disposed) this.historyEmitter.fire();
+      if (!this.disposed) this.historyEmitter?.fire();
     });
-    this.historyRevealEmitter.fire({
+    this.historyRevealEmitter?.fire({
       conversationId,
       ...(projectFolder ? { projectFolderUri: projectFolder.uri.toString() } : {})
     });
@@ -427,7 +427,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
         isRunning: false
       });
     }
-    if (!this.disposed) this.historyEmitter.fire();
+    if (!this.disposed) this.historyEmitter?.fire();
     await this.revealConversationHistoryTop(result.conversationId);
     return result;
   }
@@ -441,7 +441,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       const [link] = await this.list('ConversationProjectLink', { conversation_id: conversationId, role: 'primary' }, 1);
       const project = link ? await this.maybeRow('ProjectContext', requireText(link.project_context_id, 'ConversationProjectLink.project_context_id')) : null;
       if (this.disposed) return;
-      this.historyRevealEmitter.fire({
+      this.historyRevealEmitter?.fire({
         conversationId,
         ...(project ? { projectFolderUri: requireText(project.uri, 'ProjectContext.uri') } : {})
       });
@@ -490,7 +490,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
 
   public getConversationDisplayTitle(conversationId: string | undefined): string {
     if (!conversationId) return DEFAULT_CONVERSATION_TITLE;
-    const entry = this.historyEntries.find((candidate) => candidate.id === conversationId);
+    const entry = this.historyEntries?.find((candidate) => candidate.id === conversationId);
     const title = entry?.title ?? this.conversationTitleById?.get(conversationId);
     return displayConversationTitle({ id: conversationId, title });
   }
@@ -514,7 +514,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
         })
       ]);
       this.rememberConversationTitle(conversationId, normalized, timestampMs(now));
-      if (!this.disposed) this.historyEmitter.fire();
+      if (!this.disposed) this.historyEmitter?.fire();
       return true;
     });
   }
@@ -573,7 +573,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       for (const deletedId of deleted.deletedConversationIds) {
         this.forgetConversationCache(deletedId);
       }
-      if (!this.disposed) this.historyEmitter.fire();
+      if (!this.disposed) this.historyEmitter?.fire();
       return deleted.deletedConversationIds;
     } finally {
       finishProgress?.();
@@ -656,7 +656,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
   }
 
   public getConversationHistoryEntries(): SidebarConversationHistoryEntry[] {
-    return this.historyEntries.map((entry) => ({ ...entry }));
+    return (this.historyEntries ?? []).map((entry) => ({ ...entry }));
   }
 
   public async getConversationHistoryPage(input: {
@@ -940,8 +940,8 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
       void this.interactionAttentionRefresh?.catch(() => undefined);
       void this.interactionAttentionRefreshPending?.promise.catch(() => undefined);
       for (const clientId of [...this.webviews.keys()]) this.detachWebview(clientId);
-      this.historyEmitter.dispose();
-      this.historyRevealEmitter.dispose();
+      this.historyEmitter?.dispose();
+      this.historyRevealEmitter?.dispose();
     }
     await this.closeProduct();
   }
@@ -998,7 +998,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     if (this.historyRefreshTimer !== undefined) return;
     this.historyRefreshTimer = setTimeout(() => {
       this.historyRefreshTimer = undefined;
-      if (!this.disposed) this.historyEmitter.fire();
+      if (!this.disposed) this.historyEmitter?.fire();
     }, 25);
   }
 
@@ -1030,6 +1030,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
         }
       }
     }
+    if (!this.historyEntries?.length) return;
     const index = this.historyEntries.findIndex((entry) => entry.id === conversationId);
     if (index < 0) return;
     const current = this.historyEntries[index];
@@ -1053,16 +1054,16 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     this.rememberConversationTitle(entry.id, entry.title, entry.updatedAt);
     this.historyEntries = [
       entry,
-      ...this.historyEntries.filter((candidate) => candidate.id !== entry.id)
+      ...(this.historyEntries ?? []).filter((candidate) => candidate.id !== entry.id)
     ].slice(0, HISTORY_CACHE_LIMIT);
   }
 
   private forgetConversationCache(conversationId: string): void {
     this.conversationTitleById?.delete(conversationId);
-    if (this.historyEntries.length > 0) {
+    if (this.historyEntries?.length) {
       this.historyEntries = this.historyEntries.filter((entry) => entry.id !== conversationId);
     }
-    if (this.originLinks.length > 0) {
+    if (this.originLinks?.length) {
       this.originLinks = this.originLinks.filter((link) => link.conversationId !== conversationId);
     }
   }
@@ -1189,7 +1190,7 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     for (const entry of page.entries) {
       cache.set(entry.id, entry.title);
     }
-    this.historyEmitter.fire();
+    this.historyEmitter?.fire();
   }
 
   private async queryConversationHistoryPage(
@@ -1395,12 +1396,12 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     const entryIds = new Set(entries.map((entry) => entry.id));
     this.historyEntries = [
       ...entries.map((entry) => ({ ...entry })),
-      ...this.historyEntries.filter((entry) => !entryIds.has(entry.id))
+      ...(this.historyEntries ?? []).filter((entry) => !entryIds.has(entry.id))
     ].slice(0, HISTORY_CACHE_LIMIT);
     const originIds = new Set(origins.map((origin) => origin.id));
     this.originLinks = [
       ...origins.map((origin) => ({ ...origin })),
-      ...this.originLinks.filter((origin) => !originIds.has(origin.id))
+      ...(this.originLinks ?? []).filter((origin) => !originIds.has(origin.id))
     ].slice(0, HISTORY_CACHE_LIMIT * 2);
   }
 

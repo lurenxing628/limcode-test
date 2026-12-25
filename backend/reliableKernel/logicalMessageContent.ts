@@ -119,7 +119,9 @@ export class LogicalMessageContentReader {
     const ordinary = metadata.flatMap((value, index) => value.content_type === NATIVE_MESSAGE_COMPOSITION_CONTENT_TYPE ? [] : [{ value, index }]);
     const result: Buffer[] = new Array(metadata.length);
     if (ordinary.length) {
-      const bytes = await this.contentStore.readMany(ordinary.map(entry => entry.value));
+      const bytes = typeof this.contentStore.readMany === 'function'
+        ? await this.contentStore.readMany(ordinary.map(entry => entry.value))
+        : await Promise.all(ordinary.map(entry => this.contentStore.read(entry.value)));
       ordinary.forEach((entry, index) => { result[entry.index] = bytes[index]!; });
     }
     for (let index = 0; index < metadata.length; index += 1) {
