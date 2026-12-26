@@ -511,7 +511,7 @@ if (childModeFlagIndex !== -1) {
     assert.equal(await exists(admissionClaimPath), false, 'Claim directory must be removed on release.');
     assert.equal(await exists(activitySiblingPath), false, 'Sibling activity.json must be cleaned up on release.');
 
-    // 2d. Background compensation (`pendingClaimReleases`) when release fails transiently
+    // 2d. Background compensation when release fails transiently
     if (typeof process.getuid === 'function' && process.getuid() !== 0) {
       const releaseRetryParent = path.join(tempRoot, 'release-retry-parent');
       const releaseRetryRoot = path.join(releaseRetryParent, 'config-root');
@@ -531,12 +531,12 @@ if (childModeFlagIndex !== -1) {
       assert.equal(await exists(retryClaimPath), true, 'Claim remains on disk after blocked release.');
       await fs.chmod(releaseRetryParent, 0o700);
 
-      // Wait for the background unref timer (PENDING_CLAIM_RELEASE_RETRY_MS = 1000ms) without any new acquirer.
+      // Wait for the background unref timer (1000ms) without any new acquirer.
       const retryDeadline = Date.now() + 3_500;
       while (Date.now() < retryDeadline && (await exists(retryClaimPath))) {
         await delay(50);
       }
-      assert.equal(await exists(retryClaimPath), false, 'Background pendingClaimReleases timer must clear the leaked claim.');
+      assert.equal(await exists(retryClaimPath), false, 'Background runtime claim release timer must clear the leaked claim.');
     }
   });
 
@@ -1019,7 +1019,7 @@ if (childModeFlagIndex !== -1) {
         if (!failedInitialRelease) {
           failedInitialRelease = true;
           firstTokenReleasedTarget = to;
-          // EMFILE is retryable in recordStorePendingReleases without burning 100 inline fs retries.
+          // EMFILE is retryable in record store release without burning 100 inline fs retries.
           throw Object.assign(new Error('simulated transient EMFILE during release'), { code: 'EMFILE' });
         }
         if (to === firstTokenReleasedTarget) {
@@ -1091,7 +1091,7 @@ if (childModeFlagIndex !== -1) {
       'utf8'
     );
 
-    // Wait past the 1000ms pending-release retry timer so drainRecordStorePendingReleases runs.
+    // Wait past the 1000ms pending-release retry timer so the background retry runs.
     await delay(1_250);
     assert.equal(stolenRenameTarget, undefined, 'Pending release for old holder A must not attempt to rename holder B lock.');
     assert.equal(await exists(stealLockPath), true, 'Replacement live holder B lock must remain intact.');
@@ -1461,10 +1461,10 @@ if (childModeFlagIndex !== -1) {
     );
   });
 
-  test('11. 前台连续 >12 次未到期机会式探测不耗尽 pendingClaimReleases 与 recordStorePendingReleases 后台释放预算', async (t) => {
+  test('11. 前台连续 >12 次未到期机会式探测不耗尽 运行时锁与记录库锁 后台释放预算', async (t) => {
     const realRename = fs.rename.bind(fs);
 
-    // 11a. runtimeHostControl pendingClaimReleases budget survives >12 premature foreground probes.
+    // 11a. runtimeHostControl runtime claim release budget survives >12 premature foreground probes.
     const claimBudgetRoot = path.join(tempRoot, 'pending-claim-budget');
     await fs.mkdir(claimBudgetRoot, { recursive: true });
     t.after(() => removeConfigurationRoot(claimBudgetRoot));
@@ -1512,11 +1512,11 @@ if (childModeFlagIndex !== -1) {
     assert.equal(
       await exists(claimPath),
       false,
-      'Background pendingClaimReleases timer must survive >12 premature foreground probes and release the claim.'
+      'Background runtime claim release timer must survive >12 premature foreground probes and release the claim.'
     );
     await hostControl.withRuntimeDataRootAdmission(claimBudgetRoot, async () => 'ok');
 
-    // 11b. recordStorePendingReleases budget survives >12 premature foreground probes.
+    // 11b. record store release budget survives >12 premature foreground probes.
     const storeBudgetRoot = path.join(tempRoot, 'record-store-pending-budget');
     const storeRootUri = Uri.file(storeBudgetRoot);
     const storeIndexPath = path.join(storeBudgetRoot, 'index.json');
@@ -1564,7 +1564,7 @@ if (childModeFlagIndex !== -1) {
     assert.equal(
       await exists(storeLockPath),
       false,
-      'Background recordStorePendingReleases timer must survive >12 premature foreground probes and release the lock.'
+      'Background record store release timer must survive >12 premature foreground probes and release the lock.'
     );
     renameMock.mock.restore();
 
@@ -2024,5 +2024,53 @@ if (childModeFlagIndex !== -1) {
     }
 
     renameMock.mock.restore();
+  });
+
+  test('15. 两种锁耗尽后台重试后停止唤醒，文件系统恢复后下次访问可释放自己的旧锁', { timeout: 10_000 }, async (t) => {
+    const root = path.join(tempRoot, 'exhausted-releases');
+    const index = Uri.file(path.join(root, 'index.json'));
+    const claim = hostControl.runtimeDataRootAdmissionClaimPath(root);
+    const lock = index.fsPath + '.lock';
+    const enter = () => hostControl.withRuntimeDataRootAdmission(root, async () => 'entered', { refuseWhenHeld: true });
+    const transact = () => recordStore.withRecordStoreTransaction(index, async () => 'committed');
+    const rename = fs.rename.bind(fs);
+    const attempts = new Map([[claim, 0], [lock, 0]]);
+    let blocked = true;
+    let round = deferred();
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+    t.mock.method(fs, 'rename', async (from, to) => {
+      if (blocked && attempts.has(from) && to.startsWith(from + '.generation-released-')) {
+        attempts.set(from, attempts.get(from) + 1);
+        // Let both asynchronous release handlers finish updating their deadlines before advancing time.
+        if (attempts.get(claim) === attempts.get(lock)) setImmediate(round.resolve);
+        throw Object.assign(new Error('release blocked'), { code: 'EMFILE' });
+      }
+      return rename(from, to);
+    });
+
+    await assert.rejects(enter(), { code: 'EMFILE' });
+    await assert.rejects(transact(), (error) => error.cause?.code === 'EMFILE');
+    await round.promise;
+    for (let retry = 0; retry < 12; retry++) {
+      round = deferred();
+      t.mock.timers.tick(Math.min(1000 * 2 ** retry, 30_000));
+      await round.promise;
+    }
+    t.mock.timers.tick(600_000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([...attempts.values()], [13, 13]);
+    assert.ok(await exists(claim));
+    assert.ok(await exists(lock));
+    // A regular waiter cannot wait for a timer that has already stopped.
+    await assert.rejects(hostControl.withRuntimeDataRootAdmission(root, async () => {}), { code: 'runtime-claim-held' });
+    await assert.rejects(transact(), (error) => error.cause?.code === 'EMFILE');
+    t.mock.timers.tick(60_000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([...attempts.values()], [14, 14]);
+    blocked = false;
+    assert.equal(await enter(), 'entered');
+    assert.equal(await transact(), 'committed');
+    assert.equal(await exists(claim), false);
+    assert.equal(await exists(lock), false);
   });
 }

@@ -4,6 +4,12 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { renameFileWithRetry } from '../capabilities/vscodeStorage/durableWrite';
+import {
+  isReleaseExhausted,
+  isTransientReleaseError,
+  releaseCompletedLock,
+  retryPendingLockRelease
+} from '../capabilities/vscodeStorage/pendingLockRelease';
 import { comparableFilesystemPath } from '../capabilities/vscodeStorage/lockRenameErrors';
 import type { RuntimeRootPaths } from './contracts';
 import {
@@ -230,7 +236,6 @@ interface AcquiredRuntimeMaintenance {
   readonly metadata: RuntimeMaintenanceMetadata;
   /** False once the owning withRuntimeClaim body settled; escaped continuations must reacquire. */
   active: boolean;
-  released: boolean;
 }
 
 const RUNTIME_MAINTENANCE_SCOPE = new AsyncLocalStorage<ReadonlyMap<string, AcquiredRuntimeMaintenance>>();
@@ -307,148 +312,8 @@ function comparablePath(value: string): string {
   return comparableFilesystemPath(value);
 }
 
-interface PendingClaimRelease {
-  readonly claimPath: string;
-  readonly pathKey: string;
-  readonly ownerToken: string;
-  attempts: number;
-  nextRetryAt: number;
-  readonly createdAt: number;
-}
-
-interface InFlightClaimRelease {
-  readonly ownerToken: string;
-  readonly promise: Promise<void>;
-}
-
-const PENDING_CLAIM_RELEASE_INITIAL_RETRY_MS = 1_000;
-const PENDING_CLAIM_RELEASE_MAX_RETRY_MS = 30_000;
-const PENDING_CLAIM_RELEASE_MAX_ATTEMPTS = 12;
-const PENDING_CLAIM_RELEASE_MAX_AGE_MS = 5 * 60_000;
 const MAX_CONSECUTIVE_MISSING_PUBLISH_ERRORS = 8;
 const MISSING_PUBLISH_RETRY_DELAY_MS = 25;
-const RETRYABLE_PENDING_CLAIM_RELEASE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'EMFILE', 'ENFILE']);
-
-const pendingClaimReleases = new Map<string, PendingClaimRelease>();
-const inFlightClaimReleases = new Map<string, InFlightClaimRelease>();
-let pendingClaimReleaseTimer: ReturnType<typeof setTimeout> | undefined;
-let pendingClaimReleaseTimerDueAt = Number.POSITIVE_INFINITY;
-
-function isRetryablePendingClaimReleaseError(error: unknown): boolean {
-  if (error instanceof RuntimeMaintenanceClaimError) return false;
-  const code = (error as NodeJS.ErrnoException)?.code;
-  return typeof code === 'string' && RETRYABLE_PENDING_CLAIM_RELEASE_CODES.has(code);
-}
-
-function schedulePendingClaimRelease(claimPath: string, ownerToken: string): void {
-  const pathKey = comparablePath(claimPath);
-  const key = `${pathKey}\0${ownerToken}`;
-  const now = Date.now();
-  if (!pendingClaimReleases.has(key)) {
-    pendingClaimReleases.set(key, {
-      claimPath,
-      pathKey,
-      ownerToken,
-      attempts: 0,
-      nextRetryAt: now + PENDING_CLAIM_RELEASE_INITIAL_RETRY_MS,
-      createdAt: now
-    });
-  }
-  ensurePendingClaimReleaseTimer();
-}
-
-function ensurePendingClaimReleaseTimer(): void {
-  if (pendingClaimReleases.size === 0) {
-    if (pendingClaimReleaseTimer !== undefined) {
-      clearTimeout(pendingClaimReleaseTimer);
-      pendingClaimReleaseTimer = undefined;
-      pendingClaimReleaseTimerDueAt = Number.POSITIVE_INFINITY;
-    }
-    return;
-  }
-  let earliest = Number.POSITIVE_INFINITY;
-  for (const pending of pendingClaimReleases.values()) {
-    if (pending.nextRetryAt < earliest) earliest = pending.nextRetryAt;
-  }
-  if (pendingClaimReleaseTimer !== undefined && pendingClaimReleaseTimerDueAt <= earliest) return;
-  if (pendingClaimReleaseTimer !== undefined) clearTimeout(pendingClaimReleaseTimer);
-  const waitMs = Math.max(50, earliest - Date.now());
-  pendingClaimReleaseTimerDueAt = earliest;
-  pendingClaimReleaseTimer = setTimeout(() => {
-    pendingClaimReleaseTimer = undefined;
-    pendingClaimReleaseTimerDueAt = Number.POSITIVE_INFINITY;
-    void drainPendingClaimReleases();
-  }, waitMs);
-  pendingClaimReleaseTimer.unref?.();
-}
-
-async function attemptPendingClaimRelease(key: string, pending: PendingClaimRelease): Promise<void> {
-  while (inFlightClaimReleases.has(pending.pathKey)) {
-    const existing = inFlightClaimReleases.get(pending.pathKey)!;
-    if (existing.ownerToken === pending.ownerToken) {
-      await existing.promise.catch(() => undefined);
-      return;
-    }
-    await existing.promise.catch(() => undefined);
-    if (pendingClaimReleases.get(key) !== pending) return;
-  }
-  if (pendingClaimReleases.get(key) !== pending) return;
-  const promise = (async () => {
-    try {
-      await releaseClaimByToken(pending.claimPath, pending.ownerToken, { maxRenameAttempts: 1 });
-      if (pendingClaimReleases.get(key) === pending) pendingClaimReleases.delete(key);
-    } catch (error) {
-      if (pendingClaimReleases.get(key) === pending) {
-        const now = Date.now();
-        const retryable = isRetryablePendingClaimReleaseError(error);
-        if (!retryable) {
-          pendingClaimReleases.delete(key);
-        } else if (now >= pending.nextRetryAt) {
-          pending.attempts += 1;
-          const exhausted = pending.attempts >= PENDING_CLAIM_RELEASE_MAX_ATTEMPTS
-            || (now - pending.createdAt) >= PENDING_CLAIM_RELEASE_MAX_AGE_MS;
-          if (exhausted) {
-            pendingClaimReleases.delete(key);
-            console.warn(
-              `[LimCode] Stopped retrying runtime claim release for ${pending.claimPath} after ${pending.attempts} attempt(s).`,
-              error
-            );
-          } else {
-            const backoffMs = Math.min(
-              PENDING_CLAIM_RELEASE_MAX_RETRY_MS,
-              PENDING_CLAIM_RELEASE_INITIAL_RETRY_MS * (2 ** Math.min(pending.attempts, 5))
-            );
-            pending.nextRetryAt = now + backoffMs;
-          }
-        }
-      }
-    }
-  })();
-  const entry: InFlightClaimRelease = { ownerToken: pending.ownerToken, promise };
-  inFlightClaimReleases.set(pending.pathKey, entry);
-  try {
-    await promise;
-  } finally {
-    if (inFlightClaimReleases.get(pending.pathKey) === entry) {
-      inFlightClaimReleases.delete(pending.pathKey);
-    }
-    ensurePendingClaimReleaseTimer();
-  }
-}
-
-async function drainPendingClaimReleases(targetClaimPath?: string): Promise<void> {
-  const targetKey = targetClaimPath !== undefined ? comparablePath(targetClaimPath) : undefined;
-  const now = Date.now();
-  for (const [key, pending] of [...pendingClaimReleases.entries()]) {
-    if (targetKey !== undefined) {
-      if (pending.pathKey !== targetKey) continue;
-    } else if (now < pending.nextRetryAt) {
-      continue;
-    }
-    await attemptPendingClaimRelease(key, pending);
-  }
-  ensurePendingClaimReleaseTimer();
-}
 
 async function withRuntimeClaim<T>(
   claimPath: string,
@@ -463,7 +328,7 @@ async function withRuntimeClaim<T>(
   // inherits the context map but finds the claim inactive, so it reacquires the mutex instead
   // of running unprotected after the outer scope already released it.
   if (inherited?.active) return operation();
-  const acquired = await acquireMaintenanceClaim(claimPath, targetPath, wait);
+  const acquired = await acquireMaintenanceClaim(claimPath, scopeKey, targetPath, wait);
   if (wait?.onAcquired) {
     try { wait.onAcquired(); }
     catch (error) { console.warn('[LimCode] Runtime claim wait observer failed.', error); }
@@ -483,11 +348,13 @@ async function withRuntimeClaim<T>(
     // For transient OS release failures, register single-flight exact-token background retries
     // so a live process does not leak a lock without spinning on permanent errors.
     try {
-      await releaseMaintenanceClaim(acquired);
+      const ownerToken = acquired.metadata.claimToken;
+      await releaseCompletedLock(scopeKey, {
+        ownerToken,
+        run: retry => releaseClaimByToken(claimPath, ownerToken, retry ? { maxRenameAttempts: 1 } : undefined),
+        retryable: isTransientReleaseError
+      });
     } catch (releaseError) {
-      if (isRetryablePendingClaimReleaseError(releaseError)) {
-        schedulePendingClaimRelease(acquired.claimPath, acquired.metadata.claimToken);
-      }
       if (!operationFailed) throw releaseError;
     }
   }
@@ -764,11 +631,13 @@ interface RuntimeHostLivenessRecord {
 
 async function acquireMaintenanceClaim(
   claimPath: string,
+  pathKey: string,
   rootPointerPath: string,
   wait?: RuntimeClaimWaitOptions
 ): Promise<AcquiredRuntimeMaintenance> {
   wait?.signal?.throwIfAborted();
-  if (pendingClaimReleases.size > 0) await drainPendingClaimReleases(claimPath);
+  const retry = retryPendingLockRelease(pathKey);
+  if (retry) await retry.catch(() => undefined);
   const ownIdentity = await ownProcessStartIdentityAsync();
   const metadata: RuntimeMaintenanceMetadata = {
     claimToken: randomUUID(),
@@ -809,7 +678,7 @@ async function acquireMaintenanceClaim(
       `${JSON.stringify(metadata)}\n`
     );
     if (publish.published) {
-      return { claimPath, metadata, active: true, released: false };
+      return { claimPath, metadata, active: true };
     }
     const record = await readMaintenanceRecord(claimPath);
     if (!record) {
@@ -843,7 +712,10 @@ async function acquireMaintenanceClaim(
     lastMissingPublishError = undefined;
     if (record.processId === process.pid && record.processStartIdentity === ownIdentity) {
       // Another async scope in this same process holds the claim; wait for its release.
-      if (wait?.refuseWhenHeld) throw new RuntimeClaimHeldError(claimPath, record);
+      // An existing waiter must also stop waiting when its own process has stopped retrying.
+      if (wait?.refuseWhenHeld || isReleaseExhausted(pathKey, record.claimToken)) {
+        throw new RuntimeClaimHeldError(claimPath, record);
+      }
       await pause(record.claimToken);
       continue;
     }
@@ -941,31 +813,6 @@ async function releaseClaimByToken(
     options
   );
   await removeMaintenanceActivityIfOwned(claimPath, claimToken).catch(() => undefined);
-}
-
-async function releaseMaintenanceClaim(acquired: AcquiredRuntimeMaintenance): Promise<void> {
-  if (acquired.released) return;
-  const pathKey = comparablePath(acquired.claimPath);
-  while (inFlightClaimReleases.has(pathKey)) {
-    const existing = inFlightClaimReleases.get(pathKey)!;
-    if (existing.ownerToken === acquired.metadata.claimToken) {
-      await existing.promise;
-      acquired.released = true;
-      return;
-    }
-    await existing.promise.catch(() => undefined);
-  }
-  const promise = releaseClaimByToken(acquired.claimPath, acquired.metadata.claimToken);
-  const entry: InFlightClaimRelease = { ownerToken: acquired.metadata.claimToken, promise };
-  inFlightClaimReleases.set(pathKey, entry);
-  try {
-    await promise;
-    acquired.released = true;
-  } finally {
-    if (inFlightClaimReleases.get(pathKey) === entry) {
-      inFlightClaimReleases.delete(pathKey);
-    }
-  }
 }
 
 function readMaintenanceRecord(claimPath: string): Promise<RuntimeMaintenanceMetadata | undefined> {

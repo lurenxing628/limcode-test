@@ -6,6 +6,7 @@ import * as vscode from 'vscode';
 import { RECORDS_DIR, STORAGE_VERSION } from './constants';
 import { SettingsRevisionConflictError } from '../settingsRevisionConflict';
 import { readJson, readJsonStrict, writeJson } from './json';
+import { isTransientReleaseError, releaseCompletedLock, retryPendingLockRelease } from './pendingLockRelease';
 import { sortableName } from './naming';
 import { createMissingStorageRevision, createStorageRevision, sameStorageContent } from './storageRevision';
 import {
@@ -126,37 +127,11 @@ const RECORD_STORE_LOCK_OWNER_FILE = 'owner.json';
 const RECORD_STORE_LOCK_FS_ATTEMPTS = 100;
 const RECORD_STORE_LOCK_FS_DELAY_MS = 10;
 const RECORD_STORE_ALIVE_REVERIFY_MS = 10_000;
-const RECORD_STORE_PENDING_RELEASE_INITIAL_RETRY_MS = 1_000;
-const RECORD_STORE_PENDING_RELEASE_MAX_RETRY_MS = 30_000;
-const RECORD_STORE_PENDING_RELEASE_MAX_ATTEMPTS = 12;
-const RECORD_STORE_PENDING_RELEASE_MAX_AGE_MS = 5 * 60_000;
 const RECORD_STORE_LOCK_HANDOFF_REREAD_LIMIT = 4;
 const RECORD_STORE_QUARANTINE_SEQUENTIAL_LIMIT = 16;
 const RECORD_STORE_QUARANTINE_RANDOM_RETRIES = 4;
-const RETRYABLE_RECORD_STORE_PENDING_RELEASE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'EMFILE', 'ENFILE']);
 const recordStoreMutationQueues = new Map<string, Promise<void>>();
 
-interface PendingRecordStoreRelease {
-  readonly lockPath: string;
-  readonly pathKey: string;
-  readonly expected: RecordStoreLockMetadata;
-  attempts: number;
-  nextRetryAt: number;
-  readonly createdAt: number;
-}
-
-interface InFlightRecordStoreRelease {
-  readonly ownerToken: string;
-  readonly promise: Promise<void>;
-}
-
-// Only actions that have settled can enter this map. The next queued operation or bounded
-// background timer may finish releasing that exact owner through the single-flight in-flight
-// release map; a live PID or an old timestamp alone never grants this right.
-const recordStorePendingReleases = new Map<string, PendingRecordStoreRelease>();
-const recordStoreInFlightReleases = new Map<string, InFlightRecordStoreRelease>();
-let recordStorePendingReleaseTimer: ReturnType<typeof setTimeout> | undefined;
-let recordStorePendingReleaseTimerDueAt = Number.POSITIVE_INFINITY;
 /** Stat-validated (dev/ino/size/mtimeNs/ctimeNs) store cache; zero TTL, always cross-Host fresh. */
 const recordStoreCache = new Map<string, CachedRecordStore>();
 
@@ -1198,10 +1173,8 @@ async function withCrossProcessRecordStoreLock<T>(indexUri: vscode.Uri, action: 
   const indexPath = nodeFsStoragePath(indexUri);
   const lockPath = `${indexPath}.lock`;
   const lockPathKey = comparableFilesystemPath(lockPath);
-  const pendingRelease = recordStorePendingReleases.get(lockPathKey);
-  if (pendingRelease) {
-    await attemptPendingRecordStoreRelease(pendingRelease, true);
-  }
+  const pendingRelease = retryPendingLockRelease(lockPathKey);
+  if (pendingRelease) await pendingRelease;
   await fs.mkdir(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + RECORD_STORE_LOCK_WAIT_MS;
   const processStartIdentity = await ownProcessStartIdentityAsync();
@@ -1261,7 +1234,7 @@ async function withCrossProcessRecordStoreLock<T>(indexUri: vscode.Uri, action: 
     result = await action();
   } catch (error) {
     try {
-      await releaseCompletedRecordStoreLock(lockPath, metadata);
+      await releaseCompletedRecordStoreLock(lockPathKey, lockPath, metadata);
     } catch (releaseError) {
       throw Object.assign(
         new Error(`Record store action and lock release both failed: ${lockPath}`),
@@ -1270,7 +1243,7 @@ async function withCrossProcessRecordStoreLock<T>(indexUri: vscode.Uri, action: 
     }
     throw error;
   }
-  await releaseCompletedRecordStoreLock(lockPath, metadata);
+  await releaseCompletedRecordStoreLock(lockPathKey, lockPath, metadata);
   return result;
 }
 
@@ -1558,163 +1531,20 @@ async function createRecordStoreLockDirectory(
   }
 }
 
-function isRetryablePendingRecordStoreReleaseError(error: unknown): boolean {
-  const cause = (error as { cause?: unknown })?.cause ?? error;
-  if ((cause as { recordStoreLockOwnerMismatch?: unknown })?.recordStoreLockOwnerMismatch === true) return false;
-  if (isFileNotFound(cause)) return false;
-  const code = (cause as NodeJS.ErrnoException)?.code;
-  return typeof code === 'string' && RETRYABLE_RECORD_STORE_PENDING_RELEASE_CODES.has(code);
-}
-
-async function releaseCompletedRecordStoreLock(lockPath: string, expected: RecordStoreLockMetadata): Promise<void> {
-  const pathKey = comparableFilesystemPath(lockPath);
-  while (recordStoreInFlightReleases.has(pathKey)) {
-    const existing = recordStoreInFlightReleases.get(pathKey)!;
-    if (existing.ownerToken === expected.ownerToken) {
-      return existing.promise;
-    }
-    await existing.promise.catch(() => undefined);
-  }
-  const promise = releaseRecordStoreLock(lockPath, expected, { retryCompletedRelease: false });
-  const entry: InFlightRecordStoreRelease = { ownerToken: expected.ownerToken, promise };
-  recordStoreInFlightReleases.set(pathKey, entry);
-  try {
-    await promise;
-    const pending = recordStorePendingReleases.get(pathKey);
-    if (pending?.expected.ownerToken === expected.ownerToken) {
-      recordStorePendingReleases.delete(pathKey);
-    }
-  } catch (error) {
-    if (isRetryablePendingRecordStoreReleaseError(error)) {
-      const now = Date.now();
-      recordStorePendingReleases.set(pathKey, {
-        lockPath,
-        pathKey,
-        expected,
-        attempts: 0,
-        nextRetryAt: now + RECORD_STORE_PENDING_RELEASE_INITIAL_RETRY_MS,
-        createdAt: now
-      });
-      scheduleRecordStorePendingReleaseRetry();
-    }
-    throw error;
-  } finally {
-    if (recordStoreInFlightReleases.get(pathKey) === entry) {
-      recordStoreInFlightReleases.delete(pathKey);
-    }
-  }
-}
-
-function scheduleRecordStorePendingReleaseRetry(): void {
-  if (recordStorePendingReleases.size === 0) {
-    if (recordStorePendingReleaseTimer !== undefined) {
-      clearTimeout(recordStorePendingReleaseTimer);
-      recordStorePendingReleaseTimer = undefined;
-      recordStorePendingReleaseTimerDueAt = Number.POSITIVE_INFINITY;
-    }
-    return;
-  }
-  let earliest = Number.POSITIVE_INFINITY;
-  for (const pending of recordStorePendingReleases.values()) {
-    if (pending.nextRetryAt < earliest) earliest = pending.nextRetryAt;
-  }
-  if (recordStorePendingReleaseTimer !== undefined && recordStorePendingReleaseTimerDueAt <= earliest) return;
-  if (recordStorePendingReleaseTimer !== undefined) clearTimeout(recordStorePendingReleaseTimer);
-  const waitMs = Math.max(50, earliest - Date.now());
-  recordStorePendingReleaseTimerDueAt = earliest;
-  recordStorePendingReleaseTimer = setTimeout(() => {
-    recordStorePendingReleaseTimer = undefined;
-    recordStorePendingReleaseTimerDueAt = Number.POSITIVE_INFINITY;
-    void drainRecordStorePendingReleases();
-  }, waitMs);
-  recordStorePendingReleaseTimer.unref?.();
-}
-
-async function attemptPendingRecordStoreRelease(
-  pending: PendingRecordStoreRelease,
-  throwOnError: boolean
-): Promise<void> {
-  while (recordStoreInFlightReleases.has(pending.pathKey)) {
-    const existing = recordStoreInFlightReleases.get(pending.pathKey)!;
-    if (existing.ownerToken === pending.expected.ownerToken) {
-      if (throwOnError) {
-        await existing.promise;
-      } else {
-        await existing.promise.catch(() => undefined);
-      }
-      return;
-    }
-    await existing.promise.catch(() => undefined);
-    if (recordStorePendingReleases.get(pending.pathKey) !== pending) return;
-  }
-  if (recordStorePendingReleases.get(pending.pathKey) !== pending) return;
-  const promise = (async () => {
-    try {
-      await releaseRecordStoreLock(pending.lockPath, pending.expected, {
-        retryCompletedRelease: true,
-        maxAttempts: 1
-      });
-      if (recordStorePendingReleases.get(pending.pathKey) === pending) {
-        recordStorePendingReleases.delete(pending.pathKey);
-      }
-    } catch (error) {
-      if (recordStorePendingReleases.get(pending.pathKey) === pending) {
-        const now = Date.now();
-        const retryable = isRetryablePendingRecordStoreReleaseError(error);
-        if (!retryable) {
-          recordStorePendingReleases.delete(pending.pathKey);
-        } else if (now >= pending.nextRetryAt) {
-          pending.attempts += 1;
-          const exhausted = pending.attempts >= RECORD_STORE_PENDING_RELEASE_MAX_ATTEMPTS
-            || (now - pending.createdAt) >= RECORD_STORE_PENDING_RELEASE_MAX_AGE_MS;
-          if (exhausted) {
-            recordStorePendingReleases.delete(pending.pathKey);
-            console.warn(
-              `[LimCode] Stopped retrying record store lock release for ${pending.lockPath} after ${pending.attempts} attempt(s).`,
-              error
-            );
-          } else {
-            const backoffMs = Math.min(
-              RECORD_STORE_PENDING_RELEASE_MAX_RETRY_MS,
-              RECORD_STORE_PENDING_RELEASE_INITIAL_RETRY_MS * (2 ** Math.min(pending.attempts, 5))
-            );
-            pending.nextRetryAt = now + backoffMs;
-          }
-        }
-      }
-      throw error;
-    }
-  })();
-  const entry: InFlightRecordStoreRelease = { ownerToken: pending.expected.ownerToken, promise };
-  recordStoreInFlightReleases.set(pending.pathKey, entry);
-  try {
-    await promise;
-  } catch (error) {
-    if (throwOnError) throw error;
-  } finally {
-    if (recordStoreInFlightReleases.get(pending.pathKey) === entry) {
-      recordStoreInFlightReleases.delete(pending.pathKey);
-    }
-    scheduleRecordStorePendingReleaseRetry();
-  }
-}
-
-async function drainRecordStorePendingReleases(): Promise<void> {
-  const now = Date.now();
-  for (const pending of [...recordStorePendingReleases.values()]) {
-    if (now < pending.nextRetryAt) continue;
-    await attemptPendingRecordStoreRelease(pending, false);
-  }
-  scheduleRecordStorePendingReleaseRetry();
+function releaseCompletedRecordStoreLock(key: string, lockPath: string, expected: RecordStoreLockMetadata): Promise<void> {
+  return releaseCompletedLock(key, {
+    ownerToken: expected.ownerToken,
+    run: retry => releaseRecordStoreLock(lockPath, expected, retry),
+    retryable: error => isTransientReleaseError((error as { cause?: unknown })?.cause ?? error)
+  });
 }
 
 async function releaseRecordStoreLock(
   lockPath: string,
   expected: RecordStoreLockMetadata,
-  options: { retryCompletedRelease?: boolean; maxAttempts?: number } = {}
+  retryCompletedRelease: boolean
 ): Promise<void> {
-  const retryCompletedRelease = options.retryCompletedRelease === true;
-  const maxAttempts = options.maxAttempts ?? RECORD_STORE_LOCK_FS_ATTEMPTS;
+  const maxAttempts = retryCompletedRelease ? 1 : RECORD_STORE_LOCK_FS_ATTEMPTS;
   const releasedPath = recordStoreLockQuarantinePath(lockPath, `released-${expected.ownerToken}`);
   for (let attempt = 1; ; attempt += 1) {
     try {
