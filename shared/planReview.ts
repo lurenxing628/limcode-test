@@ -1,4 +1,4 @@
-import { taskListOperationFromArgs } from './taskListProjection';
+import { requireTaskListOperation } from './taskListProjection';
 import { renderPlanMarkdown } from './planMarkdown';
 import type {
   PlanProposalStatus,
@@ -28,11 +28,11 @@ export function delegatedPlanDispatchDescription(agentName?: string): string {
 }
 
 export function normalizeSubmitPlanToolRequest(value: unknown): SubmitPlanToolRequestRecord {
-  const record = asRecord(parseJsonValue(value));
+  const record = parseSubmitPlanArgumentsRecord(value);
   if (!record) throw new Error('submit_plan arguments must be an object');
 
   const plan = requiredText(record.plan, 'plan', SUBMIT_PLAN_MAX_BODY_LENGTH);
-  const taskList = requiredTaskList(record.taskList);
+  const taskList = normalizeSubmitPlanTaskList(record.taskList);
 
   return { plan, taskList };
 }
@@ -157,17 +157,31 @@ function optionalOutputId<TKey extends 'agentId' | 'agentType' | 'childExecution
   return id ? { [key]: id } as { [K in TKey]?: string } : {};
 }
 
-function requiredTaskList(value: unknown): TaskListToolOperationRecord {
+/**
+ * Shared top-level argument decoder for submit_plan proposals and post-approval task projection.
+ * Accepts either a plain object or a serialized JSON object string.
+ */
+export function parseSubmitPlanArgumentsRecord(value: unknown): Record<string, unknown> | undefined {
+  return asRecord(parseJsonValue(value));
+}
+
+/**
+ * Shared taskList parser for submit_plan proposals and post-approval task projection.
+ * submit_plan always submits a complete non-empty replacement list, so an omitted, null, or blank
+ * mode resolves to "rewrite", while invalid/non-rewrite modes and empty lists are rejected.
+ */
+export function normalizeSubmitPlanTaskList(value: unknown): TaskListToolOperationRecord {
   if (value === undefined) {
     throw new Error('taskList is required and must use the same shape as update_task_list: { mode, items }');
   }
   const record = asRecord(value);
   const mode = record?.mode;
   // This tool always submits a complete plan; an omitted mode cannot select an update.
-  const operation = taskListOperationFromArgs(record
-    && (mode === undefined || mode === null || typeof mode === 'string' && !mode.trim())
-    ? { ...record, mode: 'rewrite' } : value);
-  if (!operation) throw new Error('taskList must use the same shape as update_task_list: { mode, items }');
+  const operation = requireTaskListOperation(
+    record && (mode === undefined || mode === null || (typeof mode === 'string' && !mode.trim()))
+      ? { ...record, mode: 'rewrite' }
+      : value
+  );
   if (operation.mode !== 'rewrite') throw new Error('submit_plan taskList must use mode="rewrite"');
   if (operation.items.length === 0) throw new Error('submit_plan taskList must contain at least one task');
   return cloneTaskListOperation(operation);

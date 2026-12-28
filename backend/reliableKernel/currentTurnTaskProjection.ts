@@ -1,5 +1,9 @@
 import { estimateTokenCount } from 'tokenx';
-import { submitPlanOutputFromResult } from '../../shared/planReview';
+import {
+  normalizeSubmitPlanTaskList,
+  parseSubmitPlanArgumentsRecord,
+  submitPlanOutputFromResult
+} from '../../shared/planReview';
 import {
   SUBMIT_PLAN_TOOL_NAME,
   TASK_LIST_TOOL_NAME,
@@ -190,9 +194,9 @@ export function approvedSubmitPlanTaskOperation(input: {
   toolCallId: string;
 }): TaskListToolOperationRecord | undefined {
   if (!isApprovedCurrentConversationPlanArtifact(input.resultArtifactValue, input.toolCallId)) return undefined;
-  const args = asRecord(input.argumentsValue);
+  const args = parseSubmitPlanArgumentsRecord(input.argumentsValue);
   if (!args || args.taskList === undefined) return undefined;
-  return requireTaskListOperation(args.taskList);
+  return normalizeSubmitPlanTaskList(args.taskList);
 }
 
 /** Read Plan arguments only after this settled result gives them current-Conversation authority. */

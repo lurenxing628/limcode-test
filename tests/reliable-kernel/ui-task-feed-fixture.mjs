@@ -104,7 +104,14 @@ export async function createTaskRuntime() {
       await database.transaction(steps);
     };
     await settle('task-feed-base', { detail: { kind: 'task-list', operation: rewrite('pending') }, outcome: true });
-    return { database, settle, close, contentBytes,
+    let nextNativeOrdinal = 5;
+    let nextNativeCallSeq = 7;
+    const addNativeCall = async (id, name, args) => {
+      const ordinal = nextNativeOrdinal++;
+      const seq = nextNativeCallSeq++;
+      await database.transaction(await call(id, name, args, nativeSource, ordinal, turnId, seq));
+    };
+    return { database, settle, close, contentBytes, addNativeCall,
       async startTurn({ asChild = false } = {}) {
         const id = 'task-feed-active-turn';
         const authority = await json({ workEnvironmentPolicy: { enabled: true,
