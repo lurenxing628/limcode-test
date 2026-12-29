@@ -4098,6 +4098,8 @@ async function copyVerified(from: string, to: string, digest: string): Promise<v
 
 async function copyDurably(from: string, to: string): Promise<void> {
   await fs.copyFile(from, to, constants.COPYFILE_EXCL);
+  // Windows preserves the source read-only attribute on copyFile, which would reject 'r+' before FlushFileBuffers.
+  if (process.platform === 'win32') await fs.chmod(to, 0o600);
   const handle = await fs.open(to, 'r+');
   try { await handle.sync(); } finally { await handle.close(); }
 }

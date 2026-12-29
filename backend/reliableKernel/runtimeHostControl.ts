@@ -646,7 +646,7 @@ async function acquireMaintenanceClaim(
     startedAt: new Date().toISOString(),
     rootPointerPath
   };
-  await fs.mkdir(path.dirname(claimPath), { recursive: true, mode: 0o700 });
+  await ensureClaimParentDirectory(path.dirname(claimPath));
   let observedToken: string | undefined;
   let observed: RecordedProcessInspection | undefined;
   let lastInspectedAt = 0;
@@ -920,6 +920,19 @@ export async function withRuntimeClaimAtPath<T>(
   wait?: RuntimeClaimWaitOptions
 ): Promise<T> {
   return withRuntimeClaim(path.resolve(requireNonEmptyText(claimPath, 'claimPath')), targetPath, operation, wait);
+}
+
+/**
+ * On Windows, calling mkdir(recursive) directly on an existing drive root (e.g. `D:\`, the parent
+ * of a top-level relocation target like `D:\limcodetest`) throws EPERM. Skip mkdir only when the
+ * parent itself is an existing Windows drive root directory.
+ */
+async function ensureClaimParentDirectory(directoryPath: string): Promise<void> {
+  if (process.platform === 'win32' && path.parse(directoryPath).root === directoryPath) {
+    const info = await fs.lstat(directoryPath);
+    if (info.isDirectory()) return;
+  }
+  await fs.mkdir(directoryPath, { recursive: true, mode: 0o700 });
 }
 
 /**
