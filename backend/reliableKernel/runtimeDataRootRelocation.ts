@@ -4098,9 +4098,10 @@ async function copyVerified(from: string, to: string, digest: string): Promise<v
 
 async function copyDurably(from: string, to: string): Promise<void> {
   await fs.copyFile(from, to, constants.COPYFILE_EXCL);
-  // Windows preserves the source read-only attribute on copyFile, which would reject 'r+' before FlushFileBuffers.
+  // Windows FlushFileBuffers requires a writable handle and copyFile preserves read-only attributes;
+  // POSIX can fsync read-only copies directly without altering their mode bits.
   if (process.platform === 'win32') await fs.chmod(to, 0o600);
-  const handle = await fs.open(to, 'r+');
+  const handle = await fs.open(to, process.platform === 'win32' ? 'r+' : 'r');
   try { await handle.sync(); } finally { await handle.close(); }
 }
 
