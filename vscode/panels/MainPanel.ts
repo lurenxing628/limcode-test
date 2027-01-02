@@ -18,8 +18,9 @@ import {
   getWebviewHtml,
   getWebviewLocalResourceRoots,
   getWebviewStaticResourceRoots,
-  resolveLocalFileSourceUri
+  resolveLocalFileLinkTarget
 } from '../webview/getWebviewHtml';
+import type { LocalFileLineSelection } from '../../shared/localFileResources';
 import { isReliableKernelControlMessage } from '../../shared/reliableKernelClientFeed';
 import type { ApplicationFacade, ConversationRecoveryResult } from '../ApplicationFacade';
 import type { ApplicationStartup, ApplicationStartupWaiting } from '../ApplicationStartup';
@@ -674,15 +675,49 @@ export class MainPanel {
 
   private openLocalFileFromPanel(source: string): void {
     if (!supportsLocalFileResources(this.kind)) return;
-    const uri = resolveLocalFileSourceUri(source, this.extensionUri);
-    if (!uri) {
-      void vscode.window.showWarningMessage(`无法解析本地文件路径：${source}`);
-      return;
-    }
-    void vscode.commands.executeCommand('vscode.open', uri).then(undefined, (error) => {
+    void this.openLocalFileFromPanelAsync(source);
+  }
+
+  private async openLocalFileFromPanelAsync(source: string): Promise<void> {
+    try {
+      const target = await resolveLocalFileLinkTarget(source, this.extensionUri, {
+        getBaseUris: () => this.localFileBaseUris()
+      });
+      if (this.disposed) return;
+      if (!target) {
+        void vscode.window.showWarningMessage(`无法解析本地文件路径：${source}`);
+        return;
+      }
+      const openOptions = target.selection
+        ? { selection: toVscodeLineSelectionRange(target.selection) }
+        : undefined;
+      await (openOptions
+        ? vscode.commands.executeCommand('vscode.open', target.uri, openOptions)
+        : vscode.commands.executeCommand('vscode.open', target.uri));
+    } catch (error) {
+      if (this.disposed) return;
       const message = error instanceof Error ? error.message : String(error);
       void vscode.window.showWarningMessage(`无法打开本地文件：${message}`);
-    });
+    }
+  }
+
+  private async localFileBaseUris(): Promise<vscode.Uri[]> {
+    const baseUris: vscode.Uri[] = [];
+    if (this.conversationId && typeof this.backendApp.getConversationProjectFolderUri === 'function') {
+      try {
+        const projectFolderUri = await this.backendApp.getConversationProjectFolderUri(this.conversationId);
+        if (projectFolderUri) {
+          const parsed = vscode.Uri.parse(projectFolderUri, true);
+          if (parsed.scheme) baseUris.push(parsed);
+        }
+      } catch (error) {
+        console.warn('[LimCode] Failed to resolve conversation project folder for local file link.', error);
+      }
+    }
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      baseUris.push(folder.uri);
+    }
+    return baseUris;
   }
 
   private createConversationFromPanel(projectFolderUri?: string): void {
@@ -856,6 +891,18 @@ function isDefaultConversationTitle(title: string): boolean {
 
 function supportsLocalFileResources(kind: MainPanelKind): boolean {
   return kind === 'chat' || kind === 'planDetail';
+}
+
+function toVscodeLineSelectionRange(selection: LocalFileLineSelection): vscode.Range {
+  const startLine = selection.startLine - 1;
+  const startColumn = (selection.startColumn ?? 1) - 1;
+  const endLine = (selection.endLine ?? selection.startLine) - 1;
+  const endColumn = selection.endColumn !== undefined
+    ? selection.endColumn - 1
+    : selection.endLine !== undefined
+      ? Number.MAX_SAFE_INTEGER
+      : startColumn;
+  return new vscode.Range(startLine, startColumn, endLine, endColumn);
 }
 
 function optionsFromSerializedState(state: unknown, fallbackTitle: string): MainPanelOptions {

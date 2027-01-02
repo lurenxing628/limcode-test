@@ -13,7 +13,7 @@ import { RUNTIME_KERNEL_EPOCH, createRuntimeRootPaths, type RuntimeRootPaths } f
 import { listAllDomainRows } from '../../reliableKernel/repositoryPagination';
 import { assertDataRootAvailable, ensureDataRootIdentity, settleDataRootRelocationBeforeOpen } from '../../reliableKernel/runtimeDataRootRelocation';
 import type { ContentObjectMetadata } from '../../reliableKernel/contentAddressedStore';
-import { projectFolderAssignmentSteps } from '../../reliableKernel/conversationProject';
+import { projectFolderAssignmentSteps, projectFolderForConversation } from '../../reliableKernel/conversationProject';
 import { summarizeRuntimeContentUsage } from '../../reliableKernel/runtimeContentUsage';
 import { DOMAIN_REPOSITORIES, type DomainRow } from '../../reliableKernel/repositories';
 import {
@@ -562,6 +562,13 @@ export class VscodeReliableKernelApplicationFacade implements ApplicationFacade 
     const entry = this.historyEntries?.find((candidate) => candidate.id === conversationId);
     const title = entry?.title ?? this.conversationTitleById?.get(conversationId);
     return displayConversationTitle({ id: conversationId, title });
+  }
+
+  public async getConversationProjectFolderUri(conversationId: string): Promise<string | undefined> {
+    const normalized = conversationId.trim();
+    if (!normalized || this.isClosedOrFailed()) return undefined;
+    const project = await projectFolderForConversation(this.product.application.database, normalized);
+    return project?.uri;
   }
 
   public renameConversationTitle(conversationId: string, title: string): Promise<boolean> {

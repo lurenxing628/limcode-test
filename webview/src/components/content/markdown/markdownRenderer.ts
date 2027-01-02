@@ -1,7 +1,7 @@
 import MarkdownIt from 'markdown-it';
 import * as katex from 'katex';
 import texmath from 'markdown-it-texmath';
-import { LOCAL_FILE_LINK_DATA_ATTRIBUTE, normalizeLocalFileSource } from '@shared/localFileResources';
+import { LOCAL_FILE_LINK_DATA_ATTRIBUTE, isLocalFileLinkSource } from '@shared/localFileResources';
 import { toWebviewImageSrc } from './localImageSource';
 
 type MarkdownToken = {
@@ -373,7 +373,7 @@ function createParser(MarkdownItCtor: MarkdownItConstructor, preserveSoftBreaks 
   parser.renderer.rules.link_open = (tokens, index, options, env, self) => {
     const hrefIndex = tokens[index].attrIndex('href');
     const currentHref = hrefIndex >= 0 ? tokens[index].attrs?.[hrefIndex]?.[1] : undefined;
-    if (typeof currentHref === 'string' && normalizeLocalFileSource(currentHref)) {
+    if (typeof currentHref === 'string' && isLocalFileLinkSource(currentHref)) {
       setTokenAttr(tokens[index], LOCAL_FILE_LINK_DATA_ATTRIBUTE, currentHref);
       setTokenAttr(tokens[index], 'href', '#');
     } else {

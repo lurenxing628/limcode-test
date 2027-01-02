@@ -70,6 +70,7 @@ export interface ApplicationFacade {
    */
   recoverConversation(conversationId: string): Promise<ConversationRecoveryResult>;
   getConversationDisplayTitle(conversationId: string | undefined): string;
+  getConversationProjectFolderUri?(conversationId: string): Promise<string | undefined>;
   renameConversationTitle(conversationId: string, title: string): Promise<boolean>;
   deleteConversation(conversationId: string): Promise<string[] | null>;
   abortConversation(
