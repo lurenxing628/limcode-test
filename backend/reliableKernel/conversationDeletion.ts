@@ -16,6 +16,7 @@ import {
   CHILD_TURN_ANSWER_WAIT_OWNER_KIND,
   LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND
 } from './childExecution';
+import { childTaskAssignmentKey } from './childTaskTurn';
 import { ConversationDeletionBlockedError } from './conversationDeletionErrors';
 export { ConversationDeletionBlockedError } from './conversationDeletionErrors';
 
@@ -409,6 +410,12 @@ export class ConversationDeletionControlPlane {
       return steps;
     }
     for (const { delivery, submission, bridge, title, childConversationId, pendingInput } of snapshot.parentNotices) {
+      const assignmentKey = await childTaskAssignmentKey(
+        this.database,
+        this.contentStore,
+        String(bridge.child_execution_id),
+        String(submission.turn_id)
+      );
       const notice = await this.contentStore.prepare(this.database, JSON.stringify({
         kind: 'child_answer_source_deleted',
         childConversationId,
@@ -416,6 +423,7 @@ export class ConversationDeletionControlPlane {
         answerBridgeId: String(bridge.id),
         childExecutionId: String(bridge.child_execution_id),
         sourceTurnId: String(submission.turn_id),
+        ...(assignmentKey ? { assignmentKey } : {}),
         title,
         reason: CHILD_CONVERSATION_DELETED_NOTICE
       }), CHILD_ANSWER_SOURCE_DELETED_CONTENT_TYPE);

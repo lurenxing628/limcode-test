@@ -23,6 +23,10 @@ const { AcceptedAnswerTextPages } = load('backend/reliableKernel/acceptedAnswerT
 const { projectToolResultForModel } = load('backend/reliableKernel/modelHandleCatalog.js');
 const { projectToolResultBatch } = load('backend/reliableKernel/modelFacingContextProjection.js');
 const { preparedContentObjectSteps } = load('backend/reliableKernel/contentObjectTransaction.js');
+const {
+  CHILD_ANSWER_SOURCE_DELETED_CONTENT_TYPE,
+  CHILD_CONVERSATION_DELETED_NOTICE
+} = load('backend/reliableKernel/deliverySettlementSteps.js');
 
 let f;
 before(async () => { f = await openChildFixture({ holdRuntimeConvergence: true }); });
@@ -723,5 +727,367 @@ test('runtime-delivery continuation turns inherit their originating spawn and se
   assert.equal(
     await childTaskAssignmentKey(f.app.database, f.app.contentStore, child.childExecutionId, admittedSendCont.turnId),
     expectedSendKey
+  );
+});
+
+test('deleting a child conversation before its parent absorbs a send answer preserves assignmentKey in the replacement child_failure notice and stays compatible with legacy notices', async () => {
+  const parent = await f.parent('issue-129-delete-notice');
+  const parentTurn = await f.app.turns.input(parent.input('orchestrate child before deletion'));
+  const { child } = await startedChild(parentTurn.turnId, 'del-notice');
+  const catalog = { entries: [{ kind: 'child', ref: 'A1', target: child.answerBridgeId }] };
+
+  await f.app.turns.terminal({
+    source: { kind: 'internal', key: `${child.childTurnId}-del-done` },
+    turnId: child.childTurnId,
+    terminalStatus: 'completed',
+    reason: 'done'
+  });
+  await f.app.runtime.children.observeTurnTerminal(child.childExecutionId, child.childTurnId);
+
+  const sendToolCallId = await f.source(parentTurn.turnId);
+  const sent = await f.app.runtime.children.send({
+    sourceKey: `${parent.id}-send-before-delete`,
+    sourceToolCallId: sendToolCallId,
+    childExecutionId: child.childExecutionId,
+    mode: 'queue_next_turn',
+    content: 'Follow-up work before deletion',
+    completionPolicy: 'background'
+  });
+  const expectedSendKey = childAssignmentKeyForSend(sent.turnIntentId);
+  const admittedSend = await f.app.runtime.children.admitQueuedIntent({
+    sourceKey: `${parent.id}-admit-before-delete`,
+    childExecutionId: child.childExecutionId,
+    turnIntentId: sent.turnIntentId,
+    leaseOwnerId: 'test-owner',
+    leaseExpiresAt: new Date(Date.parse(f.now()) + 60_000).toISOString(),
+    leaseDurationMs: 60_000
+  });
+  const submitted = await f.app.runtime.answers.submit({
+    answerBridgeId: child.answerBridgeId,
+    submissionId: `${child.childExecutionId}-deleted-send-answer`,
+    sourceTurnId: admittedSend.turnId,
+    title: 'Send report before delete',
+    content: 'SECRET_DELETED_SEND_BODY',
+    contentType: 'text/plain'
+  });
+  await f.app.turns.terminal({
+    source: { kind: 'internal', key: `${admittedSend.turnId}-del-send-done` },
+    turnId: admittedSend.turnId,
+    terminalStatus: 'completed',
+    reason: 'done'
+  });
+  await f.app.runtime.children.observeTurnTerminal(child.childExecutionId, admittedSend.turnId);
+
+  // Delivery is pending on the running parent Turn (not yet absorbed) when the child is deleted.
+  const delivery = await f.app.runtime.deliveries.create({
+    inboxItemId: submitted.inboxItemId,
+    targetConversationId: parent.id,
+    targetTurnId: parentTurn.turnId,
+    phase: 'current_turn'
+  });
+  const deleted = await f.app.conversationDeletion.delete(child.childConversationId);
+  assert.deepEqual(deleted?.deletedConversationIds, [child.childConversationId]);
+
+  const inputLinks = await f.rows('RuntimeDeliveryInputLink', { delivery_id: delivery.delivery.id });
+  assert.equal(inputLinks.length, 1);
+  const [noticeInput] = await f.rows('PendingTurnInput', { id: inputLinks[0].pending_turn_input_id });
+  const [noticeContentObj] = await f.rows('ContentObject', { id: noticeInput.content_object_id });
+  assert.equal(noticeContentObj.content_type, CHILD_ANSWER_SOURCE_DELETED_CONTENT_TYPE);
+  const noticeBytes = await f.app.contentStore.read(noticeContentObj);
+  const noticeJson = JSON.parse(noticeBytes.toString('utf8'));
+  assert.equal(noticeJson.kind, 'child_answer_source_deleted');
+  assert.equal(noticeJson.assignmentKey, expectedSendKey);
+
+  const projected = await f.app.runtime.deliveries.projectInputForModel({
+    pendingTurnInputId: noticeInput.id,
+    contentObjectId: noticeContentObj.id,
+    content: noticeBytes,
+    contentType: noticeContentObj.content_type
+  });
+  assert.equal(projected.envelope.kind, 'child_failure');
+  assert.equal(projected.envelope.status, 'failed');
+  assert.equal(projected.envelope.assignmentKey, expectedSendKey);
+  assert.equal(projected.envelope.content, CHILD_CONVERSATION_DELETED_NOTICE);
+  const rendered = renderRuntimeDeliveryModelEnvelope(projected.envelope, undefined, catalog);
+  const wire = JSON.parse(rendered.split('\n')[1]);
+  assert.equal(wire.kind, 'child_failure');
+  assert.equal(wire.childRef, 'A1');
+  assert.equal(wire.assignmentKey, expectedSendKey);
+  assert.equal(wire.content, CHILD_CONVERSATION_DELETED_NOTICE);
+  assert.equal(rendered.includes('SECRET_DELETED_SEND_BODY'), false);
+
+  // Backward compatibility: a legacy child_answer_source_deleted notice without assignmentKey projects cleanly.
+  const { assignmentKey: _omitted, ...legacyNoticePayload } = noticeJson;
+  const legacyNotice = await f.app.contentStore.prepare(
+    f.app.database,
+    JSON.stringify(legacyNoticePayload),
+    CHILD_ANSWER_SOURCE_DELETED_CONTENT_TYPE
+  );
+  await f.app.database.transaction([
+    ...preparedContentObjectSteps([legacyNotice], 'legacy_deleted_notice'),
+    repo('PendingTurnInput').update(noticeInput.id, {
+      content_object_id: legacyNotice.metadata.id,
+      updated_at: f.now()
+    })
+  ]);
+  const legacyProjected = await f.app.runtime.deliveries.projectInputForModel({
+    pendingTurnInputId: noticeInput.id,
+    contentObjectId: legacyNotice.metadata.id,
+    content: await f.app.contentStore.read(legacyNotice.metadata),
+    contentType: legacyNotice.metadata.content_type
+  });
+  assert.equal(legacyProjected.envelope.kind, 'child_failure');
+  assert.equal(legacyProjected.envelope.assignmentKey, undefined);
+  assert.equal(legacyProjected.envelope.content, CHILD_CONVERSATION_DELETED_NOTICE);
+  const legacyWire = JSON.parse(renderRuntimeDeliveryModelEnvelope(legacyProjected.envelope, undefined, catalog).split('\n')[1]);
+  assert.equal('assignmentKey' in legacyWire, false);
+  assert.equal(legacyWire.content, CHILD_CONVERSATION_DELETED_NOTICE);
+});
+
+test('two-hop runtime-delivery continuation chain preserves originating send assignmentKey', async () => {
+  const parent = await f.parent('issue-129-two-hop-cont');
+  const parentTurn = await f.app.turns.input(parent.input('delegate two-hop runtime continuation'));
+  const { child } = await startedChild(parentTurn.turnId, 'two-hop-child');
+
+  await f.app.turns.terminal({
+    source: { kind: 'internal', key: `${child.childTurnId}-hop-init-done` },
+    turnId: child.childTurnId,
+    terminalStatus: 'completed',
+    reason: 'done'
+  });
+  await f.app.runtime.children.observeTurnTerminal(child.childExecutionId, child.childTurnId);
+
+  const sendToolCallId = await f.source(parentTurn.turnId);
+  const sent = await f.app.runtime.children.send({
+    sourceKey: `${parent.id}-send-two-hop`,
+    sourceToolCallId: sendToolCallId,
+    childExecutionId: child.childExecutionId,
+    mode: 'queue_next_turn',
+    content: 'Start multi-hop background process chain',
+    completionPolicy: 'background'
+  });
+  const expectedSendKey = childAssignmentKeyForSend(sent.turnIntentId);
+  const admittedSend = await f.app.runtime.children.admitQueuedIntent({
+    sourceKey: `${parent.id}-admit-two-hop`,
+    childExecutionId: child.childExecutionId,
+    turnIntentId: sent.turnIntentId,
+    leaseOwnerId: 'test-owner',
+    leaseExpiresAt: new Date(Date.parse(f.now()) + 60_000).toISOString(),
+    leaseDurationMs: 60_000
+  });
+  await f.app.turns.terminal({
+    source: { kind: 'internal', key: `${admittedSend.turnId}-done` },
+    turnId: admittedSend.turnId,
+    terminalStatus: 'completed',
+    reason: 'done'
+  });
+  await f.app.runtime.children.observeTurnTerminal(child.childExecutionId, admittedSend.turnId);
+
+  const continueViaProcess = async (sourceTurnId, hopTag) => {
+    const procId = `${parent.id}-proc-${hopTag}`;
+    const at = f.now();
+    const procPayload = await f.app.contentStore.prepare(
+      f.app.database,
+      JSON.stringify({
+        kind: 'process_completion',
+        processId: procId,
+        processReceiptId: `receipt-${procId}`,
+        sourceTurnId,
+        conversationId: child.childConversationId
+      }),
+      'application/vnd.limcode.process-completion+json'
+    );
+    await f.app.database.transaction([
+      ...preparedContentObjectSteps([procPayload], `test_proc_${hopTag}`),
+      repo('Process').insert({
+        id: procId,
+        status: 'exited',
+        wrapper_nonce: `nonce-${procId}`,
+        wrapper_pid: 0n,
+        child_pid: null,
+        process_group_id: null,
+        start_fingerprint: `fp-${procId}`,
+        command_digest: `digest-${procId}`,
+        spool_locator: `fixture-${procId}`,
+        retained_bytes: 0n,
+        retained_chunks: 0n,
+        dropped_bytes: 0n,
+        truncated: 0n,
+        started_at: at,
+        updated_at: at,
+        completed_at: at
+      }),
+      repo('ProcessCompletionSourceLink').insert({
+        id: `source-${procId}`,
+        process_id: procId,
+        conversation_id: child.childConversationId,
+        source_turn_id: sourceTurnId,
+        source_tool_call_id: `${procId}-tool`,
+        created_at: at
+      }),
+      repo('ProcessReceipt').insert({
+        id: `receipt-${procId}`,
+        process_id: procId,
+        outcome: 'succeeded',
+        exit_code: 0n,
+        exit_signal: null,
+        wrapper_nonce: `nonce-${procId}`,
+        start_fingerprint: `fp-${procId}`,
+        received_at: at
+      }),
+      repo('RuntimeInboxItem').insert({
+        id: procId,
+        dedupe_key: `fixture:${procId}`,
+        source_kind: 'process_receipt',
+        source_id: `receipt-${procId}`,
+        state: 'available',
+        created_at: at,
+        updated_at: at
+      }),
+      repo('RuntimeInboxPayloadLink').insert({
+        id: `payload-${procId}`,
+        inbox_item_id: procId,
+        content_object_id: procPayload.metadata.id,
+        created_at: at
+      })
+    ]);
+    const delivery = await f.app.runtime.deliveries.createAutomatic({
+      inboxItemId: procId,
+      targetConversationId: child.childConversationId,
+      sourceTurnId
+    });
+    assert.equal(delivery.delivery.phase, 'next_turn');
+    const queued = await f.app.runtime.children.queueRuntimeDeliveryContinuation({
+      sourceKey: `${parent.id}-queue-${hopTag}`,
+      childExecutionId: child.childExecutionId,
+      sourceTurnId,
+      deliveryId: delivery.delivery.id
+    });
+    assert.ok(queued);
+    return f.app.runtime.children.admitQueuedIntent({
+      sourceKey: `${parent.id}-admit-${hopTag}`,
+      childExecutionId: child.childExecutionId,
+      turnIntentId: queued.turnIntentId,
+      leaseOwnerId: 'test-owner',
+      leaseExpiresAt: new Date(Date.parse(f.now()) + 60_000).toISOString(),
+      leaseDurationMs: 60_000
+    });
+  };
+
+  // Hop 1: send turn -> process completion continuation.
+  const hop1 = await continueViaProcess(admittedSend.turnId, 'hop1');
+  assert.equal(
+    await childTaskAssignmentKey(f.app.database, f.app.contentStore, child.childExecutionId, hop1.turnId),
+    expectedSendKey
+  );
+  await f.app.agentLoop.absorbRuntimeDeliveryInputs(hop1.turnId);
+  await f.app.turns.terminal({
+    source: { kind: 'internal', key: `${hop1.turnId}-done` },
+    turnId: hop1.turnId,
+    terminalStatus: 'completed',
+    reason: 'done'
+  });
+  await f.app.runtime.children.observeTurnTerminal(child.childExecutionId, hop1.turnId);
+
+  // Hop 2: hop 1 continuation -> second process completion continuation.
+  const hop2 = await continueViaProcess(hop1.turnId, 'hop2');
+  assert.equal(
+    await childTaskAssignmentKey(f.app.database, f.app.contentStore, child.childExecutionId, hop2.turnId),
+    expectedSendKey
+  );
+});
+
+test('manual user input and retry turns in a child conversation return null assignmentKey and cannot settle an open spawn foreground wait', async () => {
+  const parent = await f.parent('issue-129-manual-and-retry');
+  const parentTurn = await f.app.turns.input(parent.input('spawn with open foreground wait'));
+  const spawnDeadline = new Date(Date.parse(f.now()) + 60_000).toISOString();
+  const { child, spawnToolCallId } = await startedChild(
+    parentTurn.turnId,
+    'manual-retry',
+    'wait_for_answer',
+    spawnDeadline
+  );
+
+  // End the spawn turn without submitting an answer so spawn's foreground wait remains open.
+  await f.app.turns.terminal({
+    source: { kind: 'internal', key: `${child.childTurnId}-manual-prep-done` },
+    turnId: child.childTurnId,
+    terminalStatus: 'completed',
+    reason: 'done'
+  });
+  await f.app.runtime.children.observeTurnTerminal(child.childExecutionId, child.childTurnId);
+
+  // 1) Manual user input inside the child conversation tab.
+  const manualTurn = await f.app.database.conversationOwners.run(child.childConversationId, () =>
+    f.app.turns.input({
+      source: { kind: 'command', key: `${parent.id}-child-manual-input` },
+      conversationId: child.childConversationId,
+      content: 'Manual user message inside child tab',
+      leaseOwnerId: `manual-owner:${f.app.database.hostBootId}`,
+      hostBootId: f.app.database.hostBootId,
+      leaseExpiresAt: spawnDeadline,
+      membership: { kind: 'child_execution', childExecutionId: child.childExecutionId }
+    })
+  );
+  assert.equal(
+    await childTaskAssignmentKey(f.app.database, f.app.contentStore, child.childExecutionId, manualTurn.turnId),
+    null
+  );
+  assert.equal(
+    await f.app.runtime.children.prepareForegroundSettlement({
+      childExecutionId: child.childExecutionId,
+      sourceTurnId: manualTurn.turnId,
+      status: 'succeeded',
+      detail: { answerBridgeId: child.answerBridgeId },
+      sourceIdentity: `${parent.id}-manual-turn-attempt`
+    }),
+    null
+  );
+
+  // Drive the manual turn to produce a model Message, then retry that model Message.
+  await f.app.database.conversationOwners.run(child.childConversationId, () =>
+    f.app.agentLoop.drive(manualTurn.turnId)
+  );
+  await f.app.runtime.children.observeTurnTerminal(child.childExecutionId, manualTurn.turnId);
+  const modelMsgLinks = await f.rows('MessageTurnLink', { turn_id: manualTurn.turnId, role: 'model' });
+  assert.equal(modelMsgLinks.length, 1);
+  const modelMessageId = String(modelMsgLinks[0].message_id);
+  const [currentRevLink] = await f.rows('MessageCurrentRevisionLink', { message_id: modelMessageId });
+
+  // 2) Retry turn inside the child conversation tab.
+  const retryTurn = await f.app.database.conversationOwners.run(child.childConversationId, () =>
+    f.app.turns.retry({
+      source: { kind: 'command', key: `${parent.id}-child-retry-turn` },
+      conversationId: child.childConversationId,
+      sourceTurnId: manualTurn.turnId,
+      target: { kind: 'message', messageId: modelMessageId },
+      expectedMessageRevisionId: String(currentRevLink.revision_id),
+      leaseOwnerId: `retry-owner:${f.app.database.hostBootId}`,
+      hostBootId: f.app.database.hostBootId,
+      leaseExpiresAt: spawnDeadline,
+      membership: { kind: 'child_execution', childExecutionId: child.childExecutionId }
+    })
+  );
+  assert.equal(
+    await childTaskAssignmentKey(f.app.database, f.app.contentStore, child.childExecutionId, retryTurn.turnId),
+    null
+  );
+  assert.equal(
+    await f.app.runtime.children.prepareForegroundSettlement({
+      childExecutionId: child.childExecutionId,
+      sourceTurnId: retryTurn.turnId,
+      status: 'succeeded',
+      detail: { answerBridgeId: child.answerBridgeId },
+      sourceIdentity: `${parent.id}-retry-turn-attempt`
+    }),
+    null
+  );
+
+  // Spawn's foreground wait must remain untouched throughout.
+  const [spawnExec] = await f.rows('ToolExecution', { tool_call_id: spawnToolCallId });
+  assert.equal(spawnExec.status, 'waiting_answer');
+  assert.equal(
+    (await f.rows('ToolResultArtifact', { tool_call_id: spawnToolCallId, role: 'no_effect_result' })).length,
+    0
   );
 });

@@ -2346,6 +2346,9 @@ export class RuntimeDeliveryControlPlane {
       if (notice?.kind !== 'child_answer_source_deleted' || notice.submissionId !== submissionId) {
         throw new Error('Deleted child notice conflicts with its Inbox source.');
       }
+      const assignmentKey = notice.assignmentKey === undefined || notice.assignmentKey === null
+        ? undefined
+        : requirePhaseFText(notice.assignmentKey, 'Deleted child notice.assignmentKey');
       return projectRuntimeDeliveryForModel({
         kind: 'child_failure',
         status: 'failed',
@@ -2358,6 +2361,7 @@ export class RuntimeDeliveryControlPlane {
         answerBridgeId: requirePhaseFId(notice.answerBridgeId, 'Deleted child notice.answerBridgeId'),
         submissionId,
         sourceTurnId: requirePhaseFId(notice.sourceTurnId, 'Deleted child notice.sourceTurnId'),
+        ...(assignmentKey ? { assignmentKey } : {}),
         title: notice.title === null ? null : requirePhaseFText(notice.title, 'Deleted child notice.title'),
         contentType: 'text/plain',
         content: requirePhaseFText(notice.reason, 'Deleted child notice.reason')
