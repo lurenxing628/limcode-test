@@ -3,6 +3,8 @@ import {
   CHILD_INTENT_ANSWER_WAIT_OWNER_KIND,
   CHILD_TURN_ANSWER_WAIT_OWNER_KIND,
   LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND,
+  SPAWN_ASSIGNMENT_KEY,
+  childAssignmentKeyForSend,
   childContinuationTurnId,
   resolveLegacyContinuationWaitOperations
 } from './childSendLineage';
@@ -89,6 +91,30 @@ export function childTaskRequestingParentTurn(
     requirePhaseFId(turnId, 'turnId'), new Set());
 }
 
+/**
+ * Resolves the deterministic correlation key of one child task generation from its immutable
+ * dispatch lineage. Runtime-delivery continuations inherit the assignment key of the originating
+ * spawn or send generation they continue.
+ */
+export async function childTaskAssignmentKey(
+  database: RuntimeDatabase,
+  contentStore: ContentAddressedStore,
+  childExecutionId: string,
+  turnId: string
+): Promise<string | null> {
+  const dispatch = await resolveChildTaskTurnDispatch(
+    database,
+    contentStore,
+    requirePhaseFId(childExecutionId, 'childExecutionId'),
+    requirePhaseFId(turnId, 'turnId'),
+    new Set()
+  );
+  if (!dispatch) return null;
+  return dispatch.origin === 'spawn'
+    ? SPAWN_ASSIGNMENT_KEY
+    : childAssignmentKeyForSend(dispatch.origin.sendIntentId);
+}
+
 /** Only parent-dispatched task Turns, including their result continuations, publish task answers. */
 export async function isChildTaskTurn(
   database: RuntimeDatabase,
@@ -135,6 +161,20 @@ async function requestingParentTurn(
   visited: Set<string>,
   steps?: RepositoryTransactionStep[]
 ): Promise<string | null> {
+  const dispatch = await resolveChildTaskTurnDispatch(database, contentStore, childExecutionId, turnId, visited, steps);
+  return dispatch?.parentTurnId ?? null;
+}
+
+type ChildTaskDispatchOrigin = 'spawn' | { sendIntentId: string };
+
+async function resolveChildTaskTurnDispatch(
+  database: RuntimeDatabase,
+  contentStore: ContentAddressedStore,
+  childExecutionId: string,
+  turnId: string,
+  visited: Set<string>,
+  steps?: RepositoryTransactionStep[]
+): Promise<{ parentTurnId: string; origin: ChildTaskDispatchOrigin } | null> {
   if (visited.has(turnId)) return null;
   visited.add(turnId);
   try {
@@ -145,10 +185,12 @@ async function requestingParentTurn(
       // Only the spawn generation is created without a TurnIntent.
       if (String(memberships[0].turn_seq) !== '1') return null;
       const parents = await list(database, 'ChildExecutionParentLink', { child_execution_id: childExecutionId }, 2, steps);
-      return parents.length === 1 && typeof parents[0].parent_turn_id === 'string' ? parents[0].parent_turn_id : null;
+      return parents.length === 1 && typeof parents[0].parent_turn_id === 'string'
+        ? { parentTurnId: parents[0].parent_turn_id, origin: 'spawn' }
+        : null;
     }
     if (intents.length !== 1) throw new Error(`Turn ${turnId} was admitted from multiple TurnIntents.`);
-    return await requestingParentForIntent(database, contentStore, childExecutionId,
+    return await resolveChildTaskIntentDispatch(database, contentStore, childExecutionId,
       requirePhaseFId(intents[0].id, 'TurnIntent.id'), visited, steps);
   } finally {
     visited.delete(turnId);
@@ -163,6 +205,18 @@ async function requestingParentForIntent(
   visited: Set<string>,
   steps?: RepositoryTransactionStep[]
 ): Promise<string | null> {
+  const dispatch = await resolveChildTaskIntentDispatch(database, contentStore, childExecutionId, turnIntentId, visited, steps);
+  return dispatch?.parentTurnId ?? null;
+}
+
+async function resolveChildTaskIntentDispatch(
+  database: RuntimeDatabase,
+  contentStore: ContentAddressedStore,
+  childExecutionId: string,
+  turnIntentId: string,
+  visited: Set<string>,
+  steps?: RepositoryTransactionStep[]
+): Promise<{ parentTurnId: string; origin: ChildTaskDispatchOrigin } | null> {
   const deliveryLinks = await list(database, 'RuntimeDeliveryIntentLink', { turn_intent_id: turnIntentId }, 2, steps);
   if (deliveryLinks.length > 0) {
     if (deliveryLinks.length !== 1) return null;
@@ -170,7 +224,9 @@ async function requestingParentForIntent(
     if (!delivery) return null;
     const sourceTurnId = await deliverySourceTurn(database, contentStore,
       requirePhaseFId(delivery.inbox_item_id, 'RuntimeDelivery.inbox_item_id'), visited, steps);
-    return sourceTurnId === null ? null : requestingParentTurn(database, contentStore, childExecutionId, sourceTurnId, visited, steps);
+    return sourceTurnId === null
+      ? null
+      : resolveChildTaskTurnDispatch(database, contentStore, childExecutionId, sourceTurnId, visited, steps);
   }
   // Only run_agent send freezes this preset; ordinary user/peer/retry input is not a parent task.
   const presets = await list(database, 'TurnExecutionPresetRevision', { intent_id: turnIntentId, revision_seq: '1' }, 2, steps);
@@ -212,7 +268,10 @@ async function requestingParentForIntent(
   const parents = await list(database, 'ChildExecutionParentLink', { child_execution_id: childExecutionId }, 2, steps);
   const originalParent = parents.length === 1 ? await get(database, 'Turn', parents[0].parent_turn_id, steps) : null;
   if (!requester || !originalParent || requester.conversation_id !== originalParent.conversation_id) return null;
-  return requirePhaseFId(requester.id, 'requesting parent Turn.id');
+  return {
+    parentTurnId: requirePhaseFId(requester.id, 'requesting parent Turn.id'),
+    origin: { sendIntentId: turnIntentId }
+  };
 }
 
 /**

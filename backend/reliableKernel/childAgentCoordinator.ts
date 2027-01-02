@@ -2261,6 +2261,7 @@ export class ReliableChildAgentCoordinator {
           partial: true,
           interrupted: true,
           answerBridgeId: current.answerBridgeId,
+          ...(current.assignmentKey ? { assignmentKey: current.assignmentKey } : {}),
           submissionId: current.submissionId,
           title: current.title,
           content: current.content
@@ -2640,6 +2641,7 @@ export class ReliableChildAgentCoordinator {
           turnIntentId: sent.turnIntentId,
           toolCallId: input.toolCallId,
           detail: { timeout: true },
+          timeout: true,
           sourceIdentity: `foreground-timeout:${input.toolCallId}:${deadline}`,
           observedAt: this.timestamp()
         });
@@ -2955,6 +2957,7 @@ export class ReliableChildAgentCoordinator {
             status: 'interrupted',
             partial: true,
             answerBridgeId,
+            ...(answer.assignmentKey ? { assignmentKey: answer.assignmentKey } : {}),
             title: answer.title,
             content: answer.content,
             submissionId: answer.submissionId,
@@ -2963,6 +2966,7 @@ export class ReliableChildAgentCoordinator {
         : {
             ok: true,
             answerBridgeId,
+            ...(answer.assignmentKey ? { assignmentKey: answer.assignmentKey } : {}),
             title: answer.title,
             content: answer.content,
             submissionId: answer.submissionId,
@@ -2974,6 +2978,7 @@ export class ReliableChildAgentCoordinator {
             status: 'failed',
             error: answer.content,
             answerBridgeId,
+            ...(answer.assignmentKey ? { assignmentKey: answer.assignmentKey } : {}),
             title: answer.title,
             content: answer.content,
             submissionId: answer.submissionId
@@ -3446,6 +3451,7 @@ export class ReliableChildAgentCoordinator {
     deadline: string,
     signal?: AbortSignal
   ): Promise<ChildDispatchResult> {
+    let observedSubmissionId: string | null = null;
     for (;;) {
       if (this.handoff) throw this.handoff;
       const aborted = await this.settleUserAbort(toolCallId, signal, 'child-foreground-wait', true);
@@ -3470,9 +3476,18 @@ export class ReliableChildAgentCoordinator {
       if (snapshot.activeTurn?.id !== sourceTurnId || snapshot.activeTurn.status === 'terminated') {
         await this.dependencies.children.settleInterruptedForegroundWait(toolCallId, signal);
       }
-      if (snapshot.currentSubmission) continue;
-      if (!snapshot.activeTurn || snapshot.activeTurn.status === 'terminated') {
-        await delay(Math.min(50, remaining));
+      const submissionId = typeof snapshot.currentSubmission?.id === 'string'
+        ? snapshot.currentSubmission.id
+        : null;
+      // Re-check settlement once when a newly observed submission arrives; if it belongs to a later
+      // send generation and did not settle this spawn wait, fall through to bounded sleeping.
+      if (submissionId !== null && submissionId !== observedSubmissionId) {
+        observedSubmissionId = submissionId;
+        continue;
+      }
+      if (submissionId !== null || !snapshot.activeTurn || snapshot.activeTurn.status === 'terminated') {
+        const delayMs = Math.min(50, Math.max(0, Date.parse(deadline) - Date.now()));
+        if (delayMs > 0) await delay(delayMs);
       }
     }
     await this.dependencies.children.settleForegroundTimeout(childExecutionId, this.timestamp());
@@ -3526,6 +3541,7 @@ export class ReliableChildAgentCoordinator {
       turnIntentId,
       toolCallId,
       detail: { timeout: true },
+      timeout: true,
       sourceIdentity: `foreground-timeout:${toolCallId}:${deadline}`,
       observedAt: this.timestamp()
     });

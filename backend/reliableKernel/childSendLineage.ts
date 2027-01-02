@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { ContentAddressedStore } from './contentAddressedStore';
 import { canonicalPlainJson } from './plainJson';
 import { requirePhaseFId, requirePhaseFText, stablePhaseFId } from './phaseFIdentity';
@@ -10,6 +11,13 @@ export const CHILD_INTENT_ANSWER_WAIT_OWNER_KIND = 'child_intent_answer_wait';
 /** Published waits retain their original future-Turn owner. New waits own their Intent directly. */
 export const CHILD_TURN_ANSWER_WAIT_OWNER_KIND = 'child_turn_answer_wait';
 export const LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND = 'answer_bridge_wait';
+export const SPAWN_ASSIGNMENT_KEY = 'spawn';
+
+/** Deterministic model-facing correlation key derived from the immutable send TurnIntent id. */
+export function childAssignmentKeyForSend(turnIntentId: string): string {
+  const normalized = requirePhaseFId(turnIntentId, 'turnIntentId');
+  return `send-${createHash('sha256').update(normalized).digest('hex').slice(0, 8)}`;
+}
 
 export function sendIdentityIds(
   childExecutionId: string,
@@ -65,7 +73,7 @@ export async function resolveLegacyContinuationWaitTargets(
   database: RuntimeDatabase,
   contentStore: ContentAddressedStore,
   input: LegacyContinuationWaitInput
-): Promise<Array<{ operation: DomainRow; turnId: string | null }>> {
+): Promise<Array<{ operation: DomainRow; turnId: string | null; turnIntentId: string }>> {
   if (input.operations.length === 0) return [];
   const child = await requireExisting(database, 'ChildExecution', input.childExecutionId);
   const intentLinksById = new Map(input.intentLinks.map((link) => [String(link.id), link]));
@@ -141,7 +149,7 @@ export async function resolveLegacyContinuationWaitTargets(
     DOMAIN_REPOSITORIES.domain('TurnIntentRevision').get(match.ids.turnIntentRevisionId),
     DOMAIN_REPOSITORIES.domain('TurnExecutionPresetRevision').get(match.ids.presetRevisionId)
   ]));
-  const resolved: Array<{ operation: DomainRow; turnId: string | null }> = [];
+  const resolved: Array<{ operation: DomainRow; turnId: string | null; turnIntentId: string }> = [];
   for (const [index, match] of matches.entries()) {
     const intent = requireRow(
       factSnapshot.snapshot[index * 3],
@@ -181,8 +189,11 @@ export async function resolveLegacyContinuationWaitTargets(
         );
       }
     }
-    resolved.push({ operation: match.operation,
-      turnId: intent.state === 'admitted' ? requirePhaseFId(intent.turn_id, 'TurnIntent.turn_id') : null });
+    resolved.push({
+      operation: match.operation,
+      turnId: intent.state === 'admitted' ? requirePhaseFId(intent.turn_id, 'TurnIntent.turn_id') : null,
+      turnIntentId: match.ids.turnIntentId
+    });
   }
   return resolved;
 }

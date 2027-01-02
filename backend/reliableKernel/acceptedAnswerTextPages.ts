@@ -16,6 +16,7 @@ export interface AcceptedAnswerEnvelopeMetadata {
   childExecutionId: string;
   answerBridgeId: string;
   sourceTurnId: string;
+  assignmentKey?: string;
   title: string | null;
   childConversationId?: string;
   status?: 'submitted' | 'interrupted' | 'failed';
@@ -56,7 +57,7 @@ const MAX_KEY_CHARACTERS = 64;
 const TITLE_BYTES = 240;
 const SCALAR_FIELDS = new Set([
   'kind', 'status', 'sourceId', 'deliveryId', 'inboxItemId', 'targetTurnId', 'deliveredAt', 'note',
-  'submissionId', 'childExecutionId', 'answerBridgeId', 'sourceTurnId', 'childConversationId', 'title', 'contentType'
+  'submissionId', 'childExecutionId', 'answerBridgeId', 'sourceTurnId', 'assignmentKey', 'childConversationId', 'title', 'contentType'
 ]);
 
 /**

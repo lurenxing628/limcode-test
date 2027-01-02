@@ -41,6 +41,7 @@ export interface ChildContinuationWaitFactsInput {
 
 export interface ChildContinuationWaitFacts {
   operations: DomainRow[];
+  operationTurnIntentIds: Record<string, string>;
   legacyOperations: DomainRow[];
   intentLinks: DomainRow[];
 }
@@ -170,32 +171,48 @@ export function readChildContinuationWaitFacts(database: Database.Database, inpu
   if (input.status !== undefined) { predicates.push('operation.status = ?'); parameters.push(requireRuntimeId(input.status)); }
   const suffix = predicates.length ? ` AND ${predicates.join(' AND ')}` : '';
   const operations: DomainRow[] = [];
+  const operationTurnIntentIds: Record<string, string> = {};
+  const recordOperation = (operation: DomainRow, resolvedTurnIntentId?: string) => {
+    operations.push(operation);
+    if (resolvedTurnIntentId) operationTurnIntentIds[requireRuntimeId(operation.id)] = resolvedTurnIntentId;
+  };
   if (turnIntentId !== undefined) {
     const relation = one(rows(database, 'ChildExecutionIntentLink',
       'SELECT * FROM child_execution_intent_link WHERE turn_intent_id = ?', turnIntentId), 'wait Intent', true)!;
     if (relation.child_execution_id !== childId) throw new Error('Continuation wait Intent crosses ChildExecution.');
-    operations.push(...rows(database, 'Operation', `SELECT operation.* FROM operation
+    for (const operation of rows(database, 'Operation', `SELECT operation.* FROM operation
       WHERE operation.owner_kind = ? AND operation.owner_id = ?${suffix}`,
-    CHILD_INTENT_ANSWER_WAIT_OWNER_KIND, turnIntentId, ...parameters));
-    operations.push(...rows(database, 'Operation', `SELECT operation.* FROM operation
+    CHILD_INTENT_ANSWER_WAIT_OWNER_KIND, turnIntentId, ...parameters)) {
+      recordOperation(operation, turnIntentId);
+    }
+    for (const operation of rows(database, 'Operation', `SELECT operation.* FROM operation
       WHERE operation.owner_kind = ? AND operation.owner_id = ?${suffix}`,
-    CHILD_TURN_ANSWER_WAIT_OWNER_KIND, childContinuationTurnId(childId, turnIntentId), ...parameters));
+    CHILD_TURN_ANSWER_WAIT_OWNER_KIND, childContinuationTurnId(childId, turnIntentId), ...parameters)) {
+      recordOperation(operation, turnIntentId);
+    }
   } else if (sourceMembership) {
     // Answer delivery also needs materialized results of this exact admitted generation to avoid
     // delivering the same answer again in the background.
-    operations.push(...rows(database, 'Operation', `SELECT operation.* FROM turn_intent AS intent
+    for (const operation of rows(database, 'Operation', `SELECT operation.* FROM turn_intent AS intent
       JOIN child_execution_intent_link AS link ON link.turn_intent_id = intent.id
       JOIN operation ON operation.owner_kind = ? AND operation.owner_id = intent.id
       WHERE intent.turn_id = ? AND link.child_execution_id = ?${suffix}`,
-    CHILD_INTENT_ANSWER_WAIT_OWNER_KIND, sourceTurnId!, childId, ...parameters));
-    operations.push(...rows(database, 'Operation', `SELECT operation.* FROM operation
-      WHERE operation.owner_kind = ? AND operation.owner_id = ?${suffix}`,
-    CHILD_TURN_ANSWER_WAIT_OWNER_KIND, sourceTurnId!, ...parameters));
+    CHILD_INTENT_ANSWER_WAIT_OWNER_KIND, sourceTurnId!, childId, ...parameters)) {
+      recordOperation(operation, requireRuntimeId(operation.owner_id));
+    }
+    const turnOwned = prepareCached(database, `SELECT operation.*, intent.id AS admitted_intent_id FROM operation
+      LEFT JOIN turn_intent AS intent ON intent.turn_id = operation.owner_id
+      WHERE operation.owner_kind = ? AND operation.owner_id = ?${suffix}`)
+      .all(CHILD_TURN_ANSWER_WAIT_OWNER_KIND, sourceTurnId!, ...parameters) as DomainRow[];
+    for (const row of turnOwned) {
+      const operation = DOMAIN_REPOSITORIES.domain('Operation').codec.decode(row);
+      recordOperation(operation, typeof row.admitted_intent_id === 'string' ? row.admitted_intent_id : undefined);
+    }
   } else {
     // ToolCall terminalization and ToolModelResult publication share one transaction. This live
     // index therefore retains terminal Operations awaiting ordered result materialization too.
     if (sourceTurnId === undefined) {
-      operations.push(...rows(database, 'Operation', `SELECT operation.*
+      for (const operation of rows(database, 'Operation', `SELECT operation.*
         FROM tool_call AS call INDEXED BY ix_tool_call_02
         CROSS JOIN operation INDEXED BY ix_operation_02
         CROSS JOIN child_execution_intent_link AS link
@@ -203,15 +220,19 @@ export function readChildContinuationWaitFacts(database: Database.Database, inpu
           AND operation.tool_call_id = call.id AND operation.owner_kind = ?
           AND link.turn_intent_id = operation.owner_id AND link.child_execution_id = ?
           AND NOT EXISTS (SELECT 1 FROM tool_model_result AS result WHERE result.tool_call_id = call.id)${suffix}`,
-      CHILD_INTENT_ANSWER_WAIT_OWNER_KIND, childId, ...parameters));
+      CHILD_INTENT_ANSWER_WAIT_OWNER_KIND, childId, ...parameters)) {
+        recordOperation(operation, requireRuntimeId(operation.owner_id));
+      }
     }
 
     // Only unfinished published future-Turn owners need their original reverse identity lookup.
     // Completed old sends never drive Intent reads or deterministic-id reconstruction.
-    const published = prepareCached(database, `SELECT operation.*, membership.child_execution_id AS admitted_child_id
+    const published = prepareCached(database, `SELECT operation.*, membership.child_execution_id AS admitted_child_id,
+        intent.id AS admitted_intent_id
       FROM tool_call AS call INDEXED BY ix_tool_call_02
       CROSS JOIN operation INDEXED BY ix_operation_02
       LEFT JOIN child_execution_turn_link AS membership ON membership.turn_id = operation.owner_id
+      LEFT JOIN turn_intent AS intent ON intent.turn_id = operation.owner_id
       WHERE call.status IN ('pending', 'executing', 'waiting_approval', 'waiting_answer')
         AND operation.tool_call_id = call.id AND operation.owner_kind = ?
         AND NOT EXISTS (SELECT 1 FROM tool_model_result AS result WHERE result.tool_call_id = call.id)
@@ -221,8 +242,9 @@ export function readChildContinuationWaitFacts(database: Database.Database, inpu
     for (const row of published) {
       if (sourceTurnId !== undefined && row.owner_id !== sourceTurnId) continue;
       const operation = DOMAIN_REPOSITORIES.domain('Operation').codec.decode(row);
-      if (row.admitted_child_id === childId) operations.push(operation);
-      else unadmitted.set(requireRuntimeId(operation.owner_id), operation);
+      if (row.admitted_child_id === childId) {
+        recordOperation(operation, typeof row.admitted_intent_id === 'string' ? row.admitted_intent_id : undefined);
+      } else unadmitted.set(requireRuntimeId(operation.owner_id), operation);
     }
     if (unadmitted.size > 0) {
       const links = prepareCached(database, `SELECT link.turn_intent_id FROM child_execution_intent_link AS link
@@ -230,10 +252,11 @@ export function readChildContinuationWaitFacts(database: Database.Database, inpu
         WHERE link.child_execution_id = ? AND link.state IN ('pending', 'cancelled') AND intent.turn_id IS NULL
         ORDER BY link.intent_seq`).iterate(childId);
       for (const row of links) {
-        const turnId = childContinuationTurnId(childId, requireRuntimeId((row as DomainRow).turn_intent_id));
+        const linkedTurnIntentId = requireRuntimeId((row as DomainRow).turn_intent_id);
+        const turnId = childContinuationTurnId(childId, linkedTurnIntentId);
         const operation = unadmitted.get(turnId);
         if (!operation) continue;
-        operations.push(operation);
+        recordOperation(operation, linkedTurnIntentId);
         unadmitted.delete(turnId);
         if (unadmitted.size === 0) break;
       }
@@ -253,5 +276,5 @@ export function readChildContinuationWaitFacts(database: Database.Database, inpu
   // Only the precisely shipped legacy owner requires reconstruction from its retained send identities.
   const intentLinks = legacyOperations.length ? rows(database, 'ChildExecutionIntentLink',
     'SELECT * FROM child_execution_intent_link WHERE child_execution_id = ? ORDER BY intent_seq', childId) : [];
-  return { operations, legacyOperations, intentLinks };
+  return { operations, operationTurnIntentIds, legacyOperations, intentLinks };
 }
