@@ -26,7 +26,7 @@ const { createRuntimeDeliveryWakeHandler } = load('backend/application/reliableK
 const { LlmEventType } = load('backend/world/modules/llm/events.js');
 
 /** The suite owns one real writer/reader worker. Only external settings and model responses are synthetic. */
-export async function openDeliveryFixture() {
+export async function openDeliveryFixture(options = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'limcode-delivery-suite-'));
   const root = new kernel.RootAuthority(() => path.join(directory, 'runtime'));
   await kernel.initializeEmptyRuntimeRoot(root);
@@ -47,12 +47,13 @@ export async function openDeliveryFixture() {
   };
   const authority = request => ({
     kind: 'effective-turn-authority', turnId: request.turnId, conversationId: request.conversationId, executorAgentId: request.executorAgentId,
-    model: { providerConfigId: 'provider', provider: 'openai-compatible', modelId: 'model', retryPolicy: { enabled: false, maxRetries: 0 } },
+    model: { providerConfigId: 'provider', provider: 'openai-compatible', modelId: 'model', retryPolicy: { enabled: false, maxRetries: 0 }, ...(options.model ?? {}) },
     modelProfile: { contextWindowTokens: 128000, compressionThresholdTokens: 100000, tokenEstimator: { kind: 'utf8-bytes-ceil', bytesPerToken: 4 } },
-    toolPolicy: { id: 'delivery-tools', allowedTools: ['run_agent', 'read'], preset: 'custom', sourceConfigs: {},
+    toolPolicy: { id: 'delivery-tools', allowedTools: options.allowedTools ?? ['run_agent', 'read'], preset: 'custom', sourceConfigs: {},
       toolConfigs: { run_agent: { config: { maxChildAgentDepth: 3, maxConcurrentAgents: 4, maxAutomaticFollowups: 32, crossConversationCollaboration: true } } },
       ...(configs.get(request.conversationId) ?? {}) },
     planReviewPolicy: { mode: 'never' }, systemPrompt: { id: 'prompt', text: '' },
+    ...(options.compression ? { compression: options.compression } : {}),
     runtimeContext: { id: null, name: '', template: '' },
     workEnvironmentPolicy: { id: null, enabled: false, allowedWorkEnvironmentIds: [], defaultWorkEnvironmentId: null }
   });
@@ -72,14 +73,18 @@ export async function openDeliveryFixture() {
       const [record] = await f.rows('ModelRequest', { id: request.modelRequestId });
       const seen = { ...request, turnId: record.turn_id };
       let start;
-      const adapter = new kernel.LlmCapabilityFullRequestAdapter(providerId, {
-        start(input, emit) { start = input; emit({ type: LlmEventType.Done, payload: { requestId: input.id } }); }, abort() {}, dispose() {}
-      });
-      await adapter.sendFullRequest(request, { async onEvent() { return { accepted: true, terminal: true, checkpointed: true }; } });
+      if (request.recipe?.kind !== 'reliable-context-compression') {
+        const adapter = new kernel.LlmCapabilityFullRequestAdapter(providerId, {
+          start(input, emit) { start = input; emit({ type: LlmEventType.Done, payload: { requestId: input.id } }); }, abort() {}, dispose() {}
+        });
+        await adapter.sendFullRequest(request, { async onEvent() { return { accepted: true, terminal: true, checkpointed: true }; } });
+      }
       observed.push({ ...seen, start });
       await controls.onEvent({ kind: 'completed', streamSeq: '1', content: await f.model(seen, start, controls.signal) });
     } }; } },
-    toolDispatcher: { definitions() { return []; }, async dispatch() { assert.fail('unexpected model tool'); } }
+    ...(options.createToolDispatcher
+      ? { createToolDispatcher: options.createToolDispatcher }
+      : { toolDispatcher: { definitions() { return []; }, async dispatch() { assert.fail('unexpected model tool'); } } })
   };
   app = await kernel.ReliableKernelApplication.open(root, dependencies);
   f.rows = async (domain, where = {}) => (await app.database.snapshotAll(repo(domain).list({ where, orderBy: { column: 'id', direction: 'asc' }, limit: 1000 }))).snapshot;
