@@ -5,7 +5,8 @@ import {
   type ContentObjectMetadata,
   type PreparedContentObject
 } from './contentAddressedStore';
-import { runtimeDeliverySourceTurn } from './childTaskTurn';
+import { childTaskAssignmentKey, runtimeDeliverySourceTurn } from './childTaskTurn';
+import { SPAWN_ASSIGNMENT_KEY } from './childSendLineage';
 import { CHILD_ANSWER_SOURCE_DELETED_CONTENT_TYPE } from './deliverySettlementSteps';
 import {
   AutomaticRuntimeDeliveryRouter,
@@ -94,6 +95,7 @@ export type AnswerReadResult =
       childExecutionId: string;
       submissionId: string;
       sourceTurnId: string;
+      assignmentKey?: string;
       title: string | null;
       content: string;
       contentType: string;
@@ -104,6 +106,7 @@ export type AnswerReadResult =
       childExecutionId: string;
       submissionId: string;
       sourceTurnId: string;
+      assignmentKey?: string;
       title: string | null;
       content: string;
       contentType: string;
@@ -213,9 +216,11 @@ export class AnswerControlPlane {
     const now = this.timestamp();
     const foreground = await this.children.prepareForegroundSettlement({
       childExecutionId,
+      sourceTurnId: command.sourceTurnId,
       status: 'succeeded',
       detail: {
         answerBridgeId: command.answerBridgeId,
+        assignmentKey: SPAWN_ASSIGNMENT_KEY,
         answerSubmissionId: command.submissionId,
         answerContentObjectId: payloadContent.metadata.id,
         interrupted: false
@@ -321,9 +326,11 @@ export class AnswerControlPlane {
     const now = this.timestamp();
     const foreground = await this.children.prepareForegroundSettlement({
       childExecutionId,
+      sourceTurnId: command.sourceTurnId,
       status: 'succeeded',
       detail: {
         answerBridgeId: command.answerBridgeId,
+        assignmentKey: SPAWN_ASSIGNMENT_KEY,
         answerSubmissionId: command.submissionId,
         answerContentObjectId: payloadContent.metadata.id,
         interrupted: false
@@ -446,9 +453,11 @@ export class AnswerControlPlane {
     const now = this.timestamp();
     const foreground = await this.children.prepareForegroundSettlement({
       childExecutionId,
+      sourceTurnId: command.sourceTurnId,
       status: 'partial',
       detail: {
         answerBridgeId: command.answerBridgeId,
+        assignmentKey: SPAWN_ASSIGNMENT_KEY,
         answerSubmissionId: submissionId,
         answerContentObjectId: payloadContent.metadata.id,
         interrupted: true
@@ -667,6 +676,7 @@ export class AnswerControlPlane {
     ) as ContentObjectMetadata;
     const content = (await this.messageContents.read(contentRow)).toString('utf8');
     const sourceTurnId = requirePhaseFId(snapshot.currentSubmission.turn_id, 'AnswerSubmission.turn_id');
+    const assignmentKey = await childTaskAssignmentKey(this.database, this.contentStore, childExecutionId, sourceTurnId);
     const title = payload.title === null ? null : requirePhaseFText(payload.title, 'AnswerPayload.title');
     const outcome = answerSubmissionOutcome(snapshot.currentSubmission, childExecutionId);
     if (outcome === 'failed') {
@@ -676,6 +686,7 @@ export class AnswerControlPlane {
         childExecutionId,
         submissionId,
         sourceTurnId,
+        ...(assignmentKey ? { assignmentKey } : {}),
         title,
         content,
         contentType: logicalMessageContentType(contentRow.content_type)
@@ -687,6 +698,7 @@ export class AnswerControlPlane {
       childExecutionId,
       submissionId,
       sourceTurnId,
+      ...(assignmentKey ? { assignmentKey } : {}),
       title,
       content,
       contentType: logicalMessageContentType(contentRow.content_type),
@@ -826,55 +838,66 @@ export class AnswerControlPlane {
       ? null
       : requirePhaseFText(payload.title, 'AnswerPayload.title');
     const outcome = answerSubmissionOutcome(submission, childExecutionId);
-    const detail = outcome === 'failed'
-      ? {
-          ok: false,
-          status: 'failed',
-          failed: true,
-          reason: content,
-          answerBridgeId,
-          submissionId,
-          title,
-          content
-        }
-      : outcome === 'interrupted'
-        ? {
-            ok: false,
-            status: 'interrupted',
-            partial: true,
-            interrupted: true,
-            answerBridgeId,
-            submissionId,
-            title,
-            content
-          }
-        : {
-            ok: true,
-            answerBridgeId,
-            submissionId,
-            title,
-            content
-          };
     const continuationSettlements: ChildWaitSettlement[] = [];
     const waitingOperations = (await this.children.listContinuationWaitOperations({
       answerBridgeId,
       sourceTurnId,
       status: 'waiting_answer'
     })).sort((left, right) => compareCounter(left.operation_seq, right.operation_seq));
-    for (const operation of waitingOperations) {
-      const toolCallId = requirePhaseFId(operation.tool_call_id, 'Operation.tool_call_id');
-      // Settlement identity is per ToolCall. One durable winner for this submission must not make
-      // recovery skip another wait from the same child Turn generation.
-      if (await this.wasSubmissionUsedToSettleToolCall(submissionId, toolCallId)) continue;
-      continuationSettlements.push(...await this.children.settleContinuationWaits({
-        answerBridgeId,
-        sourceTurnId,
-        toolCallId,
-        detail,
-        status: outcome === 'failed' ? 'failed' : outcome === 'interrupted' ? 'partial' : 'succeeded',
-        sourceIdentity: `${outcome === 'failed' ? 'failed-answer' : outcome === 'interrupted' ? 'interrupted-answer' : 'answer'}:${submissionId}`,
-        observedAt
-      }));
+    if (waitingOperations.length > 0) {
+      const assignmentKey = await childTaskAssignmentKey(
+        this.database,
+        this.contentStore,
+        childExecutionId,
+        sourceTurnId
+      );
+      const detail = outcome === 'failed'
+        ? {
+            ok: false,
+            status: 'failed',
+            failed: true,
+            reason: content,
+            answerBridgeId,
+            ...(assignmentKey ? { assignmentKey } : {}),
+            submissionId,
+            title,
+            content
+          }
+        : outcome === 'interrupted'
+          ? {
+              ok: false,
+              status: 'interrupted',
+              partial: true,
+              interrupted: true,
+              answerBridgeId,
+              ...(assignmentKey ? { assignmentKey } : {}),
+              submissionId,
+              title,
+              content
+            }
+          : {
+              ok: true,
+              answerBridgeId,
+              ...(assignmentKey ? { assignmentKey } : {}),
+              submissionId,
+              title,
+              content
+            };
+      for (const operation of waitingOperations) {
+        const toolCallId = requirePhaseFId(operation.tool_call_id, 'Operation.tool_call_id');
+        // Settlement identity is per ToolCall. One durable winner for this submission must not make
+        // recovery skip another wait from the same child Turn generation.
+        if (await this.wasSubmissionUsedToSettleToolCall(submissionId, toolCallId)) continue;
+        continuationSettlements.push(...await this.children.settleContinuationWaits({
+          answerBridgeId,
+          sourceTurnId,
+          toolCallId,
+          detail,
+          status: outcome === 'failed' ? 'failed' : outcome === 'interrupted' ? 'partial' : 'succeeded',
+          sourceIdentity: `${outcome === 'failed' ? 'failed-answer' : outcome === 'interrupted' ? 'interrupted-answer' : 'answer'}:${submissionId}`,
+          observedAt
+        }));
+      }
     }
 
     // A crash may leave a terminal Operation + ToolResultArtifact behind an earlier ToolCall in
@@ -1435,7 +1458,7 @@ export class RuntimeDeliveryControlPlane {
 
   public constructor(
     private readonly database: RuntimeDatabase,
-    contentStore: ContentAddressedStore,
+    private readonly contentStore: ContentAddressedStore,
     options: { now?: () => string } = {}
   ) {
     this.now = options.now ?? (() => new Date().toISOString());
@@ -2374,6 +2397,7 @@ export class RuntimeDeliveryControlPlane {
       : rawContent;
     const projectedContentType = isMessageContent ? 'text/plain' : contentType;
     const sourceTurnId = requirePhaseFId(submission.turn_id, 'AnswerSubmission.turn_id');
+    const assignmentKey = await childTaskAssignmentKey(this.database, this.contentStore, childExecutionId, sourceTurnId);
     const title = payloads[0].title === null
       ? null
       : requirePhaseFText(payloads[0].title, 'AnswerPayload.title');
@@ -2391,6 +2415,7 @@ export class RuntimeDeliveryControlPlane {
         answerBridgeId,
         submissionId,
         sourceTurnId,
+        ...(assignmentKey ? { assignmentKey } : {}),
         title,
         contentType: projectedContentType,
         content
@@ -2408,6 +2433,7 @@ export class RuntimeDeliveryControlPlane {
       answerBridgeId,
       submissionId,
       sourceTurnId,
+      ...(assignmentKey ? { assignmentKey } : {}),
       title,
       contentType: projectedContentType,
       content

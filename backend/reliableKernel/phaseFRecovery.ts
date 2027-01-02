@@ -610,6 +610,7 @@ export class PhaseFRecoveryScanner {
             ...(owner.turnIntentId ? { turnIntentId: owner.turnIntentId } : {}),
             toolCallId,
             detail: { timeout: true, recovered: true },
+            timeout: true,
             sourceIdentity: `recovery-foreground-timeout:${toolCallId}:${String(deadline)}`,
             observedAt: now
           });

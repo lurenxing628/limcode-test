@@ -2107,6 +2107,7 @@ function collectImportantFacts(value: unknown, toolName = ''): Record<string, un
   const wanted = new Set([
     'status', 'error', 'exitCode', 'path', 'filePath', 'sourcePath',
     'attachmentRef', 'processRef', 'cursor', 'nextCursor', 'childRef', 'childRefs', 'workEnvironmentRef',
+    'assignmentKey', 'disposition',
     'conversationRef', 'sourceConversationRef', 'targetConversationRef', 'messageRef', 'afterMessageRef',
     'nextAfterMessageRef', 'beforeMessageRef', 'olderMessageRef', 'view', 'replyToMessageRef', 'channelRef', 'threadRef', 'postRef',
     'count', 'total', 'changedFiles',

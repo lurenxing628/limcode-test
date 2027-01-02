@@ -79,15 +79,16 @@ import {
   type RepositoryTransactionStep
 } from './repositories';
 import { listAllDomainRows } from './repositoryPagination';
-import { childRuntimeTaskContinuationLineage, isChildTaskIntent, isChildTaskTurn } from './childTaskTurn';
+import { childRuntimeTaskContinuationLineage, childTaskAssignmentKey, isChildTaskIntent, isChildTaskTurn } from './childTaskTurn';
 import {
   queuedIntentPendingInputId,
   CHILD_INTENT_ANSWER_WAIT_OWNER_KIND,
   CHILD_TURN_ANSWER_WAIT_OWNER_KIND,
   LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND,
+  SPAWN_ASSIGNMENT_KEY,
+  childAssignmentKeyForSend,
   childContinuationTurnId,
   sendIdentityIds,
-  resolveLegacyContinuationWaitOperations,
   resolveLegacyContinuationWaitTargets
 } from './childSendLineage';
 export { CHILD_INTENT_ANSWER_WAIT_OWNER_KIND, CHILD_TURN_ANSWER_WAIT_OWNER_KIND, LEGACY_ANSWER_BRIDGE_WAIT_OWNER_KIND, childContinuationTurnId } from './childSendLineage';
@@ -115,6 +116,10 @@ export type ChildSpawnSourceSettlement = 'child_handle' | 'external';
  */
 export type ChildSpawnAuthorityBound = 'parent_turn' | 'executor_agent';
 export type ChildSendMode = 'queue_next_turn' | 'interrupt_current_turn';
+export type ChildSendDisposition =
+  | 'queued_behind_active_turn'
+  | 'interrupting_active_turn'
+  | 'queued_for_next_turn';
 
 /**
  * Skills the parent preloads into a child's first input. The names are part of the spawn identity;
@@ -964,7 +969,9 @@ export class ChildExecutionControlPlane {
                 reason: 'ChildExecution was interrupted before its spawn receipt was reconciled.'
               }
             : observed === 'succeeded'
-            ? childControlHandle(facts.childExecution, facts.bridge)
+            ? childControlHandle(facts.childExecution, facts.bridge, {
+                assignmentKey: SPAWN_ASSIGNMENT_KEY
+              })
             : { childExecutionId: facts.childExecution.id, answerBridgeId: facts.bridge.id, spawnOutcome: observed }
         );
     const terminalChild = observed !== 'succeeded';
@@ -1252,12 +1259,20 @@ export class ChildExecutionControlPlane {
           'application/vnd.limcode.turn-interrupt-request+json'
         )) - 1
       : -1;
+    const sendDisposition: ChildSendDisposition = currentTurn
+      ? command.mode === 'interrupt_current_turn'
+        ? 'interrupting_active_turn'
+        : 'queued_behind_active_turn'
+      : 'queued_for_next_turn';
     const backgroundArtifactIndex = command.completionPolicy === 'background'
       ? sendIdentified.push(this.contentStore.identify(
           canonicalPlainJson({
             toolCallId: command.sourceToolCallId,
             status: 'succeeded',
-            detail: childControlHandle(snapshot.childExecution, snapshot.answerBridge)
+            detail: childControlHandle(snapshot.childExecution, snapshot.answerBridge, {
+              assignmentKey: childAssignmentKeyForSend(ids.turnIntentId),
+              disposition: sendDisposition
+            })
           }, 'Child wait result'),
           'application/vnd.limcode.tool-result-artifact+json'
         )) - 1
@@ -2477,18 +2492,20 @@ export class ChildExecutionControlPlane {
     sourceTurnId?: string;
     toolCallId?: string;
     status?: ToolOutcomeStatus;
+    timeout?: boolean;
   }): Promise<ChildWaitSettlement[]> {
     const answerBridgeId = requirePhaseFId(input.answerBridgeId, 'answerBridgeId');
     const sourceIdentity = requirePhaseFText(input.sourceIdentity, 'sourceIdentity');
     const observedAt = requireIsoTimestamp(input.observedAt ?? this.timestamp(), 'observedAt');
     const bridge = await this.requireExisting('AnswerBridge', answerBridgeId);
+    const childExecutionId = requirePhaseFId(bridge.child_execution_id, 'AnswerBridge.child_execution_id');
     const sourceTurnId = input.sourceTurnId === undefined
       ? undefined
       : requirePhaseFId(input.sourceTurnId, 'sourceTurnId');
     const toolCallId = input.toolCallId === undefined
       ? undefined
       : requirePhaseFId(input.toolCallId, 'toolCallId');
-    const operations = await this.readContinuationWaitOperations({
+    const entries = await this.readContinuationWaitOperationEntries({
       bridge,
       status: 'waiting_answer',
       ...(input.turnIntentId === undefined ? {} : { turnIntentId: requirePhaseFId(input.turnIntentId, 'turnIntentId') }),
@@ -2496,23 +2513,28 @@ export class ChildExecutionControlPlane {
       ...(toolCallId ? { toolCallId } : {})
     });
     const terminals: ChildWaitSettlement[] = [];
-    for (const operation of operations) {
+    for (const { operation, turnIntentId: resolvedTurnIntentId } of entries) {
       const toolCallId = requirePhaseFId(operation.tool_call_id, 'Operation.tool_call_id');
       const executions = await this.listRows('ToolExecution', { tool_call_id: toolCallId }, 2);
       if (executions.length !== 1) throw new Error('Continuation wait requires exactly one ToolExecution.');
       const deadline = requireIsoTimestamp(executions[0].wait_deadline_at, 'ToolExecution.wait_deadline_at');
-      const detail = Date.parse(observedAt) <= Date.parse(deadline)
-        ? input.detail
-        : childControlHandle(
-            await this.requireExisting('ChildExecution', requirePhaseFId(bridge.child_execution_id, 'AnswerBridge.child_execution_id')),
-            bridge
-          );
+      const isTimeout = input.timeout === true || Date.parse(observedAt) > Date.parse(deadline);
+      let detail = input.detail;
+      if (isTimeout) {
+        const timeoutTurnIntentId = resolvedTurnIntentId
+          ?? (input.turnIntentId === undefined ? undefined : requirePhaseFId(input.turnIntentId, 'turnIntentId'));
+        detail = childControlHandle(
+          await this.requireExisting('ChildExecution', childExecutionId),
+          bridge,
+          timeoutTurnIntentId ? { assignmentKey: childAssignmentKeyForSend(timeoutTurnIntentId) } : undefined
+        );
+      }
       const terminal = await this.settleContinuationOperation({
         operation,
         execution: executions[0],
         detail,
         status: input.status ?? 'succeeded',
-        sourceIdentity: `${sourceIdentity}:${Date.parse(observedAt) <= Date.parse(deadline) ? 'answer' : 'timeout'}`
+        sourceIdentity: `${sourceIdentity}:${isTimeout ? 'timeout' : 'answer'}`
       });
       if (terminal) terminals.push(terminal);
     }
@@ -2529,7 +2551,7 @@ export class ChildExecutionControlPlane {
   }): Promise<DomainRow[]> {
     const answerBridgeId = requirePhaseFId(input.answerBridgeId, 'answerBridgeId');
     const bridge = await this.requireExisting('AnswerBridge', answerBridgeId);
-    return this.readContinuationWaitOperations({
+    return (await this.readContinuationWaitOperationEntries({
       bridge,
       ...(input.turnIntentId === undefined ? {} : { turnIntentId: requirePhaseFId(input.turnIntentId, 'turnIntentId') }),
       ...(input.status === undefined ? {} : { status: requirePhaseFText(input.status, 'status') }),
@@ -2539,14 +2561,9 @@ export class ChildExecutionControlPlane {
       ...(input.toolCallId === undefined
         ? {}
         : { toolCallId: requirePhaseFId(input.toolCallId, 'toolCallId') })
-    });
+    })).map((entry) => entry.operation);
   }
 
-  /**
-   * A continuation wait owns its exact TurnIntent, before and after admission or cancellation.
-   * The Intent's admitted Turn is the generation fence for an answer; published future-Turn and
-   * bridge owners keep their original exact read paths.
-   */
   private async readContinuationWaitOperations(input: {
     bridge: DomainRow;
     turnIntentId?: string;
@@ -2554,6 +2571,21 @@ export class ChildExecutionControlPlane {
     sourceTurnId?: string;
     toolCallId?: string;
   }): Promise<DomainRow[]> {
+    return (await this.readContinuationWaitOperationEntries(input)).map((entry) => entry.operation);
+  }
+
+  /**
+   * A continuation wait owns its exact TurnIntent, before and after admission or cancellation.
+   * The Intent's admitted Turn is the generation fence for an answer; published future-Turn and
+   * bridge owners keep their original exact read paths.
+   */
+  private async readContinuationWaitOperationEntries(input: {
+    bridge: DomainRow;
+    turnIntentId?: string;
+    status?: string;
+    sourceTurnId?: string;
+    toolCallId?: string;
+  }): Promise<Array<{ operation: DomainRow; turnIntentId?: string }>> {
     const childExecutionId = requirePhaseFId(
       input.bridge.child_execution_id,
       'AnswerBridge.child_execution_id'
@@ -2563,16 +2595,19 @@ export class ChildExecutionControlPlane {
       ...(input.sourceTurnId ? { sourceTurnId: input.sourceTurnId } : {}),
       ...(input.status ? { status: input.status } : {}),
       ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}) })).snapshot;
-    const current = facts.operations;
-    const resolvedLegacy = await resolveLegacyContinuationWaitOperations(this.database, this.contentStore, {
+    const current = facts.operations.map((operation) => ({
+      operation,
+      turnIntentId: facts.operationTurnIntentIds[requirePhaseFId(operation.id, 'Operation.id')]
+    }));
+    const resolvedLegacy = (await resolveLegacyContinuationWaitTargets(this.database, this.contentStore, {
       childExecutionId, operations: facts.legacyOperations, intentLinks: facts.intentLinks,
       ...(input.turnIntentId ? { turnIntentId: input.turnIntentId } : {}),
       ...(input.sourceTurnId ? { sourceTurnId: input.sourceTurnId } : {})
-    });
+    })).map((entry) => ({ operation: entry.operation, turnIntentId: entry.turnIntentId }));
 
     return [...current, ...resolvedLegacy].sort((left, right) =>
-      compareBigInt(left.operation_seq, right.operation_seq)
-      || String(left.id).localeCompare(String(right.id))
+      compareBigInt(left.operation.operation_seq, right.operation.operation_seq)
+      || String(left.operation.id).localeCompare(String(right.operation.id))
     );
   }
 
@@ -2864,6 +2899,8 @@ export class ChildExecutionControlPlane {
     status: ToolOutcomeStatus;
     detail: unknown;
     sourceIdentity: string;
+    /** When provided, only a Turn belonging to the initial spawn assignment may settle spawn's wait. */
+    sourceTurnId?: string;
   }): Promise<PreparedForegroundSettlement | null> {
     const childExecutionId = requirePhaseFId(input.childExecutionId, 'childExecutionId');
     const sourceIdentity = requirePhaseFText(input.sourceIdentity, 'sourceIdentity');
@@ -2879,6 +2916,15 @@ export class ChildExecutionControlPlane {
       throw new Error('ChildExecution foreground settlement facts are incomplete.');
     }
     if (executions[0].status !== 'waiting_answer' || operations[0].status !== 'waiting_answer') return null;
+    if (input.sourceTurnId !== undefined) {
+      const assignmentKey = await childTaskAssignmentKey(
+        this.database,
+        this.contentStore,
+        childExecutionId,
+        requirePhaseFId(input.sourceTurnId, 'sourceTurnId')
+      );
+      if (assignmentKey !== SPAWN_ASSIGNMENT_KEY) return null;
+    }
     const waitDeadlineAt = requireIsoTimestamp(executions[0].wait_deadline_at, 'ToolExecution.wait_deadline_at');
     const receiptId = stablePhaseFId('command_receipt', 'foreground-settlement', sourceIdentity, toolCallId);
     const result = await this.prepareWaitResultArtifact(
@@ -3013,9 +3059,12 @@ export class ChildExecutionControlPlane {
     );
     const settlement = await this.prepareForegroundSettlement({
       childExecutionId,
+      sourceTurnId: turnId,
       status: 'failed',
       detail: {
-        ...childControlHandle(snapshot.childExecution, snapshot.answerBridge),
+        ...childControlHandle(snapshot.childExecution, snapshot.answerBridge, {
+          assignmentKey: SPAWN_ASSIGNMENT_KEY
+        }),
         answerSubmissionId,
         failed: true,
         reason
@@ -3135,10 +3184,12 @@ export class ChildExecutionControlPlane {
     const detail = childPendingQuestionWaitDetail(
       snapshot.childExecution,
       snapshot.answerBridge,
-      pending.pendingQuestion
+      pending.pendingQuestion,
+      SPAWN_ASSIGNMENT_KEY
     );
     const settlement = await this.prepareForegroundSettlement({
       childExecutionId,
+      sourceTurnId: childTurnId,
       status: 'succeeded',
       detail,
       sourceIdentity
@@ -3208,7 +3259,8 @@ export class ChildExecutionControlPlane {
     const detail = childPendingQuestionWaitDetail(
       snapshot.childExecution,
       snapshot.answerBridge,
-      pending.pendingQuestion
+      pending.pendingQuestion,
+      childAssignmentKeyForSend(turnIntentId)
     );
     const authoritySteps: RepositoryTransactionStep[] = [
       DOMAIN_REPOSITORIES.domain('InteractionRequest').assert(pending.pendingQuestion.questionId, {
@@ -3253,7 +3305,9 @@ export class ChildExecutionControlPlane {
     const settlement = await this.prepareForegroundSettlement({
       childExecutionId,
       status: 'succeeded',
-      detail: childControlHandle(snapshot.childExecution, snapshot.answerBridge),
+      detail: childControlHandle(snapshot.childExecution, snapshot.answerBridge, {
+        assignmentKey: SPAWN_ASSIGNMENT_KEY
+      }),
       sourceIdentity: `foreground-timeout:${toolCallId}:${deadline}`
     });
     if (!settlement) return false;
@@ -4359,23 +4413,30 @@ function terminalChildTurnSteps(
   ];
 }
 
-function childControlHandle(child: DomainRow, bridge: DomainRow) {
+function childControlHandle(
+  child: DomainRow,
+  bridge: DomainRow,
+  options?: { assignmentKey?: string; disposition?: ChildSendDisposition }
+) {
   return {
     childExecutionId: child.id,
     childConversationId: child.child_conversation_id,
     answerBridgeId: bridge.id,
-    state: child.status
+    state: child.status,
+    ...(options?.assignmentKey ? { assignmentKey: options.assignmentKey } : {}),
+    ...(options?.disposition ? { disposition: options.disposition } : {})
   };
 }
 
 function childPendingQuestionWaitDetail(
   child: DomainRow,
   bridge: DomainRow,
-  pendingQuestion: ConversationChildTaskPendingQuestion
+  pendingQuestion: ConversationChildTaskPendingQuestion,
+  assignmentKey: string
 ) {
   const answerBridgeId = requirePhaseFId(bridge.id, 'AnswerBridge.id');
   return {
-    ...childControlHandle(child, bridge),
+    ...childControlHandle(child, bridge, { assignmentKey }),
     status: 'awaiting_parent_answer',
     childContinuesInBackground: true,
     pendingQuestion,
