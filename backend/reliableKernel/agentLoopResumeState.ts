@@ -5,10 +5,12 @@ import { normalizePlainJson } from './plainJson';
 import { DOMAIN_REPOSITORIES, type RepositoryKeysetCursor } from './repositories';
 import { sameBindingIdentity } from './rootAuthority';
 import type { RuntimeDatabase } from './runtimeDatabase';
+import { recipeTurnReminderDelivery, USER_HISTORY_REMINDER_DELIVERY } from './turnReminderProjection';
 
 export interface AgentLoopResumeState {
   requestSequence: bigint;
   openTaskCompletionCheckConsumed: boolean;
+  userHistoryCompletionReminderRequestIds: readonly string[];
 }
 
 // This is working evidence, not a cache of recipes. An active Turn's prefix is never evicted
@@ -18,7 +20,11 @@ const caches = new WeakMap<RuntimeDatabase, ResumeCache>();
 const PAGE_SIZE = 64;
 const RECIPE_BATCH_BYTES = 1024 * 1024;
 
-interface RecipeEvidence { ordinaryRound?: bigint; completionCheck: boolean }
+interface RecipeEvidence {
+  ordinaryRound?: bigint;
+  completionCheck: boolean;
+  userHistoryCompletionReminder: boolean;
+}
 interface Entry extends RecipeEvidence {
   requestId: string;
   sequence: bigint;
@@ -48,7 +54,7 @@ export async function readAgentLoopResumeState(database: RuntimeDatabase, store:
     || typeof database.onClose !== 'function' || typeof database.externalDataVersion !== 'function') {
     const state = emptyState();
     const result = await scan(database, store, turnId, state, true);
-    return resumeState(result.suffix[result.suffix.length - 1]);
+    return resumeState(result.suffix);
   }
   let cache = caches.get(database);
   if (!cache) { cache = new ResumeCache(database); caches.set(database, cache); }
@@ -152,7 +158,7 @@ class ResumeCache {
       let state = this.turns.get(turnId);
       if (!state) { state = emptyState(); this.turns.set(turnId, state); }
       const full = state.full || state.externalVersion !== version;
-      if (!state.dirty && !full) return resumeState(state.entries[state.entries.length - 1]);
+      if (!state.dirty && !full) return resumeState(state.entries);
       const revision = state.revision;
       const invalidated = (): boolean => state!.revision !== revision || this.turns.get(turnId) !== state;
       let checkingFence = false;
@@ -175,7 +181,7 @@ class ResumeCache {
         }
         state.conversationId = result.conversationId;
         state.externalVersion = version; state.dirty = false; state.full = false;
-        const value = resumeState(state.entries[state.entries.length - 1]);
+        const value = resumeState(state.entries);
         if (!result.active) this.forget(turnId, state);
         return value;
       } catch (error) {
@@ -269,7 +275,8 @@ async function scan(database: RuntimeDatabase, store: ContentAddressedStore, tur
       }
       result.keep = Math.min(result.keep, index);
       previous = { requestId, sequence: BigInt(index) + 1n, metadata: metadata[offset],
-        ordinaryRound: evidence.ordinaryRound, completionCheck: evidence.completionCheck, normalRound, consumed };
+        ordinaryRound: evidence.ordinaryRound, completionCheck: evidence.completionCheck,
+        userHistoryCompletionReminder: evidence.userHistoryCompletionReminder, normalRound, consumed };
       result.suffix.push(previous);
     }
     cursor = requestCursor(previous!);
@@ -292,9 +299,16 @@ async function decodeBatch(store: ContentAddressedStore, metadata: ContentObject
       throw new Error(`ModelRequest has unsupported recipe kind ${String(recipe.kind)}.`);
     }
     const check = recipe.openTaskCompletionCheck;
+    const hasCompletionCheck = !!check && typeof check === 'object' && !Array.isArray(check)
+      && (check.kind === 'open_task_completion_check'
+        || check.kind === 'open_task_completion_deliverable_reminder');
+    const hasCard = hasCompletionCheck && typeof check.card === 'string' && check.card.trim().length > 0;
     output.set(batch[index], { ...(recipe.kind === 'reliable-agent-turn'
       ? { ordinaryRound: positiveInteger(recipe.round, 'ModelRequest recipe.round') } : {}),
-      completionCheck: !!check && typeof check === 'object' && !Array.isArray(check) && check.kind === 'open_task_completion_check' });
+      completionCheck: hasCompletionCheck,
+      userHistoryCompletionReminder: recipe.kind === 'reliable-agent-turn'
+        && hasCard
+        && recipeTurnReminderDelivery(recipe) === USER_HISTORY_REMINDER_DELIVERY });
   }
 }
 
@@ -305,8 +319,19 @@ function sameMetadata(left: ContentObjectMetadata, right: ContentObjectMetadata)
 function requestCursor(entry: Entry): RepositoryKeysetCursor {
   return { column: 'request_seq', value: entry.sequence, id: entry.requestId, direction: 'after' };
 }
-function resumeState(last?: Entry): AgentLoopResumeState {
-  return { requestSequence: last?.normalRound || 1n, openTaskCompletionCheckConsumed: last?.consumed ?? false };
+function resumeState(entries: readonly Entry[]): AgentLoopResumeState {
+  const last = entries[entries.length - 1];
+  const userHistoryCompletionReminderRequestIds: string[] = [];
+  for (const entry of entries) {
+    if (entry.ordinaryRound !== undefined && entry.userHistoryCompletionReminder) {
+      userHistoryCompletionReminderRequestIds.push(entry.requestId);
+    }
+  }
+  return {
+    requestSequence: last?.normalRound || 1n,
+    openTaskCompletionCheckConsumed: last?.consumed ?? false,
+    userHistoryCompletionReminderRequestIds
+  };
 }
 function emptyState(): TurnEvidence { return { entries: [], revision: 0, dirty: true, full: true }; }
 function invalidate(state: TurnEvidence, full: boolean): void { state.revision++; state.dirty = true; state.full ||= full; }

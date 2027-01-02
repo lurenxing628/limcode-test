@@ -106,8 +106,10 @@ import {
 import { canonicalPlainJson, normalizePlainJson, type PlainJsonValue } from './plainJson';
 import {
   recipeCurrentTurnInputs,
+  recipeTurnReminderDelivery,
   requestTurnReminderDelivery,
   shouldInjectRuntimeStatusCard,
+  USER_HISTORY_REMINDER_DELIVERY,
   type TurnReminderDeliveryMode
 } from './turnReminderProjection';
 import { DOMAIN_REPOSITORIES, type DomainRow, type RepositoryKeysetCursor } from './repositories';
@@ -439,11 +441,17 @@ const MESSAGE_CONTENT_TYPE = 'application/vnd.limcode.message+json';
 const RUNTIME_STATUS_RECIPE_LIMIT = 32;
 const REQUEST_HISTORY_PAGE_SIZE = 32;
 const OPEN_TASK_COMPLETION_CHECK_KIND = 'open_task_completion_check';
+const OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_KIND = 'open_task_completion_deliverable_reminder';
 const OPEN_TASK_COMPLETION_CHECK_CARD = [
   '[Open Task Completion Check — system continuation, not a new user instruction]',
   'The previous response ended while the task list still had actionable pending or in_progress items.',
   'Continue the approved work that can execute in this turn, then reconcile the complete task list before ending.',
-  'If remaining items await an asynchronous child task, cross-conversation followup reply, background process, or user decision, mark them blocked and end this turn so automatic wakeup can resume later — do not poll wait_agent_messages or run_agent wait in a loop. Keep genuinely unfinished or blocked items explicit without narrowing the approved scope.'
+  'If remaining items await an asynchronous child task, cross-conversation followup reply, background process, or user decision, mark them blocked and end this turn so automatic wakeup can resume later — do not poll wait_agent_messages or run_agent wait in a loop. Keep genuinely unfinished or blocked items explicit without narrowing the approved scope.',
+  'Your previous response remains visible in this conversation, but it is not the final reply of this turn. For run_agent child tasks and followup_agent_task assignments, only the final reply ending this turn is automatically returned to the caller. Include the complete substantive results and findings in your final reply — do not end with a task-status acknowledgement alone.'
+].join('\n');
+const OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_CARD = [
+  '[Open Task Completion Check — final reply reminder]',
+  'Earlier assistant messages in this turn remain visible in this conversation, but they are not the final reply of this turn. For run_agent child tasks and followup_agent_task assignments, only the final reply ending this turn is automatically returned to the caller. Include the complete substantive results and findings in your final reply — do not end with a task-status acknowledgement alone.'
 ].join('\n');
 
 /**
@@ -595,6 +603,7 @@ export class ReliableAgentLoop {
       const resumeState = await this.readResumeState(turnId);
       let requestSequence = resumeState.requestSequence;
       let openTaskCompletionCheckConsumed = resumeState.openTaskCompletionCheckConsumed;
+      const userHistoryCompletionReminderRequestIds = new Set(resumeState.userHistoryCompletionReminderRequestIds);
       let includeOpenTaskCompletionCheck = false;
       let endedTurnsClosed = false;
       agentRounds: for (;;) {
@@ -715,6 +724,8 @@ export class ReliableAgentLoop {
             authoritySnapshotId,
             tools: toolDefinitions,
             includeOpenTaskCompletionCheck,
+            openTaskCompletionCheckConsumed,
+            userHistoryCompletionReminderRequestIds,
             ...(handleStateRow ? { knownHandleStateRow: handleStateRow } : {}),
             ...(recoveredRebase ? { nativeRebase: {
               cacheReset: recoveredRebase.cacheReset, forceFullReason: recoveredRebase.forceFullReason,
@@ -784,6 +795,8 @@ export class ReliableAgentLoop {
               authoritySnapshotId: requireId(facts.authority.id, 'AuthoritySnapshot.id'),
               tools: toolDefinitions,
               includeOpenTaskCompletionCheck,
+              openTaskCompletionCheckConsumed,
+              userHistoryCompletionReminderRequestIds,
               ...(nativeRebasePlan
                 ? {
                     nativeRebase: {
@@ -893,10 +906,13 @@ export class ReliableAgentLoop {
         try {
           const modelRequestRecipe = requireRecord(preparedModelRequestRecipe.recipe, 'ModelRequest recipe');
           includeOpenTaskCompletionCheck = false;
+          const modelRequestId = expectedModelRequestId;
           if (recipeHasOpenTaskCompletionCheck(modelRequestRecipe)) {
             openTaskCompletionCheckConsumed = true;
+            if (recipeHasUserHistoryCompletionReminder(preparedModelRequestRecipe.recipe)) {
+              userHistoryCompletionReminderRequestIds.add(modelRequestId);
+            }
           }
-          const modelRequestId = expectedModelRequestId;
           modelRequestIds.push(modelRequestId);
           const beforeDispatchTerm = await this.checkTerminateIfRequested(turnId, `round:${round}:model-request:${modelRequestId}`);
           if (beforeDispatchTerm.terminated) {
@@ -1292,6 +1308,8 @@ export class ReliableAgentLoop {
     authoritySnapshotId: string;
     tools: readonly ReliableAgentToolDefinition[];
     includeOpenTaskCompletionCheck: boolean;
+    openTaskCompletionCheckConsumed?: boolean;
+    userHistoryCompletionReminderRequestIds?: ReadonlySet<string>;
     knownHandleStateRow?: DomainRow;
     /** Outcome of a just-committed native compression rebase, frozen into the successor request. */
     nativeRebase?: {
@@ -1475,6 +1493,25 @@ export class ReliableAgentLoop {
     const nativeErrorRecovery = nativeFreeze.nativeResponses
       ? await this.readNativeErrorRecoveryBudget(input.turnId)
       : undefined;
+    let openTaskCompletionCheck: { kind: string; card: string } | undefined;
+    if (input.includeOpenTaskCompletionCheck) {
+      openTaskCompletionCheck = {
+        kind: OPEN_TASK_COMPLETION_CHECK_KIND,
+        card: OPEN_TASK_COMPLETION_CHECK_CARD
+      };
+    } else if (input.openTaskCompletionCheckConsumed) {
+      const suppressedBySurvivingHistory = nativeFreeze.turnReminderDelivery === USER_HISTORY_REMINDER_DELIVERY
+        && materialized.segments.some((segment) =>
+          segment.sourceModelRequestId !== undefined
+          && Boolean(segment.sourceRecipeObjectId)
+          && (input.userHistoryCompletionReminderRequestIds?.has(segment.sourceModelRequestId) ?? false));
+      if (!suppressedBySurvivingHistory) {
+        openTaskCompletionCheck = {
+          kind: OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_KIND,
+          card: OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_CARD
+        };
+      }
+    }
     return this.modelProvider.prepareModelRequestRecipe(normalizePlainJson({
       kind: 'reliable-agent-turn',
       projectionRevision: '2026-08-21',
@@ -1491,12 +1528,7 @@ export class ReliableAgentLoop {
         turnTaskCardReminderEnabled
       } : {}),
       ...(statusCard ? { runtimeStatusCard: statusCard } : {}),
-      ...(input.includeOpenTaskCompletionCheck ? {
-        openTaskCompletionCheck: {
-          kind: OPEN_TASK_COMPLETION_CHECK_KIND,
-          card: OPEN_TASK_COMPLETION_CHECK_CARD
-        }
-      } : {}),
+      ...(openTaskCompletionCheck ? { openTaskCompletionCheck } : {}),
       ...(nativeFreeze.turnReminderDelivery ? { turnReminderDelivery: nativeFreeze.turnReminderDelivery } : {}),
       ...(nativeFreeze.nativeResponses ? { nativeResponses: nativeFreeze.nativeResponses } : {}),
       ...(nativeErrorRecovery && nativeErrorRecovery.failures > 0 ? { nativeErrorRecovery } : {}),
@@ -4878,7 +4910,19 @@ function optionalNonNegativeInteger(value: unknown): number | undefined {
 }
 
 function recipeHasOpenTaskCompletionCheck(recipe: Record<string, unknown>): boolean {
-  return asRecord(recipe.openTaskCompletionCheck)?.kind === OPEN_TASK_COMPLETION_CHECK_KIND;
+  const kind = asRecord(recipe.openTaskCompletionCheck)?.kind;
+  return kind === OPEN_TASK_COMPLETION_CHECK_KIND
+    || kind === OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_KIND;
+}
+
+function recipeHasUserHistoryCompletionReminder(recipe: PlainJsonValue): boolean {
+  const record = asRecord(recipe);
+  const card = asRecord(record?.openTaskCompletionCheck)?.card;
+  return record?.kind === 'reliable-agent-turn'
+    && recipeTurnReminderDelivery(recipe) === USER_HISTORY_REMINDER_DELIVERY
+    && recipeHasOpenTaskCompletionCheck(record)
+    && typeof card === 'string'
+    && card.trim().length > 0;
 }
 
 export function decideOpenTaskCompletion(
