@@ -296,7 +296,8 @@ export class PackedCasStore {
       } finally { destinationDatabase.close(); }
       // backup() has closed its destination connection. Only this newly reserved copy is opened
       // for fsync, never a live source database/WAL/SHM descriptor in the process.
-      const copy = fs.openSync(target, 'r');
+      // Windows FlushFileBuffers requires a writable handle.
+      const copy = fs.openSync(target, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0));
       try { fs.fsyncSync(copy); } finally { fs.closeSync(copy); }
       syncDirectoryDurablySync(path.dirname(target));
       return true;

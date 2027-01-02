@@ -564,7 +564,8 @@ async function copyIntoCas(
   try {
     await fs.copyFile(sourceFile, temporary, constants.COPYFILE_EXCL);
     await fs.chmod(temporary, 0o600);
-    const handle = await fs.open(temporary, 'r');
+    // Windows FlushFileBuffers requires a writable handle on this private temporary copy.
+    const handle = await fs.open(temporary, 'r+');
     try { await handle.sync(); } finally { await handle.close(); }
     if (await sha256File(temporary) !== digest) {
       throw new CasTransferError({ kind: 'failed', code: 'runtime-data-set-merge-source-cas-invalid', message: `复制出的正文文件摘要不符：${path.basename(targetFile)}。` });

@@ -286,7 +286,9 @@ async function journals(binding: HistoricalRootBinding): Promise<Array<{ backupP
 }
 
 async function syncFile(file: string): Promise<void> {
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  // Windows FlushFileBuffers requires a writable handle; preserve O_RDONLY | O_NOFOLLOW on POSIX.
+  const flags = (process.platform === 'win32' ? constants.O_RDWR : constants.O_RDONLY) | (constants.O_NOFOLLOW ?? 0);
+  const handle = await fs.open(file, flags);
   try { await handle.sync(); } finally { await handle.close(); }
 }
 async function durableJson(file: string, value: unknown): Promise<void> {
