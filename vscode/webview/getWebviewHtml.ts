@@ -5,6 +5,8 @@ import {
   LOCAL_RESOURCE_MAPPINGS_META_NAME,
   localFilePathStartsWith,
   normalizeLocalFileSource,
+  parseLocalFileLink,
+  type LocalFileLineSelection,
   type WebviewLocalResourceMapping
 } from '../../shared/localFileResources';
 
@@ -182,18 +184,144 @@ export function getWebviewLocalResourceRoots(extensionUri: vscode.Uri): vscode.U
   ]);
 }
 
-/** 将 Markdown 本地文件来源解析为当前扩展主机文件系统 URI，供 vscode.open 使用。 */
-export function resolveLocalFileSourceUri(source: string, extensionUri: vscode.Uri): vscode.Uri | undefined {
-  const normalized = normalizeLocalFileSource(source);
-  if (!normalized) return undefined;
+export interface ResolvedLocalFileTarget {
+  uri: vscode.Uri;
+  selection?: LocalFileLineSelection;
+}
+
+export interface ResolveLocalFileTargetOptions {
+  /** Candidate base directory URIs in priority order for relative links. */
+  baseUris?: readonly vscode.Uri[];
+  /** Lazy base directory provider, invoked only when the link is relative. */
+  getBaseUris?: () => Promise<readonly vscode.Uri[]> | readonly vscode.Uri[];
+  /** Existence probe used to pick the first existing candidate across multiple base directories. */
+  exists?: (uri: vscode.Uri) => Promise<boolean>;
+}
+
+/**
+ * Resolve a Markdown local file link (absolute, `file://`, or workspace-relative) into a target
+ * URI and optional 1-based line/column selection. When multiple candidate base directories exist
+ * for a relative link, the first existing non-directory file in priority order wins, falling back
+ * to the highest-priority candidate so `vscode.open` reports a clear missing-file error.
+ */
+export async function resolveLocalFileLinkTarget(
+  source: string,
+  extensionUri: vscode.Uri,
+  options: ResolveLocalFileTargetOptions = {}
+): Promise<ResolvedLocalFileTarget | undefined> {
+  const parsed = parseLocalFileLink(source);
+  if (!parsed) return undefined;
+
+  if (parsed.kind === 'absolute') {
+    const uri = resolveNormalizedAbsoluteLocalFileUri(parsed.path, extensionUri);
+    if (!uri) return undefined;
+    return parsed.selection ? { uri, selection: parsed.selection } : { uri };
+  }
+
+  const baseUris = options.baseUris ?? (options.getBaseUris ? await options.getBaseUris() : undefined);
+  const candidates = relativeLocalFileCandidateUris(parsed.path, baseUris);
+  if (candidates.length === 0) return undefined;
+
+  let uri = candidates[0];
+  if (candidates.length > 1) {
+    const exists = options.exists ?? defaultUriExists;
+    for (const candidate of candidates) {
+      if (await exists(candidate)) {
+        uri = candidate;
+        break;
+      }
+    }
+  }
+  return parsed.selection ? { uri, selection: parsed.selection } : { uri };
+}
+
+function resolveNormalizedAbsoluteLocalFileUri(
+  normalizedPath: string,
+  extensionUri: vscode.Uri
+): vscode.Uri | undefined {
   const descriptor = getLocalResourceRootDescriptors(extensionUri)
     .sort((left, right) => right.pathPrefix.length - left.pathPrefix.length)
-    .find((candidate) => localFilePathStartsWith(normalized, candidate));
+    .find((candidate) => localFilePathStartsWith(normalizedPath, candidate));
   if (!descriptor) return undefined;
-  const relative = normalized.slice(descriptor.pathPrefix.length).replace(/^\/+/, '');
+  const relative = normalizedPath.slice(descriptor.pathPrefix.length).replace(/^\/+/, '');
   return relative
     ? vscode.Uri.joinPath(descriptor.rootUri, ...relative.split('/'))
     : descriptor.rootUri;
+}
+
+function relativeLocalFileCandidateUris(
+  normalizedRelativePath: string,
+  baseUris?: readonly vscode.Uri[]
+): vscode.Uri[] {
+  const bases = dedupeBaseUris(
+    (baseUris ?? (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri))
+      .filter((uri) => Boolean(uri.path))
+  );
+  if (bases.length === 0) return [];
+  const segments = normalizedRelativePath.split('/');
+  const candidates: vscode.Uri[] = [];
+  for (const baseUri of bases) {
+    const joined = joinRelativeUri(baseUri, segments);
+    if (joined) candidates.push(joined);
+  }
+  return candidates;
+}
+
+function joinRelativeUri(baseUri: vscode.Uri, segments: readonly string[]): vscode.Uri | undefined {
+  try {
+    const remoteWinDrive = baseUri.scheme !== 'file'
+      ? /^\/([a-zA-Z]:)(?:\/(.*))?$/.exec(baseUri.path)
+      : null;
+    if (remoteWinDrive) {
+      const drive = remoteWinDrive[1];
+      const resolved = (remoteWinDrive[2] ?? '').split('/').filter(Boolean);
+      for (const segment of segments) {
+        if (!segment || segment === '.') continue;
+        if (segment === '..') {
+          resolved.pop();
+          continue;
+        }
+        resolved.push(segment);
+      }
+      const nextPath = resolved.length > 0 ? `/${drive}/${resolved.join('/')}` : `/${drive}/`;
+      return baseUri.with({ path: nextPath });
+    }
+    return vscode.Uri.joinPath(baseUri, ...segments);
+  } catch {
+    return undefined;
+  }
+}
+
+function dedupeBaseUris(uris: readonly vscode.Uri[]): vscode.Uri[] {
+  const seen = new Set<string>();
+  const result: vscode.Uri[] = [];
+  for (const uri of uris) {
+    const key = baseUriDedupeKey(uri);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(uri);
+  }
+  return result;
+}
+
+function baseUriDedupeKey(uri: vscode.Uri): string {
+  const slashed = (uri.path || '').replace(/\\/g, '/');
+  const trimmed = slashed.length > 1 && !/^\/[a-zA-Z]:\/$/.test(slashed)
+    ? slashed.replace(/\/+$/, '')
+    : slashed;
+  const caseInsensitive = uri.scheme === 'file'
+    && (process.platform === 'win32' || /^\/[a-zA-Z]:(?:\/|$)/.test(trimmed));
+  const normalizedPath = caseInsensitive ? trimmed.toLowerCase() : trimmed;
+  return `${uri.scheme.toLowerCase()}\u0000${uri.authority.toLowerCase()}\u0000${normalizedPath}`;
+}
+
+async function defaultUriExists(uri: vscode.Uri): Promise<boolean> {
+  try {
+    const stat = await vscode.workspace.fs.stat(uri);
+    return (stat.type & vscode.FileType.Directory) === 0;
+  } catch {
+    return false;
+  }
 }
 
 interface LocalResourceRootDescriptor {

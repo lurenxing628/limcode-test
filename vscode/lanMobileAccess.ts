@@ -488,6 +488,9 @@ export class LanMobileAccessServer {
       await this.host.openConversation(target);
       return this.sendJson(response, { ok: true, redirectCid: target });
     }
+    if (message.type === BridgeMessageType.LocalFileOpen) {
+      return this.sendJson(response, { ok: true });
+    }
     application.handleWebviewMessage(clientId, message);
     this.sendJson(response, { ok: true });
   }
