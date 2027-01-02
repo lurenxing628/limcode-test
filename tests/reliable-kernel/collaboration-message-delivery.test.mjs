@@ -719,3 +719,167 @@ test('startup deterministically repairs externally corrupted consumed next_turn 
     await local.close();
   }
 });
+
+test('followup completion replies strip pre-tool native aggregate commentary while read_conversation keeps full visible text', async () => {
+  const s = await f.scenario('native-aggregate-final');
+  const at = f.now();
+  const recipeBody = await f.app.contentStore.ingest(f.app.database, JSON.stringify({ kind: 'reliable-agent-turn', round: '1' }), 'application/json');
+  const seedFencedModelMessage = async (conversationId, turnId, messageSeq, parts) => {
+    const body = await f.app.contentStore.ingest(
+      f.app.database,
+      JSON.stringify({ role: 'model', parts }),
+      'application/vnd.limcode.message+json'
+    );
+    const requestId = f.id('native-aggregate-req');
+    const messageId = f.id('native-aggregate-msg');
+    await f.app.database.transaction([
+      repo('ModelRequest').insertHistoricalCopy({
+        id: requestId,
+        turn_id: turnId,
+        request_seq: 1n,
+        status: 'terminal',
+        terminal_state: 'completed',
+        provider_id: 'provider',
+        model_id: 'model',
+        context_window_tokens: 128000n,
+        compression_threshold_tokens: 100000n,
+        estimated_context_tokens: 100n,
+        authority_snapshot_id: `${turnId}-authority`,
+        settings_snapshot_object_id: null,
+        recipe_object_id: recipeBody.id,
+        usage_json: null,
+        stream_stats_json: { attemptSeq: '1', socketGeneration: '1', retryReason: null },
+        created_at: at,
+        updated_at: at
+      }),
+      repo('Operation').insertHistoricalCopy({
+        id: `${requestId}-operation`,
+        owner_kind: 'model_request',
+        owner_id: requestId,
+        operation_seq: 1n,
+        tool_call_id: null,
+        status: 'completed',
+        created_at: at,
+        updated_at: at
+      }),
+      repo('Attempt').insertHistoricalCopy({
+        id: `${requestId}-attempt`,
+        operation_id: `${requestId}-operation`,
+        attempt_seq: 1n,
+        status: 'completed',
+        created_at: at,
+        updated_at: at,
+        completed_at: at
+      }),
+      repo('ModelStreamFence').insertHistoricalCopy({
+        id: `${requestId}-stream-fence`,
+        model_request_id: requestId,
+        attempt_seq: 1n,
+        socket_generation: 1n,
+        terminal_stream_seq: 1n,
+        outcome: 'completed',
+        created_at: at
+      }),
+      repo('Message').insert({ id: messageId, created_at: at, updated_at: at, deleted_at: null }),
+      repo('MessageRevision').insert({
+        id: `${messageId}-rev`,
+        message_id: messageId,
+        revision_seq: 1n,
+        role: 'model',
+        content_object_id: body.id,
+        created_at: at
+      }),
+      repo('MessageCurrentRevisionLink').insert({
+        id: `${messageId}-current`,
+        message_id: messageId,
+        revision_id: `${messageId}-rev`,
+        updated_at: at
+      }),
+      repo('MessagePartOfConversation').insert({
+        id: `${messageId}-member`,
+        conversation_id: conversationId,
+        message_id: messageId,
+        message_seq: messageSeq,
+        created_at: at
+      }),
+      repo('MessageTurnLink').insert({
+        id: `${messageId}-turn-link`,
+        turn_id: turnId,
+        message_id: messageId,
+        role: 'model',
+        created_at: at
+      }),
+      repo('ModelRequestMessageLink').insert({
+        id: `${messageId}-req-link`,
+        model_request_id: requestId,
+        message_id: messageId,
+        created_at: at
+      }),
+      repo('TurnFinalOutputFence').insert({
+        id: `${turnId}-fence`,
+        turn_id: turnId,
+        model_request_id: requestId,
+        created_at: at
+      })
+    ]);
+    return messageId;
+  };
+
+  const sent = await s.send('root', 'outsider', 'followup', 'Inspect and return only the final conclusion', {
+    crossConversation: true,
+    queueBehindActiveTurn: true
+  });
+  await f.endTurn(s.turn('outsider'));
+  const answeringTurnId = f.id('native-aggregate-turn');
+  await f.continuation(s, s.outsider, answeringTurnId, sent.deliveryId);
+  const messageId = await seedFencedModelMessage(s.outsider, answeringTurnId, 1n, [
+    { text: 'INTERNAL_THOUGHT_BEFORE_TOOL', thought: true },
+    { text: 'PRE_TOOL_COMMENTARY_MUST_NOT_RETURN' },
+    { id: 'call_native_1', functionCall: { name: 'read', args: { path: 'README.md' } } },
+    { text: 'INTERNAL_THOUGHT_AFTER_TOOL', thought: true },
+    { text: '  FINAL_CONCLUSION_PART_1  ' },
+    { text: '   ' },
+    { text: 'FINAL_CONCLUSION_PART_2' }
+  ]);
+  await f.endTurn(answeringTurnId);
+
+  await f.app.runtime.collaboration.reconcile();
+  const [reply] = await replies(s.root, sent.messageId);
+  assert.ok(reply);
+  assert.equal(reply.sourceKind, 'completion');
+  const replyDetail = await f.app.runtime.collaboration.readMessage({ conversationId: s.root, messageId: reply.messageId });
+  assert.equal(replyDetail.text, 'FINAL_CONCLUSION_PART_1\n\nFINAL_CONCLUSION_PART_2');
+  assert.equal(replyDetail.text.includes('PRE_TOOL_COMMENTARY_MUST_NOT_RETURN'), false);
+  assert.equal(replyDetail.text.includes('INTERNAL_THOUGHT'), false);
+
+  const transcript = await f.app.runtime.collaboration.readConversation({
+    conversationId: s.root,
+    targetConversationId: s.outsider,
+    crossConversationTurnId: s.turn('root'),
+    limit: 5
+  });
+  const entry = transcript.messages.find(row => (row.conversationMessageId ?? row.messageId) === messageId);
+  assert.ok(entry);
+  assert.equal(entry.text, 'PRE_TOOL_COMMENTARY_MUST_NOT_RETURN\n  FINAL_CONCLUSION_PART_1  \n   \nFINAL_CONCLUSION_PART_2');
+  assert.equal(entry.text.includes('INTERNAL_THOUGHT'), false);
+
+  // When no visible text follows the last functionCall, pre-tool commentary must not be returned as the final answer.
+  const sentNoPost = await s.send('root', 'outsider', 'followup', 'Call tool without post-tool text', {
+    crossConversation: true,
+    queueBehindActiveTurn: true
+  });
+  const noPostTurnId = f.id('native-aggregate-no-post-turn');
+  await f.continuation(s, s.outsider, noPostTurnId, sentNoPost.deliveryId);
+  await seedFencedModelMessage(s.outsider, noPostTurnId, 2n, [
+    { text: 'PRE_TOOL_ONLY_COMMENTARY' },
+    { id: 'call_native_2', functionCall: { name: 'read', args: { path: 'package.json' } } }
+  ]);
+  await f.endTurn(noPostTurnId);
+
+  await f.app.runtime.collaboration.reconcile();
+  const [noPostReply] = await replies(s.root, sentNoPost.messageId);
+  assert.ok(noPostReply);
+  const noPostReplyDetail = await f.app.runtime.collaboration.readMessage({ conversationId: s.root, messageId: noPostReply.messageId });
+  assert.equal(noPostReplyDetail.text, 'Task ended with status completed.');
+  assert.equal(noPostReplyDetail.text.includes('PRE_TOOL_ONLY_COMMENTARY'), false);
+});

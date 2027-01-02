@@ -1148,7 +1148,7 @@ export class CollaborationControlPlane {
       const revision = await this.existing('MessageRevision', String(current[0].revision_id));
       if (!['assistant', 'model'].includes(String(revision.role))) continue;
       const content = await this.existing('ContentObject', String(revision.content_object_id)) as ContentObjectMetadata;
-      const text = visibleMessageText(logicalMessageContentType(content.content_type), (await this.messageContents.read(content)).toString('utf8')).trim();
+      const text = finalTurnMessageText(logicalMessageContentType(content.content_type), (await this.messageContents.read(content)).toString('utf8')).trim();
       if (text) return Buffer.byteLength(text) <= COLLABORATION_MESSAGE_MAX_TEXT_BYTES ? text : `${text.slice(0, 36000)}\n[Result truncated; read the destination task for the full answer.]`;
     }
     return null;
@@ -1608,6 +1608,30 @@ function visibleMessageText(contentType: string, raw: string): string {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray((value as { parts?: unknown }).parts)) throw new Error('Conversation message JSON requires a parts array.');
   return ((value as { parts: unknown[] }).parts).filter((part): part is { text: string; thought?: boolean } => Boolean(part) && typeof part === 'object' && !Array.isArray(part) && typeof (part as { text?: unknown }).text === 'string')
     .filter((part) => part.thought !== true).map((part) => part.text).join('\n');
+}
+
+/**
+ * Matches agentLoop.finalAnswerText: only visible text after the last functionCall counts as the
+ * Turn's final answer (native aggregates also carry commentary from earlier physical responses).
+ */
+function finalTurnMessageText(contentType: string, raw: string): string {
+  if (contentType.toLowerCase().startsWith('text/plain')) return raw;
+  if (contentType !== 'application/vnd.limcode.message+json') throw new Error(`Unsupported Conversation message content type ${contentType}.`);
+  const value: unknown = JSON.parse(raw);
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray((value as { parts?: unknown }).parts)) throw new Error('Conversation message JSON requires a parts array.');
+  let texts: string[] = [];
+  for (const part of (value as { parts: unknown[] }).parts) {
+    if (!part || typeof part !== 'object' || Array.isArray(part)) continue;
+    if ('functionCall' in part) {
+      texts = [];
+      continue;
+    }
+    const candidate = part as { text?: unknown; thought?: unknown };
+    if (candidate.thought !== true && typeof candidate.text === 'string' && candidate.text.trim()) {
+      texts.push(candidate.text.trim());
+    }
+  }
+  return texts.join('\n\n');
 }
 
 /** Root-bound live cursors survive renames, status changes and deletion of the previous member. */
