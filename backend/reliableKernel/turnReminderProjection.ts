@@ -144,6 +144,9 @@ export const CLAUDE_TURN_SCOPED_REMINDER_DELIVERY = 'claude_turn_scoped' as cons
 export const USER_HISTORY_REMINDER_DELIVERY = 'user_history' as const;
 export type TurnReminderDeliveryMode = typeof CLAUDE_TURN_SCOPED_REMINDER_DELIVERY | typeof USER_HISTORY_REMINDER_DELIVERY;
 
+export const OPEN_TASK_COMPLETION_CHECK_KIND = 'open_task_completion_check' as const;
+export const OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_KIND = 'open_task_completion_deliverable_reminder' as const;
+
 const USER_HISTORY_REMINDER_SNAPSHOT_NOTICE = '[Runtime snapshot before the next assistant response]\n'
   + 'These facts describe the state before the assistant response immediately following this message. '
   + 'In later responses this is historical evidence; use newer runtime observations and tool results for current state.';
@@ -155,6 +158,21 @@ export function recipeTurnReminderDelivery(recipe: PlainJsonValue | undefined): 
     || recipe.turnReminderDelivery === CLAUDE_TURN_SCOPED_REMINDER_DELIVERY
     ? recipe.turnReminderDelivery
     : undefined;
+}
+
+export function recipeHasOpenTaskCompletionCheck(recipe: PlainJsonValue | undefined): boolean {
+  if (!isRecord(recipe)) return false;
+  const check = isRecord(recipe.openTaskCompletionCheck) ? recipe.openTaskCompletionCheck : undefined;
+  return check?.kind === OPEN_TASK_COMPLETION_CHECK_KIND
+    || check?.kind === OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_KIND;
+}
+
+export function recipeHasUserHistoryCompletionReminder(recipe: PlainJsonValue | undefined): boolean {
+  if (!isRecord(recipe) || recipe.kind !== 'reliable-agent-turn') return false;
+  if (!recipeHasOpenTaskCompletionCheck(recipe)) return false;
+  if (recipeTurnReminderDelivery(recipe) !== USER_HISTORY_REMINDER_DELIVERY) return false;
+  const check = isRecord(recipe.openTaskCompletionCheck) ? recipe.openTaskCompletionCheck : undefined;
+  return typeof check?.card === 'string' && check.card.trim().length > 0;
 }
 
 /** Responses 始终保留已发送的 user 快照；Claude 的发送方式沿用它冻结的轮内系统消息开关。 */

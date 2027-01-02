@@ -105,8 +105,11 @@ import {
 } from './currentTurnTaskProjection';
 import { canonicalPlainJson, normalizePlainJson, type PlainJsonValue } from './plainJson';
 import {
+  OPEN_TASK_COMPLETION_CHECK_KIND,
+  OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_KIND,
   recipeCurrentTurnInputs,
-  recipeTurnReminderDelivery,
+  recipeHasOpenTaskCompletionCheck,
+  recipeHasUserHistoryCompletionReminder,
   requestTurnReminderDelivery,
   shouldInjectRuntimeStatusCard,
   USER_HISTORY_REMINDER_DELIVERY,
@@ -440,18 +443,16 @@ export type OpenTaskCompletionAction = 'complete' | 'continue_once' | 'complete_
 const MESSAGE_CONTENT_TYPE = 'application/vnd.limcode.message+json';
 const RUNTIME_STATUS_RECIPE_LIMIT = 32;
 const REQUEST_HISTORY_PAGE_SIZE = 32;
-const OPEN_TASK_COMPLETION_CHECK_KIND = 'open_task_completion_check';
-const OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_KIND = 'open_task_completion_deliverable_reminder';
 const OPEN_TASK_COMPLETION_CHECK_CARD = [
   '[Open Task Completion Check — system continuation, not a new user instruction]',
   'The previous response ended while the task list still had actionable pending or in_progress items.',
   'Continue the approved work that can execute in this turn, then reconcile the complete task list before ending.',
   'If remaining items await an asynchronous child task, cross-conversation followup reply, background process, or user decision, mark them blocked and end this turn so automatic wakeup can resume later — do not poll wait_agent_messages or run_agent wait in a loop. Keep genuinely unfinished or blocked items explicit without narrowing the approved scope.',
-  'Your previous response remains visible in this conversation, but it is not the final reply of this turn. For run_agent child tasks and followup_agent_task assignments, only the final reply ending this turn is automatically returned to the caller. Include the complete substantive results and findings in your final reply — do not end with a task-status acknowledgement alone.'
+  'Your previous response remains visible in this conversation, but it is not the final reply of this turn. If this turn is answering a run_agent child task or a followup_agent_task / cross-conversation followup assignment, only the final reply ending this turn is automatically returned to the caller, so include the complete substantive results and findings in your final reply rather than ending with a task-status acknowledgement alone. In a direct user conversation without an automated task caller, earlier messages are already visible to the user, so do not repeat long earlier text verbatim.'
 ].join('\n');
 const OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_CARD = [
   '[Open Task Completion Check — final reply reminder]',
-  'Earlier assistant messages in this turn remain visible in this conversation, but they are not the final reply of this turn. For run_agent child tasks and followup_agent_task assignments, only the final reply ending this turn is automatically returned to the caller. Include the complete substantive results and findings in your final reply — do not end with a task-status acknowledgement alone.'
+  'Earlier assistant messages in this turn remain visible in this conversation, but they are not the final reply of this turn. If this turn is answering a run_agent child task or a followup_agent_task / cross-conversation followup assignment, only the final reply ending this turn is automatically returned to the caller, so include the complete substantive results and findings in your final reply rather than ending with a task-status acknowledgement alone. In a direct user conversation without an automated task caller, earlier messages are already visible to the user, so do not repeat long earlier text verbatim.'
 ].join('\n');
 
 /**
@@ -4907,22 +4908,6 @@ function optionalNonNegativeInteger(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
     ? value
     : undefined;
-}
-
-function recipeHasOpenTaskCompletionCheck(recipe: Record<string, unknown>): boolean {
-  const kind = asRecord(recipe.openTaskCompletionCheck)?.kind;
-  return kind === OPEN_TASK_COMPLETION_CHECK_KIND
-    || kind === OPEN_TASK_COMPLETION_DELIVERABLE_REMINDER_KIND;
-}
-
-function recipeHasUserHistoryCompletionReminder(recipe: PlainJsonValue): boolean {
-  const record = asRecord(recipe);
-  const card = asRecord(record?.openTaskCompletionCheck)?.card;
-  return record?.kind === 'reliable-agent-turn'
-    && recipeTurnReminderDelivery(recipe) === USER_HISTORY_REMINDER_DELIVERY
-    && recipeHasOpenTaskCompletionCheck(record)
-    && typeof card === 'string'
-    && card.trim().length > 0;
 }
 
 export function decideOpenTaskCompletion(

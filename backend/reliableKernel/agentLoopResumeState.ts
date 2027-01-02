@@ -5,7 +5,10 @@ import { normalizePlainJson } from './plainJson';
 import { DOMAIN_REPOSITORIES, type RepositoryKeysetCursor } from './repositories';
 import { sameBindingIdentity } from './rootAuthority';
 import type { RuntimeDatabase } from './runtimeDatabase';
-import { recipeTurnReminderDelivery, USER_HISTORY_REMINDER_DELIVERY } from './turnReminderProjection';
+import {
+  recipeHasOpenTaskCompletionCheck,
+  recipeHasUserHistoryCompletionReminder
+} from './turnReminderProjection';
 
 export interface AgentLoopResumeState {
   requestSequence: bigint;
@@ -298,17 +301,10 @@ async function decodeBatch(store: ContentAddressedStore, metadata: ContentObject
     if (recipe.kind !== 'reliable-agent-turn' && recipe.kind !== 'reliable-context-compression') {
       throw new Error(`ModelRequest has unsupported recipe kind ${String(recipe.kind)}.`);
     }
-    const check = recipe.openTaskCompletionCheck;
-    const hasCompletionCheck = !!check && typeof check === 'object' && !Array.isArray(check)
-      && (check.kind === 'open_task_completion_check'
-        || check.kind === 'open_task_completion_deliverable_reminder');
-    const hasCard = hasCompletionCheck && typeof check.card === 'string' && check.card.trim().length > 0;
     output.set(batch[index], { ...(recipe.kind === 'reliable-agent-turn'
       ? { ordinaryRound: positiveInteger(recipe.round, 'ModelRequest recipe.round') } : {}),
-      completionCheck: hasCompletionCheck,
-      userHistoryCompletionReminder: recipe.kind === 'reliable-agent-turn'
-        && hasCard
-        && recipeTurnReminderDelivery(recipe) === USER_HISTORY_REMINDER_DELIVERY });
+      completionCheck: recipeHasOpenTaskCompletionCheck(recipe),
+      userHistoryCompletionReminder: recipeHasUserHistoryCompletionReminder(recipe) });
   }
 }
 
